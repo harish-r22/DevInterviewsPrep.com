@@ -1,88 +1,241 @@
 ---
 title: Database indexing
-description: How indexes turn full scans into fast lookups, which index type to pick, and what they cost.
+description: An architect-level guide to indexes, covering storage layouts, B+tree internals, composite and covering indexes, the query planner, LSM trees, inverted, geospatial, vector and analytical indexes, write costs, and indexing in distributed databases.
 track: hld
 type: concept
 difficulty: medium
-tags: [databases, indexes, b-tree, performance]
+tags: [databases, indexes, b-tree, lsm, search, geospatial, performance]
 order: 13
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- An index is a separate, sorted data structure that finds rows **without scanning the whole table**. Lookups go from O(n) to roughly O(log n).
-- **B-trees** are the default: they handle equality, ranges and sorting. **Hash** indexes handle equality only. **LSM trees** favour heavy writes. **Inverted indexes** power full-text search, and **geospatial** and **vector** indexes handle location and similarity.
-- **Composite indexes** follow the left-most prefix rule: an index on `(user_id, created_at)` serves `WHERE user_id = ? ORDER BY created_at`.
-- Indexes cost **write speed and storage**, so index for your hot queries, not for every column.
+- An index is an extra, ordered data structure that finds rows **without scanning the table**: O(log n) instead of O(n), usually just 3–4 page reads even for billions of rows.
+- **B+trees** are the default for OLTP: equality, ranges, sorting and prefix matches. **LSM trees** trade read cost for very fast writes. **Inverted**, **geospatial** and **vector** indexes serve search, "nearby" and similarity.
+- **Composite indexes** follow the left-most prefix rule: put **equality columns first, then the range or sort column**. **Covering** indexes avoid touching the table at all.
+- Indexes aren't free: every one slows writes, uses memory, and can be ignored by the planner. **Index for hot queries and verify with `EXPLAIN`.**
+- In sharded systems, **local vs. global secondary indexes** is a core design decision.
 </TLDR>
 
-## Why indexes matter
+## 1. How databases store rows
 
-Without an index, `SELECT * FROM posts WHERE user_id = 42` reads **every row**. With 1 billion rows, that takes minutes. With a B-tree index on `user_id`, the database walks a shallow tree (three or four levels for billions of rows) and jumps straight to the matching rows in milliseconds.
+Databases read and write fixed-size **pages** (8 KB in Postgres, 16 KB in MySQL InnoDB). Performance is mostly about **how many pages you touch** and whether they're in memory.
 
-## B-tree indexes (the default)
+| Layout | How rows are stored | Secondary index points to | Examples |
+|---|---|---|---|
+| **Heap** | Rows in no particular order; each has a physical location (`ctid`) | The row's physical location | PostgreSQL |
+| **Clustered (index-organised)** | Rows stored **inside the primary-key B+tree**, in PK order | The **primary key**, so a secondary lookup is two tree walks | MySQL InnoDB, SQL Server clustered index |
+| **Columnar** | Each column stored separately, compressed | Min/max metadata per block (zone maps) | ClickHouse, BigQuery, Snowflake, Parquet |
 
-A B-tree keeps keys **sorted** in a balanced tree of wide pages, so it supports:
+Consequences:
+- In InnoDB, a **random primary key** (UUIDv4) scatters inserts across the whole tree, causing page splits, fragmentation and poor cache locality. **Sequential or time-ordered keys** (auto-increment, Snowflake, UUIDv7) append to the right edge instead.
+- Range scans by primary key are very cheap in clustered layouts, because the rows are physically adjacent.
+- Columnar storage is great for analytics (scan a few columns across billions of rows) and terrible for OLTP point updates.
+
+## 2. B+tree internals
+
+```mermaid
+flowchart TB
+  R["Root: [ 500 | 1000 ]"] --> I1["Internal: [ 100 | 250 ]"]
+  R --> I2["Internal: [ 600 | 800 ]"]
+  R --> I3["Internal: [ 1200 | 1500 ]"]
+  I1 --> L1["Leaf 1..99<br/>keys → rows ⟶"]
+  I1 --> L2["Leaf 100..249<br/>keys → rows ⟶"]
+  I1 --> L3["Leaf 250..499<br/>keys → rows ⟶"]
+```
+
+- **Internal nodes** hold separator keys and child pointers; **leaves** hold the keys and row pointers (or the rows themselves in clustered indexes).
+- **Leaves are linked** to their right-hand neighbour (the ⟶ in the diagram), so a range scan finds the start once and then walks sideways.
+- **Fan-out is huge:** an 8–16 KB page holds hundreds of keys. With fan-out around 500, **3 levels address about 125 million keys and 4 levels about 60 billion**. The root and internal levels usually sit in memory, so a lookup costs about **one disk read**.
+- **Inserts** go into the right leaf; a full leaf **splits** in two, and splits can propagate upwards (rarely). Random keys cause splits everywhere; sequential keys only split the right edge.
+
+**B+trees support:**
 - Equality: `WHERE email = ?`
-- Ranges: `WHERE created_at > ?`
-- Sorting without an extra sort step: `ORDER BY created_at DESC LIMIT 20`
-- Prefix matches: `WHERE name LIKE 'ann%'`, but **not** `LIKE '%ann'`
+- Ranges: `WHERE created_at BETWEEN ? AND ?`
+- Ordering without a sort step: `ORDER BY created_at DESC LIMIT 20`
+- Prefix matches: `LIKE 'abc%'` (not `'%abc'`)
+- Min/max: `SELECT max(id)`
 
-It's the default in PostgreSQL, MySQL (InnoDB) and most relational databases. When you say "add an index" in an interview, this is what you mean.
+## 3. Designing composite indexes
 
-## Composite indexes and the left-most prefix rule
+An index on `(a, b, c)` is sorted by `a`, then by `b` within each `a`, then by `c`. It's a phone book sorted by last name, then first name.
 
-An index on `(user_id, created_at)` is sorted by `user_id`, then by `created_at` within each user. It serves:
+**The left-most prefix rule:** the index helps a query only when the query constrains a **prefix** of the columns.
 
-| Query | Uses the index? |
+| Query on index `(tenant_id, status, created_at)` | Efficient? | Why |
+|---|---|---|
+| `WHERE tenant_id = ?` | ✅ | Prefix |
+| `WHERE tenant_id = ? AND status = ?` | ✅ | Prefix |
+| `WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 50` | ✅✅ | Seek, then read in order. Ideal |
+| `WHERE tenant_id = ? ORDER BY created_at` | ⚠️ | Must read all statuses, then sort |
+| `WHERE status = ?` | ❌ | Skips the leading column |
+| `WHERE tenant_id = ? AND created_at > ?` | ⚠️ | Uses `tenant_id`; `created_at` can't be range-scanned past the unconstrained `status` |
+
+**Ordering columns:**
+1. **Equality** predicates first (`tenant_id = ?`, `status = ?`).
+2. Then the **range or sort** column (`created_at`). Only one range column can be used efficiently, and nothing after it helps with seeking.
+3. Among equality columns, prefer the one that's **always** present in queries; selectivity matters less than people think once all of them are equality.
+
+### Covering, partial and expression indexes
+
+| Kind | Example | Use |
+|---|---|---|
+| **Covering / index-only** | `CREATE INDEX ON orders (user_id, created_at) INCLUDE (total, status)` | The query is answered from the index alone, with no table visits. Use it for the hottest read queries |
+| **Partial** | `CREATE INDEX ON jobs (run_at) WHERE status = 'pending'` | Index only the rows you query: small and fast. Great for queues and soft deletes |
+| **Expression** | `CREATE INDEX ON users (lower(email))` | Index a computed value; queries must use the same expression |
+| **Unique** | `CREATE UNIQUE INDEX ON bookings (event_id, seat_id)` | Enforces correctness, not just speed |
+| **Descending / mixed order** | `(user_id, created_at DESC)` | Matches mixed-direction `ORDER BY` without a sort |
+
+## 4. The query planner: why your index isn't used
+
+The planner estimates the cost of each plan from **table statistics** and picks the cheapest. Read plans with `EXPLAIN (ANALYZE, BUFFERS)` in Postgres or `EXPLAIN ANALYZE` in MySQL.
+
+| Plan | When the planner picks it |
 |---|---|
-| `WHERE user_id = ?` | ✅ |
-| `WHERE user_id = ? ORDER BY created_at DESC LIMIT 20` | ✅ ideal: one seek, then read in order |
-| `WHERE user_id = ? AND created_at > ?` | ✅ |
-| `WHERE created_at > ?` (no user_id) | ❌ not efficiently |
+| **Sequential scan** | No usable index, or the query returns a large fraction of the table (often above roughly 5–20%) |
+| **Index scan** | A selective predicate; few rows; visits the table for each match |
+| **Index-only scan** | All needed columns are in the index (and, in Postgres, the visibility map is up to date) |
+| **Bitmap scan** | A medium number of matches, or several indexes combined; builds a bitmap of pages, then reads them in order |
 
-**Rule of thumb:** put **equality columns first**, then the **range or sort column**.
+**Common reasons an index is ignored:**
+- **Low selectivity:** `WHERE is_active = true` matching 90% of rows. A scan is genuinely cheaper.
+- **A function on the column:** `WHERE date(created_at) = ?` can't use an index on `created_at`. Rewrite as a range, or add an expression index.
+- **Implicit type casts:** comparing a `varchar` column to a number.
+- **Leading wildcards:** `LIKE '%term'`. Use full-text or trigram indexes instead.
+- **OR across different columns:** may need separate indexes combined with a bitmap, or a `UNION`.
+- **Stale statistics** after big data changes. Run `ANALYZE`.
+- **Wrong column order** in a composite index for this query.
 
-A **covering index** contains every column the query needs (for example via `INCLUDE (title)` in Postgres), so the database never visits the table itself. It's useful for the very hottest queries.
+## 5. LSM trees: write-optimised indexing
 
-## Other index types
+Log-structured merge trees power Cassandra, ScyllaDB, RocksDB (and everything built on it), LevelDB, HBase and Bigtable.
 
-| Index | How it works | Use for |
+```mermaid
+flowchart LR
+  W[Write] --> WAL[(Commit log<br/>append-only)]
+  W --> MT[Memtable<br/>sorted, in memory]
+  MT -- flush when full --> L0[SSTable L0]
+  L0 -- compaction --> L1[SSTables L1]
+  L1 -- compaction --> L2[SSTables L2 ...]
+  R[Read] --> MT
+  R --> BF{Bloom filter<br/>per SSTable}
+  BF -- maybe --> L0
+  BF -- maybe --> L1
+```
+
+- **Writes:** append to the commit log (for durability) and insert into the in-memory **memtable**. When full, it's flushed as an immutable, sorted **SSTable**. All disk writes are sequential, so writes are very fast.
+- **Reads:** check the memtable, then SSTables from newest to oldest. **Bloom filters** skip files that definitely don't contain the key; sparse indexes find the block inside a file.
+- **Updates and deletes** are new entries (deletes are *tombstones*); old versions are discarded during **compaction**.
+- **Compaction strategies:**
+  - *Size-tiered:* merge similar-sized files. Good for write-heavy workloads; more space and read amplification.
+  - *Leveled:* keep levels non-overlapping. Better reads and space usage; more write amplification.
+  - *Time-window:* compact by time bucket. Ideal for time-series data with TTLs.
+
+### The amplification trade-off
+
+| | B+tree | LSM tree |
 |---|---|---|
-| **Hash** | Hash of key → location | Equality only. Built into in-memory stores; rarely chosen explicitly in SQL |
-| **LSM tree** | Writes go to an in-memory table, flushed to sorted immutable files that are merged in the background | Write-heavy stores: Cassandra, RocksDB, ScyllaDB. Fast writes, slightly slower reads |
-| **Inverted index** | Maps each word → list of documents containing it | Full-text search: Elasticsearch, Postgres GIN with `tsvector` |
-| **Geospatial** | Geohash, quadtree, R-tree, S2 or H3 cells | "Find restaurants within 2 km": PostGIS, Redis GEO |
-| **Vector (ANN)** | Graph (HNSW) or cluster (IVF) structures over embeddings | Semantic search and recommendations: pgvector, dedicated vector databases |
+| **Write amplification** | Rewrites whole pages for small changes | Rewrites data during compaction |
+| **Read amplification** | Low: one tree walk | Higher: several files (mitigated by Bloom filters and caching) |
+| **Space amplification** | Some fragmentation | Obsolete versions until compacted |
+| **Write throughput** | Good | **Excellent** (sequential I/O) |
+| **Read latency predictability** | **Excellent** | Compaction can cause spikes |
 
-<Callout type="interview">
-When the problem involves **text search**, say you'll index into Elasticsearch, fed asynchronously from the primary database. When it involves **"nearby"**, name a geospatial index (geohash or quadtree) and explain why a plain index on latitude and longitude doesn't work: a range on two independent columns can't be served by one sorted index efficiently.
-</Callout>
+## 6. Specialised index types
 
-## B-tree vs. LSM tree
+### Hash indexes
+Equality-only lookups in O(1). They're the core of in-memory key-value stores and hash joins; explicit hash indexes are rarely chosen in OLTP SQL, because B+trees do equality almost as well and also handle ranges.
 
-| | B-tree | LSM tree |
+### Inverted indexes (full-text search)
+
+Map each **term** to a **postings list** of the documents (and positions) containing it.
+
+```text
+"redis"   → [doc 3, doc 17, doc 42]
+"cache"   → [doc 3, doc 9, doc 42, doc 77]
+query "redis cache" → intersect → [doc 3, doc 42] → rank by BM25
+```
+
+- **Analysis pipeline:** tokenise → lowercase → remove stop words → stem ("caching" → "cach") → optionally add synonyms.
+- **Ranking:** BM25 (term frequency, inverse document frequency, document length), plus business signals.
+- **Elasticsearch / OpenSearch:** an index is split into shards (each a Lucene index made of immutable **segments**). New documents become searchable after a **refresh** (default every 1 second), which is why search is *near* real time.
+- In Postgres: `tsvector` + **GIN** indexes for full-text; `pg_trgm` trigram indexes for `LIKE '%term%'` and fuzzy matching.
+
+### Geospatial indexes
+
+A plain B+tree on `(lat, lng)` can only range-scan **one** dimension efficiently. Spatial indexes map 2D to something indexable:
+
+| Technique | Idea | Notes |
 |---|---|---|
-| Writes | Update pages in place (random I/O) | Append to memory, flush sequentially: **very fast** |
-| Reads | One tree walk: predictable | May check several files (Bloom filters help) |
-| Space | Some fragmentation | Background compaction rewrites data |
-| Typical engines | Postgres, MySQL InnoDB | Cassandra, RocksDB, LevelDB, ScyllaDB |
+| **Geohash** | Interleave latitude and longitude bits into a base-32 string; shared prefix ≈ nearby | Works in any B+tree or key-value store via prefix queries; **edge problem**: nearby points across a cell border have different prefixes, so query the cell **plus its 8 neighbours** |
+| **Quadtree** | Recursively split space into 4 quadrants until each cell holds at most K points | Adapts to density (cities vs. oceans); in-memory structure |
+| **R-tree** | A tree of bounding rectangles | PostGIS (GiST), good for shapes and polygons |
+| **S2 / H3** | Hierarchical cells on a sphere (squares in S2, hexagons in H3) | Uniform-ish cells, great for ride-sharing and delivery zones (H3 came from Uber) |
 
-## The cost of indexes
+Redis GEO stores members in a sorted set keyed by a geohash-derived score, so `GEOSEARCH` is fast for "within radius".
 
-- **Every write updates every index** on the table. Ten indexes means a slower insert.
-- They use **disk and memory**: a large index that doesn't fit in RAM is much slower.
-- The query planner may ignore an index on a **low-selectivity** column (such as `status` with three values) because scanning is cheaper.
+### Vector (approximate nearest neighbour) indexes
 
-Index the columns in the `WHERE`, `JOIN` and `ORDER BY` clauses of your **hot** queries, and check with `EXPLAIN`.
+For semantic search and recommendations over embeddings:
+- **HNSW:** a multi-layer proximity graph; excellent recall and latency, but memory-heavy.
+- **IVF:** cluster vectors and search only the nearest clusters; tune how many clusters to probe.
+- **Product quantization (PQ):** compress vectors to fit in memory, at some cost in recall.
+- They're always **approximate**: you trade recall for speed and memory. Available in pgvector, Elasticsearch/OpenSearch, and dedicated vector databases.
+
+### Analytical indexes
+- **Bitmap indexes:** one bitmap per distinct value for low-cardinality columns; very fast AND/OR. Common in warehouses.
+- **Zone maps / min-max indexes:** per-block min and max let scans skip blocks entirely (ClickHouse, Parquet, Snowflake micro-partitions).
+- **BRIN (Postgres):** block-range min/max summaries. Tiny, and perfect for naturally ordered data such as append-only timestamps.
+
+## 7. The cost of indexes
+
+- **Write amplification:** each insert updates every index; each update touches the indexes on the changed columns. Ten indexes can make writes several times slower.
+- **Memory pressure:** indexes compete with data for the buffer cache. An index that doesn't fit in RAM is much slower.
+- **Storage and backups** grow; so do replication volume and vacuum work.
+- **Postgres HOT updates:** if an update changes no indexed columns and the page has room, Postgres can skip index updates entirely. Indexing frequently-updated columns kills this optimisation.
+- **Building indexes on big tables** can lock writes. Use `CREATE INDEX CONCURRENTLY` (Postgres) or online DDL tools (`gh-ost`, `pt-online-schema-change`) for MySQL.
+- **Unused indexes** cost writes for nothing. Find them in index usage statistics (`pg_stat_user_indexes`) and drop them.
+
+## 8. Indexing in distributed databases
+
+Once data is [sharded](/learn/hld/sharding/), every secondary index is either:
+- **Local:** each shard indexes its own rows. Writes stay local and consistent, but queries on the indexed field must **scatter to all shards**.
+- **Global:** the index is partitioned by the indexed value. Queries hit one index partition, but writes must update another partition, usually **asynchronously** (DynamoDB GSIs are eventually consistent), or transactionally at a latency cost (Spanner, CockroachDB).
+
+A common pattern is to keep OLTP shards indexed for their hot queries only, and stream changes (CDC) into **Elasticsearch** for flexible secondary queries and into a **warehouse** for analytics.
+
+## 9. The interview playbook
+
+1. **Write the hot queries**, then the indexes that serve them, with the right column order.
+2. **Say why:** "a composite index on `(user_id, created_at DESC)` serves the timeline with one seek and an ordered scan of 20 rows."
+3. **Pick special indexes** when the problem calls for them: search → inverted index (Elasticsearch, fed by CDC); nearby → geohash or quadtree; similarity → HNSW.
+4. **Mention the costs** on write-heavy tables, and choose LSM-based storage when writes dominate.
+5. **Use constraints for correctness:** unique indexes enforce invariants under concurrency.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Adds the right single and composite indexes; knows B-tree vs. inverted index |
+| Senior | Left-most prefix and column ordering; covering and partial indexes; geospatial approaches; write costs; LSM vs. B-tree |
+| Staff+ | Planner behaviour; clustered vs. heap implications (UUID keys); local vs. global indexes when sharded; operational concerns (online builds, bloat) |
 
 <Quiz questions={[
-  { q: "Which query can a B-tree index on (user_id, created_at) NOT serve efficiently?", options: ["WHERE user_id = 5", "WHERE user_id = 5 ORDER BY created_at DESC", "WHERE created_at > '2026-01-01'", "WHERE user_id = 5 AND created_at > '2026-01-01'"], answer: 2, explanation: "Without the left-most column, the index's sort order doesn't help; the database would scan." },
-  { q: "Why do write-heavy databases like Cassandra use LSM trees?", options: ["They support joins", "Writes are buffered in memory and flushed sequentially, which is very fast", "They use less memory", "They are better for range scans than B-trees in every case"], answer: 1, explanation: "LSM trees turn random writes into sequential ones, trading some read cost and background compaction." },
-  { q: "What's the main cost of adding many indexes to a table?", options: ["Slower reads", "Slower writes and more storage", "Less consistency", "Higher network latency"], answer: 1, explanation: "Each insert or update must also update every index." },
-  { q: "What index type powers keyword search across millions of documents?", options: ["Hash index", "B-tree on the text column", "Inverted index", "Geohash"], answer: 2, explanation: "An inverted index maps each term to the documents that contain it." }
+  { q: "Which query can an index on (user_id, created_at) NOT serve efficiently?", options: ["WHERE user_id = 5", "WHERE user_id = 5 ORDER BY created_at DESC LIMIT 20", "WHERE created_at > '2026-01-01'", "WHERE user_id = 5 AND created_at > '2026-01-01'"], answer: 2, explanation: "Without the leading column, the index order doesn't help a seek." },
+  { q: "Why can random UUIDv4 primary keys hurt InnoDB write performance?", options: ["UUIDs can't be indexed", "Inserts scatter across the clustered B+tree, causing page splits, fragmentation and poor cache locality", "UUIDs are slower to compare than strings", "InnoDB doesn't support UUIDs"], answer: 1, explanation: "Time-ordered keys (auto-increment, UUIDv7, Snowflake) append to the right edge instead." },
+  { q: "About how many levels does a B+tree with fan-out ~500 need for 100 million keys?", options: ["1", "3", "10", "27"], answer: 1, explanation: "500³ = 125 million, so about 3 levels, and the upper levels are usually cached." },
+  { q: "WHERE date(created_at) = '2026-11-29' doesn't use the index on created_at. Best fix?", options: ["Drop the index", "Rewrite as created_at >= '2026-11-29' AND created_at < '2026-11-30' (or add an expression index)", "Add more RAM", "Use a hash index"], answer: 1, explanation: "Wrapping the column in a function hides it from the index; a range on the raw column works." },
+  { q: "What do Bloom filters do in an LSM tree?", options: ["Compress SSTables", "Let reads skip SSTables that definitely don't contain the key", "Order the memtable", "Replace the commit log"], answer: 1, explanation: "They answer 'definitely not here' cheaply, cutting read amplification." },
+  { q: "Why query the geohash cell plus its 8 neighbours for 'restaurants within 1 km'?", options: ["To add redundancy", "Nearby points across a cell border have different prefixes and would otherwise be missed", "Geohash requires it for writes", "To sort results"], answer: 1, explanation: "This is the geohash edge problem: proximity doesn't always mean a shared prefix." },
+  { q: "Why does new data appear in Elasticsearch search results about a second after indexing?", options: ["Replication lag", "Documents become searchable after a periodic refresh (1 s by default) creates a new segment", "Bloom filters", "The query planner"], answer: 1, explanation: "Elasticsearch is near real time: refresh opens new segments for search." }
 ]} />
 
 ## Related
 
-- [Data modeling](/learn/hld/data-modeling/) · [Sharding](/learn/hld/sharding/)
+- [Data modeling](/learn/hld/data-modeling/) · [Sharding](/learn/hld/sharding/) · [Elasticsearch](/learn/hld/elasticsearch/) · [Proximity search & geospatial indexes](/learn/hld/geospatial-indexing/) · [Vector databases](/learn/hld/vector-databases/)
+
+## Further reading
+
+- [Use The Index, Luke](https://use-the-index-luke.com/): SQL indexing explained per database
+- [PostgreSQL documentation: indexes](https://www.postgresql.org/docs/current/indexes.html)
+- O'Neil et al., *The Log-Structured Merge-Tree* (1996)
+- Kleppmann, *Designing Data-Intensive Applications*, chapter 3
+- Malkov & Yashunin, *Efficient and robust approximate nearest neighbor search using HNSW graphs* (2016)

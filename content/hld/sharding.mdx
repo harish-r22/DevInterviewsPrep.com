@@ -1,101 +1,348 @@
 ---
 title: Sharding
-description: Splitting data across machines when one database isn't enough, covering shard keys, strategies, hot spots and the problems sharding creates.
+description: An architect-level guide to partitioning data across machines, covering shard keys, partitioning schemes, routing, secondary indexes, cross-shard queries and transactions, hot spots, online resharding, ID generation and real-world designs.
 track: hld
 type: concept
-difficulty: medium
-tags: [sharding, partitioning, scalability, databases]
+difficulty: hard
+tags: [sharding, partitioning, scalability, databases, distributed-systems]
 order: 15
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Shard when **one machine can't hold the data or absorb the writes**, not before. Scale vertically, add read replicas and add caching first.
-- The **shard key** is the most important decision: it should spread load evenly and keep each hot query on **one shard**.
-- Strategies: **hash-based** (even spread, no range queries), **range-based** (good range queries, risk of hot spots), **directory-based** (flexible, needs a lookup service).
-- Sharding makes **cross-shard queries, transactions and rebalancing** hard. Say so, and say how you'd handle each.
+- **Shard** (horizontally partition) when one primary can't hold the data or absorb the writes. Before that, use a bigger machine, read replicas, caching and archiving.
+- The **shard key** is the decision you can't easily undo. It must spread load evenly, avoid hot spots, and keep the hot query on **one shard**.
+- Schemes: **range** (ordered, scan-friendly, hot-spot prone), **hash** (even, no range scans), **directory** (flexible, extra hop), **geo**, and the production default: **hash into many fixed logical partitions, then map partitions to machines**.
+- Sharding creates new problems: **routing, secondary indexes, scatter-gather queries, cross-shard transactions, hot keys, resharding and global IDs**. Senior interviews are about these.
+- Real systems (Instagram, Vitess, Discord, DynamoDB) all use **many small logical shards**, so capacity changes move whole shards rather than individual keys.
 </TLDR>
 
-## When to shard
+## 1. Partitioning fundamentals
 
-A single modern database server holds terabytes of data and handles tens of thousands of writes per second (see [numbers to know](/learn/hld/numbers-to-know/)). Before sharding, reach for:
+### Vocabulary
 
-1. **Vertical scaling:** a bigger machine.
-2. **Read replicas:** if reads are the bottleneck.
-3. **Caching:** if hot reads repeat.
-4. **Archiving:** move cold data out of the hot table.
+| Term | Meaning |
+|---|---|
+| **Vertical scaling** | A bigger machine (more CPU, RAM, disk) |
+| **Vertical partitioning** | Splitting **tables or columns** across databases, e.g. users in one DB, payments in another (also called functional partitioning) |
+| **Horizontal partitioning / sharding** | Splitting **rows** of the same table across machines by a key |
+| **Replication** | Copying the **same** data to more machines for read scale and availability |
+| **Shard / partition** | One slice of the data; usually itself replicated (primary + replicas) |
 
-Shard when **write throughput** or **total data size** outgrows one primary, or when you need data in multiple regions.
-
-<Callout type="interview">
-Show you know the threshold: "That's 50 TB over five years and 20k writes a second at peak, which is more than one Postgres primary should handle, so I'll shard by `user_id`." Or the opposite: "It's 500 GB, so one primary with replicas is fine and I won't shard."
-</Callout>
-
-## Choosing a shard key
-
-A good shard key:
-- **Has high cardinality:** millions of distinct values, so data spreads across many shards.
-- **Spreads load evenly:** no single value gets a big share of traffic.
-- **Matches the hot query:** the most common query includes the key, so it hits **one** shard instead of all of them.
-
-| System | Good shard key | Why |
-|---|---|---|
-| Chat messages | `conversation_id` | "Load this chat" hits one shard |
-| User profiles, orders | `user_id` | Most queries are about one user |
-| Multi-tenant SaaS | `tenant_id` | Tenant data stays together, which gives isolation |
-| Metrics | `metric_id` + time bucket | Spreads writes; queries are per metric over a time range |
-
-**Bad keys:** `created_at` (all new writes hit the newest shard), `country` (too few values, very skewed), or a boolean.
-
-## Sharding strategies
+Production systems combine all of these: services own separate databases (vertical partitioning), each large table is sharded, and every shard is replicated.
 
 ```mermaid
 flowchart TB
-  subgraph Hash-based
-    K1[key] --> H[hash function] --> S1[(shard = hash mod N)]
+  APP[Application / router] --> S1P[(Shard 1 primary)]
+  APP --> S2P[(Shard 2 primary)]
+  APP --> S3P[(Shard 3 primary)]
+  S1P --> S1R[(replica)]
+  S2P --> S2R[(replica)]
+  S3P --> S3R[(replica)]
+```
+
+### When to shard (and when not to)
+
+Sharding is a one-way door that adds permanent complexity, so justify it with numbers:
+
+| Signal | Threshold to consider sharding |
+|---|---|
+| Data size | The working set no longer fits in memory and the total approaches what one machine can store and back up comfortably (several TB to tens of TB) |
+| Write throughput | Sustained writes approach one primary's limit (often 10k–50k simple writes/s for a relational DB, much less for heavy writes) |
+| Operational limits | Backups, restores, schema migrations or vacuuming take too long on one huge database |
+| Geography / compliance | Data must live in specific regions (EU users in the EU) |
+| Blast radius | One database failure shouldn't take down every customer |
+
+**Try these first, in order:** query and index tuning → vertical scaling → read replicas (for read load) → caching → archiving cold data or moving it to cheaper storage → vertical (functional) partitioning by service. Many very large companies ran a single primary database far longer than people expect.
+
+<Callout type="interview">
+Show the threshold explicitly: "Five years of messages is about 40 TB, with 30k writes a second at peak. One primary can't absorb that, so I'll shard by conversation." Saying "this fits on one Postgres instance, so I won't shard" is equally strong.
+</Callout>
+
+## 2. Choosing the shard key
+
+Every hot query either includes the shard key (and hits one shard) or doesn't (and hits all of them). Evaluate candidate keys on five properties:
+
+| Property | Question | Bad sign |
+|---|---|---|
+| **Cardinality** | How many distinct values? | Country, status or boolean: too few values to spread |
+| **Frequency / skew** | Does any single value get a large share of traffic? | A celebrity's user ID; one giant tenant |
+| **Monotonicity** | Do new rows always get the "next" value? | Timestamps or auto-increment IDs with range sharding → every write hits the last shard |
+| **Query isolation** | Does the hottest query include it? | The main query filters by something else, so every request is scatter-gather |
+| **Co-location** | Does data that's transacted together share the key? | A transfer between two accounts spans two shards |
+
+### Worked examples
+
+| System | Hot queries | Shard key | Why |
+|---|---|---|---|
+| Chat | Load the latest messages in a conversation; send a message | `conversation_id` (+ time bucket) | Both hot queries hit one shard; buckets keep partitions bounded |
+| E-commerce orders | My orders; order details | `user_id` | User-scoped reads; an order's line items are co-located with the order |
+| Multi-tenant SaaS | Everything within a tenant | `tenant_id` (with large tenants split further) | Isolation, per-tenant backup and move; transactions stay local |
+| Ride-sharing trips | Trips by rider; active trip by driver | `rider_id` for history; driver state in a separate store | Different access patterns → different stores |
+| Metrics | Series over a time range | `(metric_id, time_bucket)` | Spreads writes; queries hit a few buckets |
+| URL shortener | Look up by code | `short_code` (hashed) | Pure key lookups, uniform |
+
+### Compound keys
+
+Often the best key is a combination: **partition key + sort key** (Cassandra, DynamoDB), or `tenant_id` + `user_id`. The first part decides the shard; the second orders rows within it so range scans work. For example, `PRIMARY KEY ((channel_id, bucket), message_id)` in Cassandra partitions by channel and time bucket, and sorts by message ID.
+
+## 3. Partitioning schemes
+
+```mermaid
+flowchart LR
+  subgraph Range
+    K1["user_id"] --> R1{"0–999k → S1<br/>1M–1.99M → S2<br/>..."}
   end
-  subgraph Range-based
-    K2[key] --> R{range lookup<br/>A–F, G–M, N–Z} --> S2[(shard)]
+  subgraph Hash
+    K2["user_id"] --> H["hash(key)"] --> R2{"partition =<br/>hash mod P"}
   end
-  subgraph Directory-based
-    K3[key] --> D[lookup service<br/>key → shard] --> S3[(shard)]
+  subgraph Directory
+    K3["tenant_id"] --> D[(Lookup table<br/>tenant → shard)]
   end
 ```
 
-| Strategy | Pros | Cons |
+### Range partitioning
+
+Each shard owns a contiguous range of keys (`A–F`, `G–M`, …, or ID ranges).
+- ✅ Range scans and ordered queries are efficient; you can split a hot range in two.
+- ❌ **Hot spots** with monotonic keys (time, sequences); uneven ranges need constant rebalancing.
+- Used by: Bigtable / HBase (tablets), Spanner and CockroachDB (ranges that split automatically), MongoDB range sharding.
+
+### Hash partitioning
+
+Shard = f(hash(key)). The hash scrambles order, so load spreads evenly.
+- ✅ Even distribution with no tuning; immune to monotonic keys.
+- ❌ Range queries must visit every shard; **naive `hash mod N`** remaps almost every key when N changes.
+- Fix: [consistent hashing](/learn/hld/consistent-hashing/), or **fixed logical partitions** (below).
+- Used by: Cassandra (token ring), DynamoDB (partition key hash), Redis Cluster (16,384 hash slots), Citus (distribution column).
+
+### Directory (lookup-based) partitioning
+
+A lookup service maps each key (or key range, or tenant) to a shard.
+- ✅ Total flexibility: move one tenant, isolate a giant customer, place data by region.
+- ❌ An extra lookup per request (cache it aggressively) and a critical dependency that must be highly available.
+- Used for: multi-tenant SaaS (tenant → cell), per-customer data residency.
+
+### Geographic partitioning
+
+Shard by region (`EU`, `US`, `APAC`) to keep data close to users and meet data-residency laws. Usually combined with another scheme inside each region.
+
+### The production default: logical partitions mapped to physical nodes
+
+Hash keys into a **large, fixed** number of logical partitions (say 4,096), and keep a small map from partition to physical database:
+
+```text
+partition = hash(user_id) mod 4096          -- never changes
+node      = partition_map[partition]          -- changes when you rebalance
+```
+
+- Adding capacity = moving **whole partitions** (copy, then flip the map), never re-hashing keys.
+- Start with 4,096 partitions on 4 machines (1,024 each) and grow to 64 machines without changing the hash.
+- Instagram famously used thousands of logical Postgres shards (schemas) mapped onto far fewer physical servers; Vitess, Redis Cluster and DynamoDB use the same idea.
+
+| Scheme | Distribution | Range queries | Rebalancing | Lookup cost |
+|---|---|---|---|---|
+| Range | Can be skewed | ✅ Efficient | Split or merge ranges | Range map |
+| Hash (mod N) | Even | ❌ Scatter | ❌ Moves almost everything | None |
+| Consistent hashing | Even (with vnodes) | ❌ Scatter | ✅ ~1/N moves | Ring lookup |
+| Logical partitions | Even | ❌ Scatter | ✅ Move whole partitions | Small map |
+| Directory | As you choose | Depends | ✅ Any key anywhere | Extra lookup |
+
+## 4. Request routing
+
+Something must turn "key" into "this database server". Three places to put that logic:
+
+| Approach | How | Examples | Trade-offs |
+|---|---|---|---|
+| **Client-side / library** | The app library holds the shard map | Many in-house setups, Redis Cluster clients | Fastest; every client must refresh the map |
+| **Proxy / router tier** | Stateless routers between app and DBs | Vitess `vtgate`, MongoDB `mongos`, ProxySQL | Apps see one endpoint; another hop and tier to run |
+| **Any node forwards** | Clients talk to any node, which forwards or redirects | Cassandra coordinators, Redis Cluster `MOVED`/`ASK` redirects | No separate tier; nodes must share membership (gossip) |
+
+The **shard map** itself usually lives in a strongly consistent store (etcd, ZooKeeper, a config DB). Clients cache it, and handle **stale maps** by retrying on a redirect or "wrong shard" error and refreshing.
+
+## 5. Secondary indexes in a sharded world
+
+You've sharded orders by `user_id`. Now support "find order by `order_number`" or "all orders for `merchant_id`".
+
+```mermaid
+flowchart TB
+  subgraph Local["Local (document-partitioned) index"]
+    Q1[query merchant=42] --> A1[(Shard 1<br/>+ its own index)]
+    Q1 --> A2[(Shard 2<br/>+ its own index)]
+    Q1 --> A3[(Shard 3<br/>+ its own index)]
+  end
+  subgraph Global["Global (term-partitioned) index"]
+    Q2[query merchant=42] --> GI[(Index partition<br/>for merchant 42)] --> B2[(Shard holding<br/>the orders)]
+  end
+```
+
+| | Local index | Global index |
 |---|---|---|
-| **Hash-based** | Even spread; simple | Range queries hit every shard; naive `mod N` remaps almost everything when N changes, so use [consistent hashing](/learn/hld/consistent-hashing/) |
-| **Range-based** | Efficient range scans; easy to split a hot range | Sequential keys (timestamps) create a hot latest shard |
-| **Directory-based** | Move any key anywhere; handles skew | The lookup service is extra latency and a critical dependency |
+| Where it lives | Each shard indexes only its own rows | A separate index, itself partitioned by the indexed value |
+| Writes | One shard, same transaction: consistent | Touch the data shard **and** the index shard: usually **async**, so eventually consistent |
+| Reads | **Scatter-gather** to every shard | One index lookup, then targeted fetches |
+| Examples | Cassandra secondary indexes, MongoDB, Elasticsearch per-shard indexes | DynamoDB Global Secondary Indexes (eventually consistent), Spanner/CockroachDB global indexes (transactional, slower writes) |
 
-Many real systems combine these: hash the key into a fixed number of **logical partitions** (say 4,096), then map partitions to physical machines. Rebalancing then means moving whole partitions, not re-hashing keys.
+**Practical patterns:**
+- **Lookup tables:** maintain `order_number → user_id` in a small key-value table, then route to the right shard.
+- **Embed the shard in the ID:** if the order ID encodes the shard (see section 10), lookup by ID needs no index at all.
+- **Search store:** stream changes (CDC) into Elasticsearch for flexible, eventually consistent queries across shards.
 
-## Problems sharding creates
+## 6. Cross-shard queries
 
-**Cross-shard queries.** "Top 10 posts across all users" must ask every shard and merge the results (scatter-gather), which is slow and fragile. Fix it by keeping a separate, denormalised read model (a search index, or a precomputed leaderboard in Redis), or by changing the key.
+Queries without the shard key must **scatter-gather**: send to every shard, wait, merge.
 
-**Cross-shard transactions.** Moving money between two users on different shards can't use a single local transaction. Options are two-phase commit (slow, blocks during failures), a [saga](/learn/hld/multi-step-processes/) with compensating actions, or choosing a key that keeps both sides on one shard.
+**Why it's worse than it sounds: tail latency amplification.** The query is as slow as the **slowest** shard. If each shard has a 1% chance of a slow response, a query fanning out to 100 shards hits at least one slow shard with probability 1 − 0.99¹⁰⁰ ≈ **63%**. Your p99 becomes your p50.
 
-**Hot shards.** One celebrity or viral event overloads its shard. Fix it by splitting that key into sub-keys (`event_id#0` … `event_id#15`), caching it, or giving it a dedicated shard.
+**Pagination across shards:** "top 20 newest" needs the top 20 from **each** shard, then a merge; deep pages get very expensive. Prefer cursor pagination per shard, or a precomputed index.
 
-**Rebalancing.** Adding shards means moving data while serving traffic: copy in the background, dual-write or replay the change log, then switch reads over. Fixed logical partitions or consistent hashing keep the amount moved small.
+**How to avoid scatter-gather:**
+1. **Choose the key** so hot queries include it.
+2. **Denormalise** into a second copy partitioned by the other key (orders by user **and** orders by merchant, kept in sync via events or CDC).
+3. **Precompute aggregates** (counts, leaderboards) in a separate store updated asynchronously.
+4. **Push analytics elsewhere:** cross-shard reporting goes to a data warehouse (BigQuery, Snowflake, ClickHouse) fed by CDC, never to the OLTP shards.
+5. If you must scatter: set **timeouts**, return **partial results** where acceptable, and use **hedged requests** (send a duplicate to a replica if a shard is slow).
 
-**Unique IDs.** Auto-increment no longer works across shards. Use UUIDs, or time-sortable IDs such as Snowflake (timestamp + machine ID + sequence).
+## 7. Cross-shard transactions
 
-## Replication is not sharding
+Moving money between accounts on different shards, or creating an order (shard by user) that decrements inventory (shard by product).
 
-- **Replication** copies the **same** data to several machines, for read scaling and availability.
-- **Sharding** splits **different** data across machines, for write scaling and capacity.
+| Approach | How | Pros | Cons |
+|---|---|---|---|
+| **Avoid it** | Pick keys so transacted data is co-located (tenant, user, account family) | Plain local ACID | Not always possible |
+| **Two-phase commit (2PC)** | Coordinator: prepare on all, then commit on all | Atomic | Blocking if the coordinator fails; locks held across a network round trip; latency |
+| **Distributed SQL** | Spanner, CockroachDB, YugabyteDB run consensus-backed distributed transactions | Real ACID across shards | Higher write latency, especially multi-region |
+| **Saga** | Sequence of local transactions with compensations | No global locks; resilient | Temporarily inconsistent; compensation logic to write |
+| **Ledger / outbox** | Debit locally + emit an event; credit processes the event idempotently | Simple, auditable | Eventually consistent; needs idempotency |
 
-Production systems do both: each shard has a primary and replicas.
+See [multi-step processes](/learn/hld/multi-step-processes/) for sagas and the outbox in depth.
+
+## 8. Hot spots and skew
+
+Even a good key can produce hot shards: a celebrity account, one enormous tenant, a viral event, Black Friday for one merchant.
+
+**Detect:** per-shard QPS, CPU, storage and p99 latency dashboards; top-N keys by traffic (sampling at the router).
+
+**Mitigate:**
+- **Key salting / write sharding:** append a suffix (`event_123#0` … `#15`) so one logical key spreads over 16 partitions; reads fan out over just those 16 and merge.
+- **Split the partition:** range-based systems split hot ranges automatically (Spanner, CockroachDB, Bigtable). DynamoDB's adaptive capacity shifts throughput toward hot partitions and can isolate hot items.
+- **Dedicated shard** for a giant tenant (directory-based placement).
+- **Cache** hot reads in front; **buffer and aggregate** hot writes (counters) before they reach the shard.
+- **Time bucketing** for partitions that grow forever: `(channel_id, 10-day bucket)` keeps each partition bounded. Discord's message store used exactly this shape.
+
+## 9. Resharding and rebalancing
+
+Data grows; shards fill up; one region needs more capacity. Moving data **while serving traffic** is the hardest operational part of sharding.
+
+### Strategies for when to split
+
+- **Pre-split into many logical partitions** (the default above) and move partitions between machines. No re-hashing ever.
+- **Dynamic splitting:** split a partition when it exceeds a size or load threshold (range-based systems).
+- **Doubling:** go from N to 2N shards where each old shard splits in two (works neatly with `mod 2^k` schemes).
+
+### An online migration playbook
+
+```mermaid
+flowchart LR
+  A[1. Provision<br/>new shard] --> B[2. Backfill<br/>snapshot copy]
+  B --> C[3. Catch up<br/>stream changes via CDC]
+  C --> D[4. Verify<br/>checksums, shadow reads]
+  D --> E[5. Cut over<br/>flip map, brief write pause]
+  E --> F[6. Clean up<br/>delete old copy later]
+```
+
+1. **Provision** the target and mark the partition as "moving".
+2. **Backfill** a consistent snapshot, throttled to protect production.
+3. **Catch up** by replaying the change stream (binlog/WAL via CDC) from the snapshot point.
+4. **Verify** with row counts, checksums, and **shadow reads** (read both, compare, serve the old).
+5. **Cut over:** briefly block writes to that partition (milliseconds to seconds), let replication drain, flip the shard map, resume.
+6. **Clean up** the old copy only after a safety period.
+
+Alternatives: **dual writes** from the application (simpler to start, but racy; prefer CDC), or tools like Vitess resharding workflows, `gh-ost`, or managed database migration services.
+
+## 10. Global IDs
+
+Auto-increment doesn't work across shards (every shard would issue `id = 1`). Options:
+
+| Option | Format | Pros | Cons |
+|---|---|---|---|
+| **UUIDv4** | 128-bit random | Trivial, no coordination | Random inserts fragment B-tree indexes; large; not sortable |
+| **UUIDv7 / ULID** | Timestamp prefix + random | Time-sortable, index friendly, no coordination | 128 bits |
+| **Snowflake** | 64-bit: ~41 bits ms timestamp + ~10 bits machine ID + ~12 bits sequence | Compact, time-sortable, ~4M IDs/s per machine | Needs unique machine IDs; clock skew care |
+| **Shard-embedded ID** | Timestamp + **shard ID** + sequence | Route any request by ID with no lookup | Shard ID bits limit logical shard count |
+| **Ticket server / ranges** | Central service hands out ID blocks | Simple, dense IDs | Central dependency (mitigated by blocks) |
+
+Instagram's well-known scheme packed **41 bits of time, 13 bits of logical shard ID and 10 bits of sequence** into a 64-bit ID generated inside Postgres: sortable by time, and routable to the right shard from the ID alone.
+
+## 11. Operating a sharded fleet
+
+- **Schema migrations** must roll across every shard. Make them backwards compatible (expand → migrate → contract) and automate them.
+- **Backups and restores** happen per shard; test restoring one shard without the others.
+- **Observability per shard:** skew dashboards, slowest shard, largest shard, replication lag per shard.
+- **Blast radius and cells:** group shards into independent **cells** (each with its own app tier) so one bad deploy or hot tenant affects a fraction of users. This is the cell-based architecture used by many large SaaS platforms.
+- **Rebalancing is continuous**, not a one-off project. Build tooling early.
+
+## 12. Real-world designs
+
+- **Instagram (Postgres):** thousands of logical shards as Postgres schemas, mapped onto a smaller number of physical servers; IDs embed the shard.
+- **YouTube / Slack (Vitess):** Vitess shards MySQL by a "keyspace ID" (usually a hash of the sharding key), routes through `vtgate`, and supports online resharding workflows.
+- **Discord (Cassandra, later ScyllaDB):** messages partitioned by `(channel_id, time bucket)` so each partition stays bounded and "latest messages in a channel" is a single-partition read.
+- **DynamoDB:** hashes the partition key into partitions that split automatically by size and throughput, with adaptive capacity for hot keys.
+- **Spanner / CockroachDB:** range partitioning with automatic splits and consensus-replicated ranges, which provides distributed ACID transactions at a latency cost.
+
+## 13. The interview playbook
+
+1. **Decide whether to shard at all**, using the numbers (data size, write QPS).
+2. **List the hot queries**, then **pick the shard key** and say why it satisfies cardinality, skew, monotonicity and query isolation.
+3. **Pick the scheme:** "hash into 1,024 logical partitions mapped to physical shards."
+4. **Address the side effects you created:** secondary lookups (lookup table / global index / search), cross-shard queries (denormalised second view), transactions (co-locate or saga), hot keys (salting, caching).
+5. **Explain growth:** how you add shards online.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows when sharding is needed; picks a reasonable key; knows hash vs range |
+| Senior | Key trade-offs with numbers; secondary indexes; cross-shard queries and transactions; hot-key mitigation |
+| Staff+ | Logical partition design; online resharding; ID scheme; cells and blast radius; operational cost |
+
+<Callout type="warning" title="Common mistakes">
+- Sharding by default without showing one machine isn't enough.
+- A shard key that the hottest query doesn't include, so every request is scatter-gather.
+- Timestamp or auto-increment keys with range sharding (a permanently hot last shard).
+- `hash mod N` with no plan for changing N.
+- Forgetting that unique constraints and auto-increment IDs no longer work across shards.
+</Callout>
+
+## Quick reference
+
+| Problem | Go-to answer |
+|---|---|
+| Spread load evenly | Hash the key into fixed logical partitions |
+| Range scans by time | Partition by entity, sort by time inside the partition; bucket by time |
+| Lookup by a non-shard field | Lookup table or global index (async), or search via CDC |
+| Query across all shards | Denormalised second copy, or warehouse; scatter-gather with timeouts as last resort |
+| Transaction across shards | Co-locate, otherwise saga + outbox; distributed SQL if you need true ACID |
+| Hot key | Salt / split, cache, dedicated shard |
+| Add capacity | Move logical partitions with snapshot + CDC catch-up + verified cutover |
+| IDs | Snowflake / UUIDv7, optionally embedding the shard ID |
 
 <Quiz questions={[
-  { q: "Why is created_at a poor shard key for a high-write table?", options: ["Timestamps are too large", "All new writes go to the shard holding the latest range: a hot spot", "It can't be indexed", "It has low cardinality"], answer: 1, explanation: "Monotonic keys with range sharding send every new write to the same shard." },
-  { q: "What's the main downside of hash-based sharding?", options: ["Uneven data distribution", "Range queries must hit every shard", "It needs a directory service", "It can't scale"], answer: 1, explanation: "Hashing destroys key order, so ranges scatter across all shards." },
-  { q: "A chat app's hottest query is 'load the latest messages in a conversation'. Best shard key?", options: ["sender_id", "message_id", "conversation_id", "created_at"], answer: 2, explanation: "All messages for a conversation then live on one shard, so the hot query hits a single shard." },
-  { q: "What should you try before sharding a read-heavy database?", options: ["Nothing: shard immediately", "Read replicas and caching", "Switching to UDP", "Removing indexes"], answer: 1, explanation: "Read replicas and caches scale reads far more simply than sharding." }
+  { q: "Why is created_at a poor range-sharding key for a high-write table?", options: ["Timestamps are large", "Every new write lands in the shard holding the newest range, creating a permanent hot spot", "It can't be indexed", "It has low cardinality"], answer: 1, explanation: "Monotonic keys plus range partitioning concentrate all inserts on one shard." },
+  { q: "What's the main advantage of hashing into many fixed logical partitions mapped to physical nodes?", options: ["Range scans become efficient", "Adding capacity moves whole partitions without re-hashing any keys", "It removes the need for replication", "It guarantees no hot keys"], answer: 1, explanation: "The key → partition mapping never changes; only the partition → node map does." },
+  { q: "A query fans out to 100 shards, each with a 1% chance of being slow. Roughly how often is the query slow?", options: ["1%", "10%", "~63%", "100%"], answer: 2, explanation: "1 − 0.99^100 ≈ 0.63: fan-out amplifies tail latency." },
+  { q: "DynamoDB Global Secondary Indexes are…", options: ["Strongly consistent and local to each partition", "Partitioned by the indexed attribute and updated asynchronously (eventually consistent)", "Not supported", "Stored on the client"], answer: 1, explanation: "Global indexes are term-partitioned and updated asynchronously, so reads on them can be slightly stale." },
+  { q: "Best way to avoid a cross-shard transaction when creating an order and its line items?", options: ["Use 2PC", "Shard orders and line items by the same key (e.g. user_id) so they're co-located", "Disable transactions", "Use a cache"], answer: 1, explanation: "Co-locating data that's written together keeps the transaction local." },
+  { q: "During an online reshard, what keeps the new shard up to date after the snapshot copy?", options: ["Manual exports", "Replaying the change stream (CDC from the binlog/WAL) from the snapshot point", "Read replicas only", "Clearing the cache"], answer: 1, explanation: "Snapshot + CDC catch-up brings the target current before a brief cutover." },
+  { q: "What does embedding the shard ID inside each generated ID give you?", options: ["Smaller IDs", "Any request with an ID can be routed to its shard without a lookup", "Strong consistency", "Encryption"], answer: 1, explanation: "Instagram-style IDs carry their shard, so lookup by ID needs no directory." }
 ]} />
 
 ## Related
 
-- [Consistent hashing](/learn/hld/consistent-hashing/) · [Data modeling](/learn/hld/data-modeling/) · [Scaling writes](/learn/hld/scaling-writes/)
+- [Consistent hashing](/learn/hld/consistent-hashing/) · [Data modeling](/learn/hld/data-modeling/) · [Scaling writes](/learn/hld/scaling-writes/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Change data capture](/learn/hld/change-data-capture/)
+
+## Further reading
+
+- Kleppmann, *Designing Data-Intensive Applications*, chapter 6 (Partitioning)
+- [Vitess documentation: sharding](https://vitess.io/docs/reference/features/sharding/)
+- [DynamoDB: partitions and data distribution](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.Partitions.html)
+- Instagram Engineering, *Sharding & IDs at Instagram* (2012)
+- Discord Engineering, *How Discord stores billions of messages* (2017)
