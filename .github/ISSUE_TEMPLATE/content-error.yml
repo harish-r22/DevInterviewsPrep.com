@@ -1,0 +1,21 @@
+name: Content error
+description: Something on a page is wrong, outdated or unclear
+labels: [content, bug]
+body:
+  - type: input
+    id: url
+    attributes:
+      label: Page URL
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What's wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Source or suggested fix
+      description: Link to docs, papers or a correction if you have one.

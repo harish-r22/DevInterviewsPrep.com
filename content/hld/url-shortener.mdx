@@ -1,0 +1,204 @@
+---
+title: Design a URL Shortener
+description: Design a service like bit.ly that turns long URLs into short links and redirects billions of clicks quickly and reliably.
+track: hld
+type: problem
+difficulty: easy
+tags: [hashing, caching, key-generation, read-heavy]
+order: 100
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- It's a **read-heavy** key-value lookup: roughly 100 redirects for every link created.
+- The interesting decision is **how to generate short codes** without collisions. A counter encoded in base62, handed out in pre-allocated ranges, is the cleanest answer.
+- Cache popular codes in Redis and serve redirects from the cache; the database only sees misses.
+- Use **302** redirects if you need click analytics, and **301** if you'd rather let browsers cache the redirect.
+</TLDR>
+
+This is the "hello world" of system design. It's often used as a warm-up, or as a mid-level question where the interviewer expects a polished, complete answer. Use it to practise the framework below until it's automatic.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. A user can submit a long URL and receive a short URL.
+2. Visiting the short URL redirects to the original URL.
+3. A user can optionally pick a custom alias (`sho.rt/my-launch`).
+4. A user can optionally set an expiry date.
+
+**Out of scope (say so explicitly)**
+- User accounts and link management dashboards
+- Detailed click analytics (we'll leave a hook for it)
+- Spam and malware URL detection
+
+<Callout type="interview">
+Keep the core list to 3–4 items. Stating what's out of scope shows you're managing time, and the interviewer can always pull something back in.
+</Callout>
+
+## 2. Non-functional requirements
+
+- **Scale:** 100M new links a month, about 10B redirects a month.
+- **Low latency:** redirects in under 50 ms at p99, excluding the user's network.
+- **High availability for redirects:** a broken short link in a marketing email is very visible. Availability matters more than consistency here: a brand-new link taking a second to work everywhere is fine.
+- **Uniqueness:** two different long URLs must never get the same code.
+- **Durability:** links must not disappear before they expire.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Writes | 100M / (30 × 86,400 s) | **~40 writes/s** (peak ~200) |
+| Reads | 10B / (30 × 86,400 s) | **~4,000 reads/s** (peak ~20k) |
+| Read:write ratio | 4,000 / 40 | **~100:1** |
+| Storage per link | code + URL + metadata | ~500 bytes |
+| Storage over 5 years | 100M × 12 × 5 × 500 B | **~3 TB** |
+| Code length | 62⁷ ≈ 3.5 trillion | **7 base62 characters** is plenty |
+
+The takeaway: **writes are trivial, reads are what matter, and the data fits on a few machines.** Don't overbuild the write path.
+
+## 4. Core entities and API
+
+**Entities**
+- `Link`: `short_code` (PK), `long_url`, `created_at`, `expires_at`, `owner_id?`
+
+**API**
+
+```http
+POST /api/v1/links
+Content-Type: application/json
+
+{ "long_url": "https://example.com/very/long/path?x=1", "custom_alias": "my-launch", "expires_at": "2027-01-01T00:00:00Z" }
+
+→ 201 Created
+{ "short_url": "https://sho.rt/my-launch", "short_code": "my-launch" }
+```
+
+```http
+GET /{short_code}
+
+→ 302 Found
+Location: https://example.com/very/long/path?x=1
+```
+
+### 301 vs 302
+
+- **301 Moved Permanently:** browsers and proxies cache the redirect, so repeat clicks never reach you. That's cheaper, but you lose click counts and can't change or expire the link reliably.
+- **302 Found:** every click comes back to your service. Use it if you want analytics or the ability to expire links. Most commercial shorteners use 302.
+
+## 5. High-level design
+
+Build the design one requirement at a time.
+
+### Creating a link
+
+```mermaid
+flowchart LR
+  C[Client] --> GW[API gateway<br/>rate limiting]
+  GW --> W[Write service]
+  W --> KG[Code generator]
+  W --> DB[(Links DB)]
+```
+
+1. The write service validates the URL, normalises it, and checks that any custom alias is free.
+2. It gets a unique short code (see deep dive 1).
+3. It writes `short_code → long_url` to the database with a uniqueness constraint on `short_code`.
+
+### Redirecting
+
+```mermaid
+flowchart LR
+  C[Client] --> CDN[CDN / edge]
+  CDN --> R[Redirect service]
+  R --> RC[(Redis cache)]
+  R -. miss .-> DB[(Links DB)]
+  R -. async click event .-> Q[[Kafka]]
+```
+
+1. The redirect service looks up the code in Redis.
+2. On a miss it reads the database, fills the cache, and returns a 302.
+3. Expired or unknown codes return 404 (or 410 Gone for expired ones).
+4. Optionally, it publishes a click event to a queue for analytics, outside the request path.
+
+**Database choice:** the access pattern is a single-key lookup with no joins, so a key-value or wide-column store (DynamoDB, Cassandra) fits well. PostgreSQL with a primary key on `short_code` also works perfectly at 3 TB. Choose the one you can defend; the interviewer cares about your reasoning, not the brand.
+
+## 6. Deep dives
+
+### Deep dive 1: Generating unique short codes
+
+This is the heart of the problem. There are three common approaches:
+
+**A. Hash the long URL** (MD5/SHA-256, take the first 7 base62 characters)
+- ✅ The same URL always gets the same code, so deduplication comes free.
+- ❌ Collisions are guaranteed eventually. You need a check-and-retry loop (append a salt and rehash), which adds database round-trips on the write path.
+
+**B. Random code + collision check**
+- ✅ Simple, and codes can't be guessed.
+- ❌ Collisions become more frequent as the keyspace fills up; it needs a uniqueness check on every write.
+
+**C. Global counter + base62 encoding** ✅ *recommended*
+- Each new link takes the next integer from a counter, encoded in base62 (`125 → "21"`).
+- ✅ Zero collisions by construction, and short codes.
+- ❌ A single counter is a bottleneck and a single point of failure, and sequential codes can be guessed.
+
+Fix the counter's weaknesses with **range allocation**: a coordinator (ZooKeeper, etcd, or a single database row updated atomically) hands each write server a block of, say, 1,000,000 IDs. Servers assign IDs from their block in memory with no coordination, and only ask for a new block when they run out. If a server crashes, a few unused IDs are wasted, which is harmless in a keyspace of 3.5 trillion.
+
+```python
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def base62(n: int) -> str:
+    if n == 0:
+        return ALPHABET[0]
+    out = []
+    while n:
+        n, r = divmod(n, 62)
+        out.append(ALPHABET[r])
+    return "".join(reversed(out))
+```
+
+To stop people guessing codes, pass the counter through a reversible shuffle (for example a Feistel cipher over the ID space) before encoding. Codes still never collide, but they no longer look sequential.
+
+### Deep dive 2: Scaling redirects to 20k+ QPS
+
+- **Cache:** link popularity is extremely skewed, so a Redis cache with LRU eviction and a ~95% hit rate cuts database reads to about 1k/s at peak. Cache hot links for hours; they never change.
+- **Stateless redirect service:** scale it horizontally behind a load balancer.
+- **Edge:** for very hot links, let the CDN cache the 302 response for a few seconds with `Cache-Control: max-age=…`. Even 5 seconds of edge caching absorbs a viral spike.
+- **Read replicas** for the database if the cache isn't enough.
+
+### Deep dive 3: Custom aliases and the uniqueness guarantee
+
+Custom aliases share the keyspace with generated codes. Rely on the database's **unique constraint**, not a check-then-insert (two requests can both pass the check). On a constraint violation, return `409 Conflict`. To stop custom aliases from ever colliding with future counter values, either reserve a prefix or minimum length for aliases, or have the code generator skip any code that already exists.
+
+### Deep dive 4: Expiry and cleanup
+
+- Check `expires_at` on every read, so an expired link stops working immediately.
+- Set the cache TTL to no more than the time remaining before the link expires.
+- Delete expired rows lazily, with a background sweeper or the database's native TTL (DynamoDB TTL, Cassandra TTL), so storage doesn't grow forever.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Clean API, a working end-to-end design, a sensible code-generation scheme, and adding a cache for reads. |
+| Senior | Compares code-generation options with trade-offs; range allocation; 301 vs 302; cache sizing; handles custom-alias races with a unique constraint. |
+| Staff | Multi-region active-active reads, abuse prevention (malicious URLs, rate limiting), analytics pipeline design, cost reasoning, and proactively steering towards the hardest parts. |
+
+## Common mistakes
+
+- Spending ten minutes on the write path, which handles 40 requests per second.
+- Hashing URLs without addressing collisions.
+- A check-then-insert for uniqueness instead of a database constraint.
+- Forgetting that 301 responses are cached by browsers, which breaks analytics and expiry.
+- Writing analytics synchronously in the redirect path, which adds latency to every click.
+
+<Quiz questions={[
+  { q: "Roughly how many base62 characters do you need for 6 billion links?", options: ["4", "6", "10", "16"], answer: 1, explanation: "62⁶ ≈ 56.8 billion, which comfortably covers 6 billion links. 62⁵ ≈ 916 million is too few." },
+  { q: "Why might a shortener choose 302 over 301?", options: ["302 is faster", "301 isn't supported by mobile browsers", "Browsers cache 301s, so the service loses click data and the ability to expire links", "302 improves SEO"], answer: 2, explanation: "A 301 tells clients the move is permanent, so repeat visits skip your service entirely." },
+  { q: "What's the main weakness of a single global counter, and how does range allocation fix it?", options: ["Collisions; it adds hashing", "Bottleneck and single point of failure; servers get blocks of IDs and assign them locally", "Codes are too long; it shortens them", "It can't support custom aliases; it reserves a prefix"], answer: 1, explanation: "With range allocation, servers only coordinate when they need a new block of IDs, not on every write." },
+  { q: "Two users submit the same custom alias at the same moment. What prevents a duplicate?", options: ["Checking whether the alias exists before inserting", "A unique constraint on short_code in the database", "A longer cache TTL", "Using 301 redirects"], answer: 1, explanation: "Check-then-insert has a race condition. The database's unique constraint makes the insert atomic, so the second insert fails." },
+  { q: "With 20k redirect QPS at peak and a 95% cache hit rate, what QPS reaches the database?", options: ["100", "1,000", "10,000", "19,000"], answer: 1, explanation: "20,000 × 0.05 = 1,000 reads/s." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/): the patterns and failure modes behind deep dive 2.
+- Consistent hashing, rate limiting and unique ID generation (coming soon).

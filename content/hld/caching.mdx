@@ -1,0 +1,186 @@
+---
+title: Caching
+description: Where to put a cache, how to keep it fresh, and what breaks when it fails. The tool you'll reach for in almost every design.
+track: hld
+type: concept
+difficulty: medium
+tags: [caching, redis, performance, consistency]
+order: 30
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- A cache keeps a copy of expensive-to-get data somewhere faster, trading **freshness** for **speed and cost**.
+- Decide three things: **where** the cache lives, **how data gets in** (the access pattern), and **how it gets out** (TTL, eviction, invalidation).
+- Cache-aside with a TTL is the right default for read-heavy workloads. Say so, then justify anything fancier.
+- The hard parts are invalidation, hot keys and stampedes. That's where interviewers will push.
+</TLDR>
+
+## Why it matters in interviews
+
+Almost every design problem has a read path that is far busier than its write path: a feed, a product page, a short-link redirect. A cache is usually how you hit a latency target like "p99 under 100 ms" without scaling the database to absurd sizes. Interviewers expect you to add one, but what they're really grading is whether you understand **what you gave up** (fresh data) and **what can go wrong** (stampedes, inconsistency, a cold cache after a restart).
+
+## Where a cache can live
+
+Data passes through several layers on its way to the user, and each one is a place to cache:
+
+```mermaid
+flowchart LR
+  U[User] --> B[Browser cache]
+  B --> CDN[CDN edge]
+  CDN --> LB[Load balancer]
+  LB --> APP[App server<br/>in-process cache]
+  APP --> R[(Distributed cache<br/>Redis / Memcached)]
+  R --> DB[(Database<br/>+ its buffer pool)]
+```
+
+| Layer | Good for | Watch out for |
+|---|---|---|
+| Browser / client | Static assets, per-user data that rarely changes | You can't purge it; rely on short TTLs or versioned URLs |
+| CDN | Images, video, JS/CSS, public API responses | Personalised data; purge latency of seconds to minutes |
+| In-process (app memory) | Tiny, very hot, read-only data (config, feature flags) | Each server has its own copy, so they drift apart; memory pressure |
+| Distributed cache (Redis, Memcached) | Shared hot data: sessions, objects, computed results | Network hop (~0.5–1 ms), another system to run and scale |
+| Database buffer pool | Automatic, free | You don't control it; it doesn't help once the DB is CPU-bound |
+
+<Callout type="interview">
+In most designs, say: "CDN for static content, Redis as a shared cache in front of the database for hot reads." Add an in-process cache only for something specific, like a hot-key problem.
+</Callout>
+
+## How data gets in: caching patterns
+
+### Cache-aside (lazy loading)
+
+The application owns the logic. On a read it checks the cache; on a miss it reads the database and populates the cache.
+
+```python
+def get_user(user_id):
+    user = cache.get(f"user:{user_id}")
+    if user is None:                      # miss
+        user = db.query_user(user_id)
+        cache.set(f"user:{user_id}", user, ttl=300)
+    return user
+
+def update_user(user_id, fields):
+    db.update_user(user_id, fields)
+    cache.delete(f"user:{user_id}")       # invalidate, don't update
+```
+
+- **Pros:** only data that's actually requested is cached; if the cache dies, the app still works (slower).
+- **Cons:** the first request for each key is slow; a short window of stale data is possible.
+- **Why delete instead of update on write?** If two writers race, updating the cache can leave it holding the *older* value. Deleting means the next read fetches whatever is currently in the database.
+
+### Read-through
+
+Like cache-aside, but the cache itself loads from the database on a miss (a library or proxy does it). It makes the app code simpler, but it's the same behaviour.
+
+### Write-through
+
+Every write goes to the cache **and** the database before it's acknowledged. Reads are always warm and fresh, but writes are slower and you cache data that may never be read.
+
+### Write-behind (write-back)
+
+Writes go to the cache and are flushed to the database asynchronously in batches. Writes are very fast and the database load is smoothed out, but **you can lose data** if the cache node dies before flushing. Only use it when losing a little data is acceptable: view counters, analytics, likes.
+
+| Pattern | Read latency | Write latency | Freshness | Data-loss risk |
+|---|---|---|---|---|
+| Cache-aside | Miss is slow | Normal | TTL-bounded staleness | None |
+| Read-through | Miss is slow | Normal | TTL-bounded staleness | None |
+| Write-through | Always fast | Slower | Fresh | None |
+| Write-behind | Always fast | Fastest | Fresh in cache | **Yes** |
+
+## How data gets out
+
+### TTL (time to live)
+
+Each entry expires after a fixed time. TTL is your safety net: even if invalidation has a bug, staleness is bounded. Pick it by asking "how stale can this be before a user notices or it costs money?" A profile picture can be stale for hours. An account balance, never.
+
+<Callout type="tip">
+Add random **jitter** to TTLs (for example 300 s ± 10%). If a million keys are written at the same moment with the same TTL, they also expire at the same moment and hit the database all at once.
+</Callout>
+
+### Eviction policies
+
+When the cache is full, something has to go.
+
+- **LRU (least recently used):** the default almost everywhere, and a good fit for most workloads.
+- **LFU (least frequently used):** better when popularity is stable over time and you don't want one burst of scanning to flush out genuinely hot keys.
+- **FIFO / random:** simple and cheap, and occasionally good enough.
+
+Redis offers settings like `allkeys-lru` and `allkeys-lfu`. Naming one shows you've actually run a cache.
+
+### Explicit invalidation
+
+Delete or update the key when the source data changes. You can do it inline in the write path (shown above), or by reading the database's change log (CDC, for example Debezium → Kafka → invalidator). That second approach catches writes from every service, not just the one that remembered to invalidate.
+
+## What goes wrong (the deep-dive material)
+
+### Cache stampede (thundering herd)
+
+A hot key expires, and 10,000 concurrent requests all miss and hit the database at the same moment.
+
+Fixes, roughly in order of how often they're used:
+1. **Request coalescing / locking:** the first request that misses takes a short lock (`SET key:lock NX PX 5000`) and rebuilds the value; the others wait briefly or get the stale value.
+2. **Stale-while-revalidate:** keep serving the expired value while one background job refreshes it.
+3. **Probabilistic early refresh:** each request has a small, growing chance of refreshing the key *before* it expires, so expiry never lands on everyone at once.
+
+### Hot keys
+
+One key (a celebrity's profile, a viral link) gets so much traffic that the single cache shard holding it maxes out.
+
+- Add a small **in-process cache** with a TTL of a few seconds in front of Redis for that key.
+- **Replicate** the key across shards (`key#1` … `key#N`) and have each read pick a copy at random.
+- Use Redis read replicas for read-heavy keys.
+
+### Cache penetration
+
+Requests for keys that **don't exist** always miss and always hit the database. This happens through bugs, and sometimes on purpose as an attack.
+
+- Cache the "not found" result too, with a short TTL.
+- Put a **Bloom filter** of valid IDs in front, so requests for IDs that can't exist are rejected cheaply.
+
+### Inconsistency between cache and database
+
+With cache-aside, there's a classic race: reader A misses and reads the *old* value from the database → writer B updates the database and deletes the cache key → A writes the old value into the cache. Mitigations: short TTLs, delayed double-delete (delete again a few hundred ms after the write), or versioned values where a write is only accepted if its version is newer. Be honest that a cache usually gives you **eventual** consistency. If a piece of data needs strong consistency, read it from the primary database.
+
+### Cold start and cache failure
+
+If Redis restarts empty, the full read traffic lands on a database sized for a 95% hit rate. Plan for it: warm the cache from a snapshot or replay recent popular keys, put rate limits and circuit breakers in front of the database, and run Redis with replicas and automatic failover (Sentinel or Cluster).
+
+## Sizing a cache
+
+A quick back-of-the-envelope calculation always lands well:
+
+- Hot set = the share of objects that get most of the traffic (often about 20% get 80% of reads).
+- Example: 100M objects × 1 KB × 20% hot = **~20 GB**. That fits comfortably in one large Redis node, or a small cluster for headroom and redundancy.
+- Database read QPS after the cache = total reads × (1 − hit rate). At 50k reads/s with a 95% hit rate, the database sees 2.5k reads/s.
+
+## Common interview follow-ups
+
+- "Your cache cluster goes down. What happens?"
+- "How do you keep the cache consistent when another service writes to the same table?"
+- "One key is getting 500k QPS. What do you do?"
+- "Why not just cache everything with write-through?"
+- "How would you pick a TTL for this data?"
+
+<Callout type="interview" title="When to bring it up">
+Bring up caching after your basic high-level design works end to end, usually when you address a latency or read-scale requirement. Name the pattern, the TTL and the eviction policy in one sentence, then move on until the interviewer digs in.
+</Callout>
+
+<Quiz questions={[
+  { q: "With cache-aside, why do most designs delete the cache key on write instead of updating it?", options: ["Deleting is faster than writing", "Updating can leave an older value in the cache when writes race", "Redis doesn't support updates", "It saves memory"], answer: 1, explanation: "Two concurrent writers can apply their cache updates in the opposite order from their database writes. Deleting forces the next read to fetch the current value from the database." },
+  { q: "Which pattern risks losing acknowledged writes if a cache node crashes?", options: ["Cache-aside", "Read-through", "Write-through", "Write-behind"], answer: 3, explanation: "Write-behind acknowledges the write once it's in the cache and flushes to the database later, so anything not yet flushed is lost in a crash." },
+  { q: "A viral key's expiry causes thousands of simultaneous database queries. What is this called, and what is a standard fix?", options: ["Cache penetration; Bloom filter", "Cache stampede; request coalescing with a lock", "Hot partition; resharding", "Cold start; cache warming"], answer: 1, explanation: "A stampede is many misses on the same key at once. Letting one request rebuild the value while the others wait or get the stale value prevents it." },
+  { q: "Attackers request random non-existent IDs to bypass your cache. Which mitigation fits best?", options: ["Longer TTLs", "Switching to LFU eviction", "Caching negative results and/or a Bloom filter", "Write-through caching"], answer: 2, explanation: "This is cache penetration. Negative caching and Bloom filters stop requests for missing keys from reaching the database." },
+  { q: "You have 50k reads/s and a 90% hit rate. Roughly how many reads/s reach the database?", options: ["500", "5,000", "45,000", "50,000"], answer: 1, explanation: "Misses = 50,000 × (1 − 0.90) = 5,000 reads/s." }
+]} />
+
+## Related
+
+- [Design a URL Shortener](/learn/hld/url-shortener/): a read-heavy workload where caching does most of the work.
+- Consistent hashing, Redis Cluster and CDNs (coming soon).
+
+## Further reading
+
+- [Redis documentation: key eviction](https://redis.io/docs/latest/develop/reference/eviction/)
+- [AWS whitepaper: Database caching strategies using Redis](https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/welcome.html)
+- Vattani et al., *Optimal Probabilistic Cache Stampede Prevention* (VLDB 2015)

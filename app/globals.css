@@ -1,0 +1,54 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+}
+.dark {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+html {
+  scroll-padding-top: 5rem;
+}
+
+/* Article typography */
+.article {
+  @apply prose prose-zinc max-w-none dark:prose-invert;
+  @apply prose-headings:scroll-mt-20 prose-headings:font-semibold prose-headings:tracking-tight;
+  @apply prose-a:text-sky-700 prose-a:no-underline hover:prose-a:underline dark:prose-a:text-sky-400;
+  @apply prose-code:before:content-none prose-code:after:content-none;
+  @apply prose-th:text-left;
+  line-height: 1.75;
+}
+.article :not(pre) > code {
+  @apply rounded bg-zinc-100 px-1.5 py-0.5 text-[0.88em] font-medium dark:bg-zinc-800;
+}
+.article .heading-anchor {
+  @apply text-inherit no-underline hover:no-underline;
+}
+.article h2 {
+  @apply mt-14 border-b border-zinc-200 pb-2 dark:border-zinc-800;
+}
+
+/* Shiki dual theme (defaultColor: false emits CSS variables) */
+.article pre.shiki {
+  @apply rounded-xl border border-zinc-200 text-[0.85rem] leading-relaxed dark:border-zinc-800;
+  background-color: var(--shiki-light-bg);
+}
+.article pre.shiki span {
+  color: var(--shiki-light);
+}
+.dark .article pre.shiki {
+  background-color: var(--shiki-dark-bg);
+}
+.dark .article pre.shiki span {
+  color: var(--shiki-dark);
+}

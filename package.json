@@ -1,0 +1,43 @@
+{
+  "name": "devinterviewsprep",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Free, open-source interview prep for system design, GenAI, RAG, agents, MCP and ML.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build && pagefind --site out",
+    "start": "npx serve out",
+    "lint:content": "node scripts/lint-content.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mdx-js/mdx": "^3.1.1",
+    "@shikijs/rehype": "^4.6.0",
+    "clsx": "^2.1.1",
+    "github-slugger": "^2.0.0",
+    "gray-matter": "^4.0.3",
+    "lucide-react": "^1.84.0",
+    "mermaid": "^12.4.0",
+    "next": "^15.5.29",
+    "next-themes": "^0.4.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "rehype-autolink-headings": "^7.1.0",
+    "rehype-slug": "^6.0.0",
+    "remark-gfm": "^4.0.1",
+    "shiki": "^4.6.0",
+    "unist-util-visit": "^5.2.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@tailwindcss/typography": "^0.5.20",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "pagefind": "^1.6.0",
+    "postcss": "^8.5.34",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3"
+  }
+}

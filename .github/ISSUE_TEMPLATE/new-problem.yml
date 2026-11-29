@@ -1,0 +1,27 @@
+name: New design problem
+description: Suggest a system design problem to add
+labels: [content, new-problem]
+body:
+  - type: input
+    id: title
+    attributes:
+      label: Problem
+      placeholder: e.g. Design a ride-sharing service
+    validations:
+      required: true
+  - type: dropdown
+    id: track
+    attributes:
+      label: Track
+      options: [System Design, ML System Design, AI System Design]
+  - type: textarea
+    id: notes
+    attributes:
+      label: What makes this problem interesting?
+      description: Key trade-offs or deep dives it tests.
+  - type: checkboxes
+    id: write
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd like to write this problem myself

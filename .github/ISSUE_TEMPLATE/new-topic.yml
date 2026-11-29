@@ -1,0 +1,28 @@
+name: New topic request
+description: Suggest a concept page that should exist
+labels: [content, new-topic]
+body:
+  - type: dropdown
+    id: track
+    attributes:
+      label: Track
+      options: [System Design, GenAI, RAG, Agents, MCP, ML, AI System Design]
+    validations:
+      required: true
+  - type: input
+    id: topic
+    attributes:
+      label: Topic
+      placeholder: e.g. Consistent hashing
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters in interviews
+  - type: checkboxes
+    id: write
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd like to write this page myself
