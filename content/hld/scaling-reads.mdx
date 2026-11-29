@@ -1,91 +1,267 @@
 ---
 title: Scaling reads
-description: The step-by-step playbook for read-heavy systems, from indexes and replicas to caches, CDNs and precomputed views.
+description: An architect-level playbook for read-heavy systems, covering diagnosis, query optimisation, replicas and replication lag, caching layers, CDN and edge, precomputed read models and fan-out, hot keys, client-side techniques and geo-distributed reads.
 track: hld
 type: concept
 difficulty: medium
-tags: [scalability, caching, replication, read-heavy]
+tags: [scalability, caching, replication, cqrs, fan-out, read-heavy, cdn]
 order: 20
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Most products are **read-heavy** (often 10:1 to 1000:1). Scale reads in order of cost: **optimise queries → read replicas → caching → CDN → precomputed (denormalised) views**.
-- Each step trades **freshness** and **complexity** for throughput. Know which data can be stale and for how long.
-- Watch for **hot keys** (one viral item) and **replication lag** (users not seeing their own writes).
+- Most products are **read-heavy** (10:1 to 1000:1). Scale reads by climbing a ladder, cheapest first: **measure → optimise queries → bigger box + connection pooling → read replicas → caching → CDN / edge → precomputed read models → specialised read stores → geo-distribution**.
+- Every rung trades **freshness, consistency or complexity** for throughput. Say which data can be stale, by how much, and for whom.
+- Replicas bring **replication lag**. Engineer **read-your-writes** and **monotonic reads** explicitly.
+- **Precomputation** (fan-out on write, materialised views, search indexes) moves work from many reads to fewer writes. The celebrity problem needs a **hybrid push/pull** design.
+- Hot keys and thundering herds can break any layer: **coalesce, replicate, and absorb at the edge**.
 </TLDR>
 
-## When this pattern applies
+## 1. Recognising a read-scaling problem
 
-You'll recognise it from requirements like "100M users browse, a few post", "p99 under 200 ms for the feed", or "the product page gets 50k views a second". Feeds, catalogues, URL redirects, profiles, search results and leaderboards all fit.
+Signals in the requirements:
+- "100M daily users browse; 1% create content."
+- "Feed / product page / profile in under 200 ms at p99."
+- "A single item can go viral" (hot keys).
+- "Global users" (latency is distance-bound).
 
-## The playbook, cheapest first
+**Quantify it** (see [numbers to know](/learn/hld/numbers-to-know/)): 100M DAU × 50 reads a day ≈ 5B reads a day ≈ **58k reads/s average**, maybe 150–250k at peak. A single well-indexed Postgres primary might serve 10–50k simple reads per second; a Redis node, 100k+ operations per second. So you need a few rungs of the ladder, not all of them.
 
 ```mermaid
 flowchart LR
-  A[1. Indexes &<br/>query tuning] --> B[2. Read replicas]
-  B --> C[3. Cache<br/>Redis]
-  C --> D[4. CDN / edge]
-  D --> E[5. Precomputed<br/>views]
+  M[0. Measure] --> Q[1. Optimise<br/>queries]
+  Q --> V[2. Bigger box<br/>+ pooling]
+  V --> R[3. Read<br/>replicas]
+  R --> C[4. Cache]
+  C --> E[5. CDN /<br/>edge]
+  E --> P[6. Precomputed<br/>read models]
+  P --> S[7. Specialised<br/>read stores]
+  S --> G[8. Geo-distributed<br/>reads]
 ```
 
-### 1. Make the database fast first
+## 2. Rung 0: find the real bottleneck
 
-Add the right [indexes](/learn/hld/database-indexing/), avoid N+1 queries, and select only the columns you need. A well-indexed query on one Postgres instance handles thousands of reads per second. It's free, and it's often enough.
+Before adding infrastructure, find out **what** is saturated:
 
-### 2. Read replicas
+| Symptom | Likely cause | First fix |
+|---|---|---|
+| Database CPU high, a few queries dominate | Missing or wrong indexes, bad plans | `EXPLAIN ANALYZE`, add composite or covering indexes |
+| Many tiny queries per request | **N+1** queries from an ORM | Batch loading (`WHERE id IN (...)`), joins, DataLoader |
+| Disk I/O high, cache hit ratio low | Working set larger than RAM | More RAM, covering indexes, caching, archiving cold rows |
+| Connection errors or timeouts at moderate QPS | Too many connections | Connection pooler (PgBouncer), fewer app-side pools |
+| Lock waits on reads | Long write transactions blocking, or `SELECT … FOR UPDATE` misuse | Shorter transactions; MVCC reads don't block in Postgres |
+| Latency fine at the database, slow end-to-end | Network hops, serial service calls | Parallelise calls, BFF aggregation, co-location |
 
-Copy the primary's data to replicas asynchronously and send reads to them. Throughput scales roughly linearly with the number of replicas.
+Use the database's slow query log and statistics (`pg_stat_statements`), APM traces and per-endpoint latency breakdowns.
 
-- **Catch: replication lag.** A replica may be a few milliseconds to seconds behind, so a user who just posted might not see their post. Route **a user's reads to the primary briefly after they write** (read-your-writes), or read from a replica that has caught up to the user's last write.
-- Replicas don't help with **write** throughput.
+## 3. Rung 1–2: query optimisation, bigger machines, pooling
 
-### 3. Caching
+- **Indexes that match the hot queries** (composite, covering, partial). See [database indexing](/learn/hld/database-indexing/).
+- **Select only the needed columns**, especially avoiding large text or JSON columns in list views.
+- **Paginate with cursors**, never deep offsets.
+- **Kill N+1 patterns**: one query per page, not one per row.
+- **Denormalise a column or two** to avoid a hot join (e.g. `author_name` on posts).
+- **Vertical scaling** is underrated: more RAM means more of the working set in the buffer cache. It's the cheapest win until about the largest instance size.
+- **Connection pooling:** thousands of app instances each holding 20 connections can exhaust the database's connection limit long before CPU does. Use a transaction-level pooler in front.
 
-Put Redis or Memcached in front of the database for hot data. With a 95% hit rate, the database sees only 5% of reads. See [caching](/learn/hld/caching/) for patterns (cache-aside, TTLs) and failure modes (stampedes, hot keys).
+## 4. Rung 3: read replicas
 
-### 4. CDN and edge caching
+The primary streams its write-ahead log to replicas; reads are spread across them.
 
-For content that's the same for many users (images, video, static pages, public API responses), cache at the CDN. Requests are served from a location close to the user and never reach your servers.
+```mermaid
+flowchart LR
+  W[Writes] --> P[(Primary)]
+  P -- WAL stream --> R1[(Replica 1)]
+  P -- WAL stream --> R2[(Replica 2)]
+  P -- WAL stream --> R3[(Analytics replica)]
+  APP[App reads] --> RP{Read router}
+  RP --> R1
+  RP --> R2
+  BI[Reports] --> R3
+```
 
-### 5. Precompute: denormalised read models
+**Benefits:** near-linear read throughput; replicas double as failover targets; you can isolate heavy analytical queries on a dedicated replica.
 
-When even a cached query is too expensive to compute, **compute the answer ahead of time**, when data is written:
+**Limits:**
+- Every replica is a **full copy**, so it doesn't help when data size or **write** volume is the problem.
+- Replicas must replay **all** writes; with heavy writes they lag or fall behind.
+- Practical limits of roughly 5–15 replicas per primary before replication fan-out and management become painful (cascading replicas help).
 
-- **Fan-out on write:** when someone posts, push the post ID into each follower's precomputed feed list.
-- **Materialised counters:** keep `like_count` on the post instead of running `COUNT(*)` on every view.
-- **Search indexes:** stream changes into Elasticsearch so search never touches the primary database.
+### Replication lag and the anomalies it causes
 
-This shifts work from reads (frequent) to writes (rare), at the cost of more storage and slightly stale data.
+Asynchronous replicas trail the primary by milliseconds normally, and by seconds to minutes under load or during long-running transactions.
 
-## Hot keys
+| Anomaly | Example | Fix |
+|---|---|---|
+| **Read-your-writes violation** | User edits a profile, refreshes, sees the old one | Route that user's reads to the primary for N seconds after a write; or record the write's log position (LSN/GTID) in the session and only read from replicas that have replayed past it |
+| **Non-monotonic reads** | A comment appears, then disappears on refresh (different replicas) | Pin each user or session to one replica (hash user ID → replica) |
+| **Causal violations** | A reply is visible before the comment it answers | Read related data from the same replica; or keep causally related data in one partition |
+| **Stale decision** | Checking stock on a replica before selling | Never make correctness decisions from replicas; read the primary or use conditional writes |
 
-One item can be so popular that its cache shard maxes out: a celebrity profile, a viral video, the Super Bowl stream.
+**Monitor lag** (seconds behind, bytes behind) and remove lagging replicas from the read pool automatically.
 
-- **Replicate the hot key** across several cache nodes (`key#1` … `key#8`) and pick a copy at random on each read.
-- **Local in-process cache** with a TTL of a few seconds on each app server, in front of Redis.
-- **Request coalescing** so a thousand concurrent misses become one database query.
+## 5. Rung 4: caching
 
-## Trade-offs to state out loud
+The biggest multiplier for repeated reads. Key decisions, covered in depth in [caching](/learn/hld/caching/):
+- **What:** objects, query results, rendered fragments.
+- **Where:** in-process L1 for hot keys, Redis or Memcached L2 for shared data.
+- **How:** cache-aside, delete after commit, TTL per data type with jitter.
+- **Protection:** single-flight against stampedes, negative caching against penetration, a circuit breaker for cache outages.
 
-| Technique | Read gain | Staleness | Complexity |
-|---|---|---|---|
-| Indexes | Large for targeted queries | None | Low |
-| Read replicas | Linear with the number of replicas | Milliseconds to seconds | Low |
-| Cache | Very large | TTL-bounded | Medium (invalidation) |
-| CDN | Huge for shared content | TTL-bounded; purges are slow | Low to medium |
-| Precomputed views | Huge | Seconds (async pipeline) | High |
+At a 95% hit ratio, 200k reads/s becomes 10k/s at the database: replicas and cache together cover most systems.
 
-<Callout type="interview">
-Don't jump straight to the most complex option. Say: "Reads are 100 times writes. I'll start with read replicas and a Redis cache for hot items. If the feed query is still too expensive, I'll precompute feeds on write." That shows judgement.
+## 6. Rung 5: CDN and edge
+
+For content that's **the same for many users**, the CDN is the cheapest and fastest read path there is.
+
+- **Static assets and media:** versioned URLs, long TTLs.
+- **Public API responses** (event listings, product catalogue, public profiles): `Cache-Control: public, s-maxage=30, stale-while-revalidate=60`. Even a 5–30 second TTL absorbs enormous spikes.
+- **Cache key hygiene:** strip irrelevant query parameters; use `Vary` carefully (`Vary: Accept-Encoding` fine; `Vary: Cookie` destroys hit rates).
+- **Targeted purges:** surrogate keys or cache tags (e.g. tag every response containing event 42 with `event-42`, then purge by tag when it changes).
+- **Personalised pages:** cache the **shared shell** at the edge and fetch the small personalised part separately, or personalise in edge compute (Workers, Lambda@Edge).
+- **Origin shield:** a mid-tier cache so a global miss produces one origin request, not one per PoP.
+
+## 7. Rung 6: precomputed read models
+
+When the read itself is expensive (aggregations, joins across services, ranking), **compute it before it's asked for**. This is **CQRS** in spirit: a write model optimised for correctness, read models optimised for queries.
+
+| Read model | Example | Built by |
+|---|---|---|
+| Counters | `like_count`, `follower_count` | Atomic increments or async aggregation |
+| Materialised view | Event sales summary | Scheduled refresh or streaming job |
+| Precomputed feed / timeline | Each user's home timeline as a list of post IDs | Fan-out workers on new posts |
+| Search document | Product + seller + reviews flattened | CDC → indexer |
+| Leaderboard | Top 100 per game | Redis sorted set, updated on score events |
+| Recommendations | "Because you watched…" | Batch / streaming ML pipeline |
+
+**Rules:** the source of truth stays normalised; read models are **derived, disposable and rebuildable** (replay events or backfill); each documents its staleness.
+
+### Fan-out on write vs. fan-out on read (the news feed problem)
+
+| | Fan-out on write (push) | Fan-out on read (pull) |
+|---|---|---|
+| On post | Insert the post ID into every follower's timeline | Store once |
+| On read | Read one precomputed list: **fast** | Query everyone the user follows and merge: **slow** |
+| Cost driver | Followers per post | Followees per user × reads |
+| Breaks when | A celebrity with 100M followers posts: 100M writes | Users follow thousands of accounts |
+
+**The hybrid** (what large social networks do): push for normal accounts; **pull for celebrities** (above a follower threshold). At read time, merge the user's precomputed timeline with recent posts from the few celebrities they follow, then rank. Skip fan-out to **inactive users** and build their timeline on demand when they return.
+
+```mermaid
+flowchart LR
+  P[New post] --> D{Author has<br/>huge following?}
+  D -- no --> F[Fan-out workers] --> T[(Timeline cache<br/>per follower)]
+  D -- yes --> CP[(Celebrity posts<br/>store)]
+  R[Read feed] --> T
+  R --> CP
+  T --> M[Merge + rank]
+  CP --> M
+```
+
+## 8. Rung 7: specialised read stores
+
+Route each query shape to a store built for it, fed from the source of truth by CDC:
+
+| Query shape | Store |
+|---|---|
+| Full-text, faceted search, relevance | Elasticsearch / OpenSearch |
+| Analytics, dashboards, aggregations over billions of rows | ClickHouse, BigQuery, Snowflake, Druid, Pinot |
+| Graph traversals | Graph database or precomputed adjacency |
+| Geospatial "nearby" | PostGIS, Redis GEO, an in-memory geo index |
+| Similarity | Vector index |
+
+This also **protects the OLTP database** from expensive, unpredictable queries.
+
+## 9. Hot keys and thundering herds
+
+One object can receive a huge share of reads: a celebrity profile, a viral video, the homepage, a flash-sale item.
+
+| Technique | Layer | How it helps |
+|---|---|---|
+| CDN caching (even 1–5 s) | Edge | Absorbs most of the traffic before your servers |
+| Request coalescing / single-flight | App, CDN | 10,000 concurrent misses → 1 backend fetch |
+| In-process L1 cache with a short TTL | App | Each server answers locally; Redis sees about 1 request per server per TTL |
+| Key replication (`key#0…#N`) | Cache | Spreads one key over N cache shards |
+| Read from cache replicas | Cache | More nodes serving the same shard |
+| Precompute and push | Read model | Never compute the hot object on demand |
+
+**Detect** hot keys proactively: per-key sampling at proxies, Redis hot-key detection, per-object request metrics. Viral content gives no warning.
+
+## 10. Client-side techniques
+
+The fastest read is the one never sent:
+- **Client caching** with HTTP semantics (`ETag` → `304`), and on-device storage for mobile.
+- **Prefetching** the next page or the likely next screen; **lazy-loading** below-the-fold content.
+- **Batching** several small requests into one; **BFF / GraphQL** aggregation so a screen needs one round trip.
+- **Optimistic UI**: show the user's own change immediately while the write propagates (this also hides replica lag for the writer).
+- **Offline-first sync** for mobile apps that read heavily from a local database.
+
+## 11. Geo-distributed reads
+
+For global users, read latency is dominated by distance:
+- **Regional caches and replicas** in each region; writes still go to the home region.
+- **Follower / stale reads** in distributed SQL (CockroachDB follower reads, Spanner stale reads): read slightly old data from a nearby replica without a cross-region round trip.
+- **Edge caching** for shared data; **regional home placement** for user-specific data (EU users' data lives in the EU).
+- Be explicit about **cross-region staleness** and read-your-writes (route a user's reads to their home region after writes).
+
+## 12. Consistency trade-offs, side by side
+
+| Technique | Throughput gain | Typical staleness | Consistency risk | Complexity |
+|---|---|---|---|---|
+| Query and index tuning | 2–100x for targeted queries | None | None | Low |
+| Read replicas | ~N× | ms – seconds | Read-your-writes, monotonic | Low–Medium |
+| Distributed cache | 10–100x | TTL / invalidation lag | Stale sets, invalidation bugs | Medium |
+| CDN | Huge for shared content | TTL, purge latency | Stale public content; key mistakes can leak data | Low–Medium |
+| Precomputed read models | Huge | Pipeline lag (seconds) | Rebuild and backfill needed | High |
+| Specialised stores | Enables new queries | Pipeline lag | Drift; reindexing | Medium–High |
+
+## 13. Worked example: a news feed at 100M DAU
+
+- **Reads:** 100M × 30 feed loads a day ≈ 35k/s average, about 100k/s peak. **Writes:** 100M × 0.2 posts a day ≈ 230/s.
+- **Design:** posts in a sharded store (by `author_id`); timelines precomputed in a Redis cluster as capped lists of about 800 post IDs per active user; hybrid fan-out with a celebrity threshold.
+- **Read path:** gateway → feed service → Redis timeline (1 call) → batch-fetch post objects from the post cache (1 `MGET`) → merge celebrity posts → rank → return. Two or three cache round trips, no database on the hot path.
+- **Protection:** post objects cached with L1 for viral posts; single-flight on misses; CDN for media.
+- **Staleness:** new posts appear in followers' feeds within seconds (fan-out lag), which is acceptable. The author sees their own post immediately via optimistic UI and read-your-writes.
+
+## 14. The interview playbook
+
+1. **Quantify** the read QPS and the read:write ratio.
+2. **Start cheap:** indexes, then replicas, then cache. Explain why each is or isn't enough.
+3. **Name the staleness** each layer introduces, and fix read-your-writes for the writer.
+4. **Precompute** when reads are expensive (feeds, counts), with a hybrid for skewed fan-out.
+5. **Handle hot keys** explicitly (CDN, L1, coalescing).
+6. **Mention global** latency if users are worldwide.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Indexes, replicas and a cache in the right order |
+| Senior | Replication lag anomalies and fixes; cache strategy and stampedes; fan-out trade-offs with numbers; hot keys |
+| Staff+ | CQRS and read-model architecture with CDC; hybrid fan-out economics; edge strategy; geo-distributed reads and consistency |
+
+<Callout type="warning" title="Common mistakes">
+- Jumping to sharding or exotic stores when indexes, replicas and a cache would do.
+- Adding replicas without handling read-your-writes.
+- Pure fan-out on write with no plan for celebrities.
+- Treating the cache as the source of truth.
+- Ignoring the cost of misses when the cache is cold or down.
 </Callout>
 
 <Quiz questions={[
-  { q: "A user edits a post and immediately sees the old version. You use read replicas. What's the likely cause and fix?", options: ["Cache TTL too long; remove the cache", "Replication lag; route that user's reads to the primary briefly after a write", "Wrong index; add one", "CDN; purge it"], answer: 1, explanation: "Asynchronous replicas lag behind the primary; read-your-writes routing fixes it for the writer." },
-  { q: "Which technique shifts work from read time to write time?", options: ["Read replicas", "Precomputed / denormalised views (e.g. fan-out on write)", "Indexes", "Load balancing"], answer: 1, explanation: "Precomputation builds the answer when data changes, so reads become simple lookups." },
-  { q: "One viral item's cache key overwhelms a single Redis shard. Which fix fits?", options: ["Increase the TTL", "Replicate the key across shards and/or add a short-lived local in-process cache", "Add a database index", "Switch to offset pagination"], answer: 1, explanation: "Spreading copies of the hot key, or absorbing reads locally, removes the single-shard bottleneck." }
+  { q: "Your API makes 1 query for 50 posts, then 1 query per post for the author: 51 queries. What is this, and the fix?", options: ["Cache stampede; add a lock", "N+1 queries; batch-load authors with WHERE id IN (...) or a join", "Replication lag; read the primary", "Hot key; replicate it"], answer: 1, explanation: "Batching turns N+1 round trips into 2." },
+  { q: "A user posts a comment, refreshes, and it's gone; refreshes again and it's back. Most likely cause?", options: ["Cache TTL", "Reads hitting different replicas with different lag (non-monotonic reads)", "CDN purge", "Index corruption"], answer: 1, explanation: "Pin a session to one replica, or route the writer's reads to the primary briefly." },
+  { q: "What's the standard fix for fan-out on write when a celebrity with 100M followers posts?", options: ["Write to all 100M timelines synchronously", "Hybrid: don't fan out celebrity posts; merge them into followers' feeds at read time", "Disable celebrity accounts", "Use offset pagination"], answer: 1, explanation: "Push for normal users, pull for the few huge accounts, merging at read time." },
+  { q: "Which statement about read replicas is true?", options: ["They scale write throughput", "They help when total data size exceeds one machine", "They scale reads but every replica stores a full copy and replays all writes", "They remove the need for caching"], answer: 2, explanation: "Replicas multiply read capacity only; size and write limits remain." },
+  { q: "A public event listing gets 200k requests/s during a launch. Cheapest effective protection?", options: ["Add 20 read replicas", "Cache the response at the CDN for a few seconds with stale-while-revalidate", "Shard the database", "Increase the connection pool"], answer: 1, explanation: "Even a few seconds of edge caching collapses identical requests into one origin fetch per PoP." },
+  { q: "Why should a stock check before purchase not be served from a replica or cache?", options: ["Replicas are slower", "Correctness decisions on stale data can oversell; use the primary or a conditional write", "Caches can't store integers", "It's always fine"], answer: 1, explanation: "Serve browsing from replicas and caches, but make decisions against the source of truth." }
 ]} />
 
 ## Related
 
-- [Caching](/learn/hld/caching/) · [Scaling writes](/learn/hld/scaling-writes/) · [Design a URL Shortener](/learn/hld/url-shortener/)
+- [Caching](/learn/hld/caching/) · [Scaling writes](/learn/hld/scaling-writes/) · [CAP theorem & consistency](/learn/hld/cap-theorem/) · [Change data capture](/learn/hld/change-data-capture/) · [Design a URL Shortener](/learn/hld/url-shortener/)
+
+## Further reading
+
+- Kleppmann, *Designing Data-Intensive Applications*, chapter 5 (Replication) and chapter 11 (Stream Processing)
+- Fowler, [*CQRS*](https://martinfowler.com/bliki/CQRS.html)
+- Nishtala et al., *Scaling Memcache at Facebook* (NSDI 2013)
+- Dean & Barroso, *The Tail at Scale* (CACM 2013)

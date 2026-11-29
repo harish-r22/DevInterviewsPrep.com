@@ -1,125 +1,293 @@
 ---
 title: Dealing with contention
-description: Keeping data correct when many users fight over the same thing, such as seats, inventory, auctions or balances, using locks, transactions and reservations.
+description: An architect-level guide to keeping data correct when many actors compete for the same thing, covering race conditions, atomic operations, isolation levels, pessimistic and optimistic locking, reservations, distributed locks and fencing, serialising access, flash sales, auctions, balances and observability.
 track: hld
 type: concept
 difficulty: hard
-tags: [concurrency, locking, transactions, consistency]
+tags: [concurrency, locking, transactions, consistency, inventory, distributed-locks]
 order: 23
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Contention means **many concurrent writers on the same data**: the last concert seat, a flash-sale item, the top bid.
-- Inside one database, use **atomic conditional updates**, **unique constraints**, **pessimistic locks** (`SELECT … FOR UPDATE`) or **optimistic concurrency** (version checks).
-- For multi-step user flows (pick a seat, then pay), use **reservations with expiry**: hold the item for a few minutes rather than locking it for the whole checkout.
-- At extreme scale, **queue or serialise** access per hot item, and use a **virtual waiting room** to admit users gradually.
+- Contention = **many concurrent writers on the same data**: the last seat, a limited-stock item, the highest bid, an account balance.
+- Every bug here is a **race**: check-then-act, lost update, write skew, double submit. The fix is to make the **check and the write one atomic step**.
+- Inside one database: **atomic conditional updates and constraints first**, then **pessimistic locks** (high contention, short transactions) or **optimistic versioning** (low contention).
+- For human-speed flows (pick, then pay), use **reservations (holds) with expiry**, never long-held locks.
+- Across services or without a single row to lock, use **leases with fencing tokens**, or **serialise access** (single writer per key). At flash-sale scale, add **admission control (waiting rooms)** and **in-memory atomic stock**.
 </TLDR>
 
-## The problem: check-then-act races
+## 1. What contention looks like
+
+| Domain | Contended resource | What goes wrong without care |
+|---|---|---|
+| Ticketing | Specific seats | Double booking |
+| E-commerce / flash sales | Limited stock | Overselling |
+| Auctions | Current highest bid | A lower bid overwrites a higher one |
+| Banking / wallets | Account balance | Negative balance, double spend |
+| Ride-sharing | A driver | Two riders matched to one driver |
+| Scheduling | Meeting rooms, doctor slots | Double allocation |
+| Usernames, coupons | Unique values, one-time codes | Duplicates, coupon used twice |
+
+**Symptoms in production:** lock wait timeouts, deadlocks, rising retry rates, p99 spikes on specific keys, and correctness bugs that only appear under load.
+
+## 2. The race catalogue
 
 ```text
-User A: SELECT status FROM seats WHERE id = 7   → 'available'
-User B: SELECT status FROM seats WHERE id = 7   → 'available'
-User A: UPDATE seats SET status='sold' ...      → ok
-User B: UPDATE seats SET status='sold' ...      → ok   ← seat sold twice
+CHECK-THEN-ACT
+  A: SELECT stock → 1          B: SELECT stock → 1
+  A: UPDATE stock = 0          B: UPDATE stock = 0     ← two units sold, one in stock
+
+LOST UPDATE
+  A: read balance 100          B: read balance 100
+  A: write 100 + 50 = 150      B: write 100 − 30 = 70   ← A's deposit vanished
+
+WRITE SKEW (both checks pass, invariant breaks)
+  Rule: at least one doctor on call
+  A: count on-call = 2 → go off     B: count on-call = 2 → go off   ← zero on call
+
+DOUBLE SUBMIT
+  User double-clicks "Pay" or the client retries after a timeout   ← charged twice
 ```
 
-Any "read, decide in application code, write" sequence has this race. The fix is to make the **check and the write a single atomic step**.
+The cure for all of them: **decide and write atomically**, or **detect the conflict and retry**, or **make repeats harmless** (idempotency).
 
-## Tools inside a single database
+## 3. The single-database toolkit
 
-### 1. Atomic conditional update (simplest, and often enough)
+### 3.1 Atomic conditional updates (try this first)
 
-```sql
-UPDATE seats SET status = 'sold', buyer_id = :user
-WHERE id = 7 AND status = 'available';
--- 1 row updated → you got it; 0 rows → someone else did
-```
+Put the condition **in the write**, and check how many rows changed:
 
 ```sql
+-- Sell one unit only if available
 UPDATE inventory SET stock = stock - 1
-WHERE sku = 'ABC' AND stock > 0;
+WHERE sku = 'ABC' AND stock > 0;           -- 1 row → sold; 0 rows → out of stock
+
+-- Claim a seat only if free
+UPDATE seats SET status = 'held', holder = :user, held_until = now() + interval '10 minutes'
+WHERE event_id = :e AND seat_id = :s AND status = 'available';
+
+-- Accept a bid only if higher
+UPDATE auctions SET high_bid = :amount, high_bidder = :user
+WHERE id = :a AND high_bid < :amount AND ends_at > now();
 ```
 
-### 2. Unique constraints
+A single statement is atomic: the row is locked only for the instant of the update. It's the cheapest correct solution, and it covers the majority of real cases.
 
-Let the database reject duplicates: `UNIQUE (event_id, seat_id)` on bookings. The second insert fails, and you return `409 Conflict`.
+### 3.2 Constraints
 
-### 3. Pessimistic locking
+Let the database reject invalid states, whatever code path wrote them:
+- `UNIQUE (event_id, seat_id)` on bookings: a second booking fails → `409`.
+- `CHECK (balance >= 0)` on accounts.
+- Exclusion constraints in Postgres for **non-overlapping ranges** (room bookings: `EXCLUDE USING gist (room_id WITH =, during WITH &&)`).
 
-`SELECT … FOR UPDATE` locks the row until the transaction ends, so other writers wait.
-- ✅ Simple and correct.
-- ❌ Holding locks while calling slow services (payments) kills throughput, and deadlocks are possible. Keep the transactions short.
+### 3.3 Isolation levels
 
-### 4. Optimistic concurrency control
+Higher isolation prevents more anomalies automatically, at a cost (see [CAP theorem & consistency](/learn/hld/cap-theorem/)):
+- **Read committed** (Postgres default) allows lost updates and write skew unless you use atomic updates or locks.
+- **Serializable** (Postgres SSI, CockroachDB default) detects conflicts and **aborts** one transaction. Your code must **retry** on serialization failures. It's great for complex invariants (write skew), and costly under heavy contention (many aborts).
 
-Read the row with its `version`, then write only if the version hasn't changed:
+### 3.4 Pessimistic locking
+
+Lock the rows **before** deciding:
 
 ```sql
-UPDATE accounts SET balance = :new, version = version + 1
-WHERE id = :id AND version = :read_version;
+BEGIN;
+SELECT balance FROM accounts WHERE id IN (:from, :to) ORDER BY id FOR UPDATE;   -- lock both, in a fixed order
+-- check balance >= amount in application code
+UPDATE accounts SET balance = balance - :amt WHERE id = :from;
+UPDATE accounts SET balance = balance + :amt WHERE id = :to;
+COMMIT;
 ```
 
-If 0 rows are updated, re-read and retry.
-- ✅ No locks held; great when conflicts are **rare**.
-- ❌ Under heavy contention, most attempts fail and retry, which wastes work.
+- ✅ Straightforward; no retries; correct for multi-row logic.
+- ❌ Others **wait**; throughput collapses if locks are held long; **deadlocks** are possible.
+- **Avoid deadlocks** by always locking in a consistent order (e.g. by ID); set `lock_timeout`; keep transactions short; **never hold locks across network calls** (payments, emails).
+- Variants: `FOR UPDATE NOWAIT` (fail fast instead of waiting); `FOR UPDATE SKIP LOCKED` (skip rows others hold, which is perfect for **work queues** in a table: each worker grabs different rows).
 
-| Approach | Best when |
-|---|---|
-| Atomic conditional update | A single-row change that can be expressed in one statement |
-| Pessimistic lock | Multi-row changes in one short transaction, with frequent conflicts |
-| Optimistic (version) | Conflicts are rare; read-modify-write logic happens in the app |
+### 3.5 Optimistic concurrency control (OCC)
 
-## Multi-step flows: reservations with a timeout
+Don't lock; **detect** conflicts at write time with a version:
 
-A user picks a seat, then spends up to five minutes paying. Locking the row for five minutes doesn't scale, and the lock is lost if the user leaves.
+```sql
+-- read: SELECT ..., version FROM listings WHERE id = 7   → version 12
+UPDATE listings SET price = :p, version = version + 1
+WHERE id = 7 AND version = 12;            -- 0 rows → someone changed it; re-read and retry (or tell the user)
+```
 
-Instead, **reserve with an expiry**:
+- ✅ No lock waits; scales well when conflicts are **rare**; maps naturally to HTTP `ETag` / `If-Match`.
+- ❌ Under **heavy** contention, most attempts fail and retry, wasting work, and retries can starve unlucky clients.
+
+### Choosing between them
+
+| Contention level | Logic | Best tool |
+|---|---|---|
+| Any | Expressible as one conditional statement | **Atomic conditional update** |
+| Low (conflicts rare) | Read-modify-write in app code | **Optimistic** (version / ETag) |
+| High, short transactions | Multi-row checks | **Pessimistic** (`FOR UPDATE`, ordered) |
+| Complex invariants across rows | Write skew risk | **Serializable** isolation + retries, or lock the rows the check depends on |
+| Extreme, single hot item | — | **Serialise** (single writer) or in-memory atomic counters (section 7) |
+
+A rough rule: if conflicts occur on more than a few percent of attempts, optimistic retries start costing more than waiting on a lock.
+
+## 4. Reservations: holding things while humans decide
+
+Users take minutes to pay. Holding a database lock for minutes is impossible, and the lock disappears if the user walks away anyway. Instead, model a **hold** as data with an expiry:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Available
+  Available --> Held: hold(user) with TTL
+  Held --> Available: hold expires / user releases
+  Held --> Sold: payment confirmed (same holder, not expired)
+  Sold --> Available: refund / cancellation
+```
+
+1. **Hold:** conditional update `available → held` with `holder` and `held_until` (e.g. 10 minutes). Treat expired holds as available in the same condition: `WHERE status = 'available' OR held_until < now()`.
+2. **Pay:** authorise the payment **outside** any database transaction.
+3. **Confirm:** conditional update `held → sold WHERE holder = :me AND held_until > now()`. If it fails (the hold expired and someone else took the seat), **void or refund** the payment authorisation.
+4. **Sweep:** a background job releases expired holds and notifies waiting users; reads must treat expired holds as available anyway, so the sweeper is just tidying.
+
+**Redis for holds:** `SET hold:event42:A12 user7 NX EX 600` gives a fast, self-expiring hold for very high traffic, but the **database remains the source of truth** at confirmation time, guarded by the conditional update or unique constraint.
+
+**Payments:** use **authorise-then-capture**: authorise when the hold is placed or at checkout, capture only after the confirm step succeeds, and void otherwise. That avoids charging for something you can't deliver.
+
+## 5. Distributed locks, leases and fencing
+
+When the contended thing isn't a single database row (a scheduled job that must run once, a file in object storage, an external API that mustn't be called twice), you may need a lock service.
+
+### Options
+
+| Mechanism | How | Safety | Use for |
+|---|---|---|---|
+| **Redis `SET key owner NX PX ttl`** | Acquire if absent, auto-expire; release only if you're still the owner (compare-and-delete in Lua) | Good for efficiency; **not safe alone for correctness** (failover can lose the lock; pauses can outlive the TTL) | Avoiding duplicate work, rate-limiting jobs |
+| **Redlock** (lock across several Redis nodes) | Majority of independent nodes | Debated: Martin Kleppmann's 2016 critique argued it's unsafe under clock jumps and process pauses without fencing; Redis's author disputed it | Prefer fencing-based designs for correctness |
+| **ZooKeeper / etcd** | Consensus-backed sessions and leases (ephemeral nodes, lease IDs, revisions) | Strong, with **fencing via monotonically increasing revisions/zxids** | Leader election, critical exclusive access |
+| **Database advisory locks** | `pg_advisory_lock(key)` | Strong within that database | Coordinating jobs that already share a DB |
+
+### Why you need fencing tokens
+
+A lock holder can **pause** (GC, VM migration, network stall) past its lease, while another client acquires the lock. When the first client wakes up, it still believes it holds the lock and writes stale data.
 
 ```mermaid
 sequenceDiagram
-  participant U as User
-  participant S as Booking service
-  participant DB as Database
-  U->>S: select seat 7
-  S->>DB: UPDATE seats SET status='held', held_until=now()+5min<br/>WHERE id=7 AND (available OR hold expired)
-  DB-->>S: 1 row (hold granted)
-  U->>S: pay
-  S->>DB: UPDATE seats SET status='sold' WHERE id=7 AND status='held' AND holder=me
+  participant A as Client A
+  participant L as Lock service
+  participant S as Storage
+  participant B as Client B
+  A->>L: acquire → token 33
+  Note over A: long GC pause (lease expires)
+  B->>L: acquire → token 34
+  B->>S: write (token 34) ✅
+  A->>S: write (token 33) ❌ rejected: 33 is older than 34
 ```
 
-- Expired holds release themselves: the conditional update treats `held_until < now()` as available, and a background sweeper tidies up.
-- A Redis key with a TTL (`SET seat:7 user42 NX EX 300`) also works as the hold, with the database as the final source of truth at purchase.
+**Fencing:** the lock service issues a **monotonically increasing token** with each acquisition; the storage layer **rejects writes carrying a token older than the newest it has seen**. Without storage-side checks, no lock is fully safe.
 
-## Distributed locks
+### Often you don't need a lock at all
 
-When the contended resource isn't a single database row (for example, "only one worker should process this job"), use a lock service:
+- Can the decision be a **conditional write** on the resource itself? Do that.
+- Can you **partition the work** so each key has exactly one owner (Kafka partition → one consumer)? Then there's nothing to lock.
+- Can the operation be **idempotent**, so running it twice is harmless? Then duplicates don't matter.
 
-- **Redis** `SET lock:key owner NX PX 30000`: fast and common. Always set a TTL, and only release the lock if you still own it.
-- **ZooKeeper / etcd**: built on consensus, so they're safer under failures. Use them for leader election and critical coordination.
-- Use **fencing tokens** (an increasing number issued with each lock) so a paused, stale lock holder can't overwrite newer work.
+## 6. Serialising access: one writer per key
 
-## Extreme contention: flash sales and hot items
+Instead of letting many writers fight over a key, **route every operation for that key to one place** and process them in order:
 
-When 1M users want 1,000 items in the same second:
+- **Partitioned queue:** messages keyed by `auction_id` or `sku` go to one Kafka partition; its single consumer applies them sequentially. No locks, deterministic order, high throughput per partition.
+- **Actor model / per-key worker:** each key is owned by one actor (Akka, Orleans, Durable Objects) holding the state in memory.
+- **Single-threaded engines:** in-memory matching engines (stock exchanges) process orders sequentially per instrument at millions of operations per second.
 
-- **Virtual waiting room:** admit users in batches to the purchase flow. This protects every downstream service.
-- **Pre-load stock into Redis** and decrement atomically (`DECR` or a Lua script); confirm orders asynchronously to the database.
-- **Serialise per item:** route all requests for an item to a single partition or queue and process them in order. No locks needed, and the throughput is predictable.
-- **Fail fast:** once stock hits zero, reject immediately at the edge.
+The trade-off: the per-key throughput ceiling is one thread's speed (usually plenty), and failover needs a durable log to rebuild state.
 
-<Callout type="interview">
-Name the race explicitly ("two users can both see the seat as available"), then fix it at the database level, with a conditional update or a constraint. For checkout flows, add **holds with expiry**. Only reach for distributed locks when there isn't a single database row to lean on.
+## 7. Extreme contention: flash sales and drops
+
+1M users want 10,000 items when the sale opens at noon.
+
+```mermaid
+flowchart LR
+  U[1M users] --> WR[Virtual waiting room<br/>queue + admission tokens]
+  WR -- admitted batches --> API[Purchase API]
+  API --> RS[(Redis stock counter<br/>atomic Lua decrement)]
+  RS -- success --> Q[[Order queue]]
+  Q --> W[Order workers] --> DB[(Orders DB<br/>source of truth)]
+  RS -- sold out --> SO[Instant 'sold out'<br/>at edge]
+```
+
+1. **Waiting room:** users join a queue before the sale; the system admits them in controlled batches with signed admission tokens. This protects **every** downstream service, and is fairer than "fastest refresh wins".
+2. **In-memory atomic stock:** stock preloaded into Redis; a Lua script checks and decrements atomically (and records the user, to enforce per-user limits). This sustains very high decision rates on one key.
+3. **Async order creation:** successful decrements enqueue an order; workers create it in the database with idempotency keys, and take payment with a reservation timeout. If payment fails, **return the unit** to stock.
+4. **Stock sharding:** split 10,000 units into 20 buckets of 500 on different Redis keys or shards, so no single key is the bottleneck. When a bucket empties, try another.
+5. **Fail fast:** once sold out, flip a flag served from the CDN/edge so further requests never reach your backend.
+6. **Reconcile:** periodically compare Redis counters, orders and payments; fix drift.
+
+**Oversell vs. undersell:** a small safety buffer (holding back units until late) avoids overselling during failures, at the risk of briefly showing "sold out" when a few units remain. Choose deliberately.
+
+## 8. Auctions and bidding
+
+- Accept a bid with a **conditional update** (`WHERE high_bid < :amount AND ends_at > now()`) or by routing bids for an auction to a **single partition/actor**.
+- Enforce **minimum increments** and validate the bidder's funds or authorisation before accepting.
+- **Anti-sniping:** extend the end time by N minutes when a bid arrives in the final minutes.
+- **Broadcast** the new high bid to watchers via real-time channels; the accepted-bid log is the source of truth.
+- At the close, a single authority determines the winner; late bids are rejected by the `ends_at` condition.
+
+## 9. Balances, wallets and counters
+
+- **Ledger, not a mutable number:** record immutable debit/credit entries; maintain a balance column updated **in the same transaction** with `CHECK (balance >= 0)` or a conditional decrement.
+- **Holds on funds:** like seats, reserve an amount (`available` vs. `held` balances) during multi-step payments.
+- **Idempotency keys** on every money movement, because retries are guaranteed.
+- **Hot accounts** (a merchant receiving thousands of payments a second): split into sub-accounts and sum, or batch credits asynchronously while debits stay strict.
+
+## 10. Contention across services and regions
+
+- **Across services:** you can't hold one transaction over the inventory, payments and orders services. Use **reservations in each service plus a saga** to confirm or release them; see [multi-step processes](/learn/hld/multi-step-processes/).
+- **Across regions:** give each contended resource a **home region** that arbitrates all writes for it (simple, with latency for remote users), or use **globally consistent databases** (Spanner, CockroachDB), paying cross-region latency per write. Don't use multi-leader last-write-wins for inventory or balances.
+
+## 11. Observing and testing contention
+
+- **Metrics:** lock wait time, deadlocks per minute, serialization-failure and OCC-retry rates, conditional-update "0 rows" rates, hold expiry rates, per-key p99 latency.
+- **Load tests that target the same key** (most load tests spread traffic evenly and never exercise the race).
+- **Invariant checks in production:** periodically verify that no seat has two bookings and that stock never went negative; alert on violations.
+- **Chaos and fault injection:** pause processes, partition the network, and kill lock holders to validate fencing and expiry.
+
+## 12. The interview playbook
+
+1. **Name the race** explicitly: "two users can both see seat A12 as available."
+2. **Fix it at the source of truth:** a conditional update or a unique constraint.
+3. **For human-speed flows, add holds with expiry**, plus authorise-then-capture for payments.
+4. **For extreme traffic:** waiting room → atomic in-memory decrement → async order creation → reconciliation.
+5. **Reach for distributed locks last**, and mention fencing tokens when you do.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Spots the race; uses a transaction, conditional update or unique constraint |
+| Senior | Pessimistic vs. optimistic with reasons; holds with expiry; deadlock avoidance; idempotency |
+| Staff+ | Flash-sale architecture; serialising per key; fencing and lock-service trade-offs; cross-service reservations; reconciliation and invariant monitoring |
+
+<Callout type="warning" title="Common mistakes">
+- Check-then-insert in application code.
+- Holding a database lock while calling the payment provider.
+- Using a Redis lock as the only correctness guarantee (no fencing, no DB constraint).
+- Optimistic retries under extreme contention (retry storms).
+- Forgetting to release or expire holds, slowly leaking inventory.
 </Callout>
 
 <Quiz questions={[
-  { q: "Why is 'SELECT stock; if stock > 0 then UPDATE stock = stock - 1' unsafe?", options: ["It's slow", "Two requests can both read stock = 1 and both decrement, overselling", "UPDATE doesn't work on integers", "It needs an index"], answer: 1, explanation: "The check and the write are separate steps, so concurrent requests interleave. Use one conditional UPDATE." },
-  { q: "When does optimistic concurrency control perform poorly?", options: ["When conflicts are rare", "When many writers conflict on the same rows, causing constant retries", "On read-heavy tables", "With unique constraints"], answer: 1, explanation: "Under high contention, most optimistic attempts fail their version check and retry." },
-  { q: "A user picks a seat and then takes up to five minutes to pay. Best approach?", options: ["Hold a database row lock for five minutes", "A reservation with an expiry time, then a conditional update to 'sold' on payment", "No protection: first to pay wins", "Lock the whole table"], answer: 1, explanation: "Time-limited holds avoid long locks and release automatically if the user leaves." },
-  { q: "What problem do fencing tokens solve with distributed locks?", options: ["Slow lock acquisition", "A paused or stale lock holder writing after its lock has expired and been given to someone else", "Network encryption", "Deadlocks in SQL"], answer: 1, explanation: "Storage rejects writes carrying an older token, so stale holders can't corrupt the data." }
+  { q: "Which single statement safely sells the last unit without a race?", options: ["SELECT stock, then UPDATE if > 0", "UPDATE inventory SET stock = stock - 1 WHERE sku = ? AND stock > 0, checking rows affected", "DELETE FROM inventory", "INSERT a sale row, then check stock"], answer: 1, explanation: "The condition and the decrement happen atomically in one statement." },
+  { q: "Two transactions lock accounts A then B, and B then A, and deadlock. Standard prevention?", options: ["Remove all locks", "Always acquire locks in a consistent order (e.g. by account ID)", "Increase the timeout", "Use read committed"], answer: 1, explanation: "A global lock order makes circular waits impossible." },
+  { q: "When does optimistic concurrency control perform worst?", options: ["Low contention", "Heavy contention on the same rows: most attempts fail and retry", "Read-only workloads", "When using ETags"], answer: 1, explanation: "Conflicts waste work, and retries can snowball." },
+  { q: "Why are fencing tokens needed with lock leases?", options: ["To encrypt locks", "A paused client can wake up after its lease expired; storage rejects its stale token", "To make locks faster", "To avoid deadlocks"], answer: 1, explanation: "Without storage-side checks, two clients can both believe they hold the lock." },
+  { q: "A seat hold expires while the user is entering card details, and someone else buys the seat. What should the confirm step do?", options: ["Sell the seat to both", "Fail the conditional held→sold update and void the payment authorisation", "Charge the card anyway", "Extend the other user's hold"], answer: 1, explanation: "The confirm must re-check holder and expiry; authorise-then-capture lets you void cleanly." },
+  { q: "What's the purpose of a virtual waiting room in a flash sale?", options: ["Marketing", "Admission control: let users in at a rate the purchase path can handle, protecting every downstream system", "Caching product images", "Replacing payments"], answer: 1, explanation: "It converts a stampede into a controlled stream." },
+  { q: "Which work-queue-in-a-table query lets many workers grab different jobs without blocking each other?", options: ["SELECT ... FOR UPDATE", "SELECT ... FOR UPDATE SKIP LOCKED", "SELECT ... NOWAIT on all rows", "SERIALIZABLE with no locks"], answer: 1, explanation: "SKIP LOCKED skips rows other workers have locked, so each worker gets its own." }
 ]} />
 
 ## Related
 
-- [CAP theorem & consistency](/learn/hld/cap-theorem/) · [Multi-step processes](/learn/hld/multi-step-processes/)
+- [CAP theorem & consistency](/learn/hld/cap-theorem/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Scaling writes](/learn/hld/scaling-writes/) · [Coordination (ZooKeeper / etcd)](/learn/hld/zookeeper/)
+
+## Further reading
+
+- Kleppmann, [*How to do distributed locking*](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) (2016)
+- [PostgreSQL: explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html) and [transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
+- Kleppmann, *Designing Data-Intensive Applications*, chapters 7 (Transactions) and 8 (The Trouble with Distributed Systems)

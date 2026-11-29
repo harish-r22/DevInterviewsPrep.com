@@ -1,84 +1,194 @@
 ---
 title: Real-time updates
-description: Pushing changes to users within milliseconds, from choosing polling, SSE or WebSockets to routing messages across many connection servers.
+description: An architect-level guide to pushing changes to users in real time, covering transport choices, connection gateways, message routing with pub/sub, fan-out for small rooms and huge audiences, delivery guarantees and ordering, presence, collaborative editing, high-frequency location updates, scaling the connection tier and security.
 track: hld
 type: concept
 difficulty: hard
-tags: [websockets, sse, pub-sub, real-time]
+tags: [websockets, sse, pub-sub, real-time, fan-out, presence, crdt]
 order: 22
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Two halves: **(1) the client connection** (polling, long polling, SSE, WebSockets) and **(2) server-side routing**, which gets an update to whichever server holds the recipient's connection.
-- Use **SSE** for server → client streams and **WebSockets** for frequent two-way messages. Polling is fine when a few seconds of delay is acceptable.
-- For routing, use **pub/sub** (Redis Pub/Sub, Kafka) with a topic per user, room or document, or **consistent hashing** so related users land on the same server.
-- Plan for **reconnects**: clients resume from their last-seen ID, so nothing is lost.
+- Real-time systems have two halves: **(1) the client transport** (polling, long polling, SSE, WebSockets, WebRTC, mobile push) and **(2) server-side routing**, which gets each update to the gateway holding the recipient's connection.
+- Keep **connection gateways thin and stateful**, put **logic in stateless services**, and connect them with **pub/sub** (Redis, NATS, Kafka) or a **connection registry**.
+- **Persist first, then push.** The push is a hint; clients **resume from a sequence number** after reconnecting, so nothing is lost.
+- Fan-out shapes decide the architecture: **1:1 and small rooms** (route to a few gateways) vs. **huge broadcasts** (hierarchical fan-out, sampling and batching).
+- Plan for **reconnect storms, presence at scale, ordering per conversation, and per-subscription authorization**.
 </TLDR>
 
-## When this pattern applies
+## 1. What "real time" needs to mean in your design
 
-Chat, live comments, notifications, collaborative editing, live sports scores, ride tracking, stock tickers, multiplayer games and streaming LLM responses: anything where users expect to see changes without refreshing.
+Pin down these dimensions in the requirements:
 
-## Part 1: client connection options
+| Dimension | Examples |
+|---|---|
+| **Latency target** | Chat: under 500 ms; collaborative cursor: under 100 ms; notifications: seconds; dashboards: 1–5 s |
+| **Direction** | Server → client only (scores, notifications), or both ways (chat, games) |
+| **Fan-out shape** | 1:1 (DM), 1:small (group chat, doc), 1:huge (live stream comments, sports scores) |
+| **Delivery guarantee** | Best effort (typing indicator, cursor) vs. must deliver (messages, orders) |
+| **Ordering** | Per conversation? Global? Not needed? |
+| **Offline behaviour** | Queue for later? Mobile push? Drop? |
+| **Scale** | Concurrent connections (often 10–30% of DAU at peak), messages per second |
 
-| Option | Latency | Server cost | Direction | Use when |
+## 2. Client transports in depth
+
+| Transport | How it works | Strengths | Weaknesses | Use for |
 |---|---|---|---|---|
-| **Short polling** | Up to the poll interval | High (many empty requests) | Client asks | Updates every 10 s or more are fine; simplest |
-| **Long polling** | Low | Medium | Client asks, server holds | Restrictive networks; occasional updates |
-| **SSE** | Low | Low (one HTTP stream) | Server → client | Notifications, feeds, scores, LLM tokens |
-| **WebSockets** | Lowest | One persistent connection per client | Both ways | Chat, games, collaborative editing |
-| **WebRTC** | Lowest (peer-to-peer) | Signalling only | Peer ↔ peer | Video and voice calls |
+| **Short polling** | Client requests every N seconds | Trivial; works everywhere; stateless servers | Wasteful; latency up to N | Dashboards, slow-changing status |
+| **Long polling** | Server holds the request until data arrives or a timeout, then the client re-requests | Works through strict proxies | One message per round trip; complex timeouts | Fallback transport |
+| **Server-Sent Events** | One HTTP response streams `data:` events | Plain HTTP; auto-reconnect; `Last-Event-ID` resume; great over HTTP/2 | Server → client only; text only | Notifications, feeds, live scores, **LLM token streaming** |
+| **WebSockets** | HTTP upgrade to a persistent, full-duplex connection | Lowest overhead both ways; binary | Stateful servers; proxy and LB config; you build reconnect and resume yourself | Chat, games, collaboration, trading |
+| **WebRTC** | Peer-to-peer media and data over UDP, with signalling | Lowest latency; P2P | NAT traversal (STUN/TURN); group calls need media servers (SFU) | Voice, video, screen share |
+| **Mobile push (APNs / FCM)** | OS-level notification channel | Works when the app is closed | Not guaranteed; delayed; payload limits; rate-limited | Offline delivery, wake-ups |
 
-<Callout type="interview">
-Don't pick WebSockets by reflex. If users only **receive** updates (live comments, notifications), SSE is simpler: it's plain HTTP, reconnects automatically, and works through most proxies. Pick WebSockets when clients also **send** frequently.
-</Callout>
+**Practical notes:**
+- With HTTP/1.1, browsers limit about **6 connections per domain**, which matters for SSE in many tabs. HTTP/2 multiplexes them over one connection.
+- WebSockets need **heartbeats** (ping/pong every 20–30 s) to keep NATs and load balancers from dropping idle connections, and to detect dead peers.
+- Many products use **WebSockets for the foreground app and mobile push for the background**, with an HTTP **sync endpoint** to fetch missed data.
 
-## Part 2: getting the message to the right server
-
-With millions of users, connections are spread across hundreds of **connection servers** (also called gateways). When Alice sends Bob a message, Alice's server must deliver it through **Bob's** server.
+## 3. Reference architecture
 
 ```mermaid
 flowchart LR
-  A[Alice] -- WebSocket --> G1[Gateway 1]
-  B[Bob] -- WebSocket --> G2[Gateway 2]
-  G1 --> CS[Chat service] --> DB[(Messages DB)]
-  CS -- publish to user:bob --> PS[[Pub/Sub<br/>Redis / Kafka]]
-  PS -- subscribed: user:bob --> G2
+  subgraph Clients
+    A[Alice] 
+    B[Bob]
+  end
+  A -- WS --> LB[L4 load balancer]
+  B -- WS --> LB
+  LB --> G1[Gateway 1<br/>holds sockets]
+  LB --> G2[Gateway 2<br/>holds sockets]
+  G1 -- send msg --> MS[Message service<br/>stateless]
+  MS --> DB[(Message store)]
+  MS -- publish conv:42 --> PS[[Pub/sub bus]]
+  PS -- subscribed conv:42 --> G2
   G2 --> B
+  MS -- recipient offline --> PN[Push notification service]
 ```
 
-**Option A: pub/sub.** Each gateway subscribes to channels for the users (or rooms) connected to it. The service publishes to `user:bob`, and whichever gateway holds Bob receives it. Redis Pub/Sub is simple and fast but fire-and-forget; Kafka is durable but channels map less naturally onto individual users.
+- **Gateways:** terminate connections, authenticate, track which users and channels are local, forward client messages to services, deliver server messages to sockets. **No business logic.**
+- **Services:** stateless; validate, persist, decide who receives what, publish.
+- **Bus:** routes published messages to the gateways that need them.
 
-**Option B: a connection registry.** Store `user_id → gateway_id` in Redis when a user connects. The service looks it up and calls that gateway directly. It's precise, but the registry must be kept accurate as connections drop.
+## 4. Routing messages to the right gateway
 
-**Option C: consistent hashing.** Route every member of a room or document to the **same** gateway, using [consistent hashing](/learn/hld/consistent-hashing/) on the room ID, so a broadcast stays on one server. This is great for collaborative editing and game rooms.
+| Approach | How | Strengths | Weaknesses |
+|---|---|---|---|
+| **Pub/sub channels** | Gateways subscribe to channels for their connected users or rooms (`user:bob`, `room:42`); services publish to channels | Simple; services don't need to know gateway topology | The broker must handle many channels and subscription churn |
+| **Connection registry** | `user_id → gateway_id` stored in Redis on connect; services send directly to that gateway (RPC) | Precise, efficient for 1:1 | Registry must stay accurate (TTL + heartbeats); multi-device users have several entries |
+| **Consistent hashing** | Route all members of a room or document to the same gateway | Broadcasts stay local; enables in-memory state (docs, games) | Rebalancing on gateway changes; hot rooms |
+| **Partitioned log** | Services write to Kafka partitioned by user/room hash; each gateway consumes the partitions it owns | Durable, replayable | Gateways must align with partitions; filtering overhead |
 
-## Fan-out for big audiences
+**Broker choice:**
+- **Redis Pub/Sub:** very fast and simple, but **fire-and-forget**: a gateway that's disconnected misses messages. Fine because the store is the source of truth and clients resync.
+- **Redis Streams / NATS JetStream:** add persistence and consumer acknowledgements.
+- **Kafka:** durable and high-throughput, but not designed for millions of tiny per-user topics; use partitions keyed by user or room.
 
-Live comments on a stream with 1M viewers: don't publish a million individual messages. Publish **once per stream** to a channel, have each gateway subscribe to the streams its viewers are watching, and let the gateway fan out locally. When even that is too much, **sample** what you show (viewers can't read 10k comments a second anyway) or batch updates every 100–500 ms.
+## 5. Fan-out patterns
 
-## Reliability: reconnects and missed messages
+### 1:1 and small groups
 
-Connections drop all the time, especially on mobile. Design for it:
+Publish once per conversation; the gateways of the (few) members receive it. Group membership lives in a store the message service reads (cached). For group chats with hundreds of members, look up which gateways hold members and send one message per **gateway**, not per member.
 
-- **Persist first, push second.** Store the message in the database, then push. The push is a notification, not the source of truth.
-- Clients track the **last-seen message ID or sequence number**. On reconnect they ask "give me everything after X".
-- Use **heartbeats** (ping/pong) to detect dead connections and clean up the registry.
-- If the user is offline, fall back to **push notifications** (APNs/FCM).
+### Huge broadcasts (1:millions)
 
-## Scaling the connection tier
+Live comments on a stream with 2M viewers, or a sports score update:
+- **Hierarchical fan-out:** publish once → regional relays → gateways → sockets. Each layer multiplies, so no single node does all the work.
+- **Gateways subscribe per topic**, not per user: one message per gateway, which then writes to its thousands of local sockets.
+- **Sample or aggregate:** nobody can read 10,000 comments a second. Show a sampled stream (e.g. 20 per second, prioritising friends and verified accounts) and aggregate reactions into counts ("❤️ 12.3k") updated every 500 ms.
+- **Batch:** send updates in 100–500 ms frames instead of individually.
+- **Edge / CDN delivery** for broadcast data that's identical for everyone (score updates as short-TTL cached resources, or managed real-time edge networks).
 
-- One well-tuned server can hold **hundreds of thousands of idle connections**. The limits are memory and file descriptors, not CPU.
-- Keep gateways **thin**: authenticate, hold sockets, forward messages. Put business logic in stateless services behind them.
-- Use **Layer 4** load balancing or sticky routing for long-lived connections, and drain connections gracefully when deploying.
+**Capacity math:** 2M viewers receiving 20 comments/s = **40M socket writes per second**. At about 50k writes/s per gateway core, that's roughly 800 cores across the gateway fleet. That's why sampling and batching are not optional.
+
+## 6. Delivery guarantees and ordering
+
+**Persist first, push second.** The database or log is the source of truth; real-time delivery is an optimisation.
+
+1. The message service assigns a **per-conversation sequence number** (or a time-ordered ID) and stores the message.
+2. It publishes the message; gateways push it to online recipients.
+3. Clients **acknowledge** receipt (delivery receipts); read receipts are separate.
+4. Clients track `last_seq` per conversation. On reconnect, or when they see a gap (receive 45 after 42), they call `GET /sync?conv=…&after=42`.
+5. Clients **dedupe** by message ID, because at-least-once delivery means duplicates happen.
+
+**Ordering:** guarantee order **within a conversation** (single partition or sequencer per conversation), not globally; global ordering is expensive and unnecessary.
+
+**Idempotent sends:** the client generates a `client_message_id`; retried sends don't create duplicates.
+
+## 7. Presence and typing indicators
+
+Presence ("online", "last seen") is deceptively expensive: every status change could notify every friend.
+
+- **Heartbeat-based:** gateways update `presence:user:42 = online` in Redis with a TTL of about 30–60 s, refreshed by heartbeats. Expiry means offline, with no explicit "went offline" needed.
+- **Fan-out only to interested viewers:** push presence changes to users **currently viewing** the person (open chat, visible contact list), not all friends. Others fetch presence lazily when they open a screen.
+- **Throttle and debounce:** don't broadcast flapping connections; coalesce status changes for a few seconds.
+- **Typing indicators** are ephemeral: best-effort, never persisted, rate-limited (at most one every few seconds), and expire automatically.
+
+## 8. Collaborative editing (Google Docs-style)
+
+- **One authority per document:** route all editors of a document to the same server (consistent hashing on document ID), which holds the live state in memory and orders operations.
+- **Conflict resolution:**
+  - **Operational Transformation (OT):** the server transforms concurrent operations against each other. It's proven at scale (Google Docs), but complex and needs a central server.
+  - **CRDTs** (e.g. Yjs, Automerge): data structures that merge concurrent edits deterministically without a central authority. They're great for offline and P2P, with metadata overhead.
+- **Persistence:** an append-only **operation log** plus periodic **snapshots**; new clients load the latest snapshot and replay recent operations.
+- **Cursors and selections:** ephemeral and best-effort, broadcast at a throttled rate.
+
+## 9. High-frequency location updates (ride-sharing, delivery)
+
+- Drivers send GPS every 3–5 s. With 1M active drivers that's **200–330k updates/s**.
+- Ingest via lightweight endpoints or persistent connections into a **geo index** (Redis GEO, or in-memory H3/geohash cells sharded by region) holding **only the latest** position per driver.
+- Stream the matched driver's position to the rider at a **throttled rate** (e.g. every 2 s), smoothed and interpolated on the client.
+- Persist full trails asynchronously (Kafka → object storage or time-series DB) for ETA models and disputes.
+
+## 10. Scaling the connection tier
+
+- **Connections per server:** event-driven servers (Netty, Go, Node.js, Elixir/Phoenix, Rust) hold **hundreds of thousands to over a million** mostly-idle connections per host. The limits are **memory per connection** (TLS + buffers, often 10–50 KB), file descriptors, and kernel network tuning.
+- **Load balancing:** L4 (or L7 with WebSocket support) and long idle timeouts. Use connection counts, not request rates, as the scaling metric.
+- **Deploys and drains:** you can't restart a gateway without dropping its connections. **Drain gradually**: stop accepting new connections, ask clients to reconnect elsewhere in staggered batches, then terminate.
+- **Reconnect storms:** when a gateway (or a whole region) fails, millions of clients reconnect at once. Clients must use **exponential backoff with jitter**; servers should admit reconnections at a controlled rate, and the resync endpoint must be cheap (cursor-based, cached).
+- **Multi-region:** users connect to the nearest region; cross-region messages travel over the bus between regions; presence and routing state are per region, with a global lookup for cross-region users.
+
+## 11. Security
+
+- **Authenticate on connect** with a short-lived token (in a header or the first message, rather than a URL query string that ends up in logs). Re-authenticate or close the connection when the token expires or the user logs out.
+- **Authorise every subscription:** joining `room:42` or `doc:abc` must be checked server-side, not just at page load.
+- **Rate-limit messages per connection** and validate sizes, to stop spam and resource exhaustion.
+- **Validate the Origin header** (WebSockets bypass some browser protections), and use `wss://` (TLS) only.
+
+## 12. Build vs. buy
+
+Managed services (Ably, Pusher, PubNub, AWS API Gateway WebSockets / AppSync, Firebase, Supabase Realtime) handle connections, fan-out and presence. They're great for small teams; at very large scale, cost and control usually push companies to run their own gateways.
+
+## 13. The interview playbook
+
+1. **Choose the transport with a reason:** SSE for one-way, WebSockets for two-way, push for offline.
+2. **Draw gateways + stateless services + a bus**, and explain how a message finds the recipient's gateway.
+3. **Persist first, push second**; sequence numbers and resync on reconnect.
+4. **Address the fan-out shape** (small rooms vs. huge broadcast) with numbers.
+5. **Cover presence, reconnect storms and deploys** for senior-level depth.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Correct transport choice; a gateway tier; pub/sub to route messages |
+| Senior | Delivery guarantees, ordering and resync; presence design; reconnect handling; capacity per gateway |
+| Staff+ | Huge-broadcast architecture with sampling and hierarchy; multi-region routing; collaborative editing (OT vs. CRDT); operational concerns such as drains, storms and cost |
 
 <Quiz questions={[
-  { q: "A sports app pushes live scores; clients never send data. Best transport?", options: ["WebSockets", "Server-Sent Events", "Short polling every 100 ms", "WebRTC"], answer: 1, explanation: "SSE is designed for one-way server-to-client streams over plain HTTP." },
-  { q: "Alice and Bob are connected to different gateway servers. How does Alice's message reach Bob?", options: ["Gateways share memory", "Publish to a channel Bob's gateway subscribes to (or look up Bob's gateway in a registry)", "Broadcast to every gateway and client", "Bob polls Alice's gateway"], answer: 1, explanation: "Pub/sub or a connection registry routes the message to the specific server holding Bob's socket." },
-  { q: "A user's phone loses signal for 30 seconds. How do they avoid missing messages?", options: ["They can't", "Messages are persisted first, and on reconnect the client fetches everything after its last-seen ID", "The server buffers in memory forever", "Use UDP"], answer: 1, explanation: "Treat the push as a hint; the database is the source of truth, and clients resume from a cursor." }
+  { q: "A dashboard streams LLM tokens and notifications to browsers; the browser never sends data on that channel. Best transport?", options: ["WebRTC", "Server-Sent Events", "Short polling every 100 ms", "Long polling"], answer: 1, explanation: "SSE is built for one-way streaming over plain HTTP with automatic reconnect and resume." },
+  { q: "Why use Redis Pub/Sub for routing even though it drops messages for disconnected subscribers?", options: ["It persists messages", "The message store is the source of truth; clients resync missed messages by sequence number after reconnecting", "It guarantees exactly-once delivery", "It's the only option"], answer: 1, explanation: "Persist first, push second: the push is an optimisation, not the guarantee." },
+  { q: "A client receives message seq 45 right after 42 in a conversation. What should it do?", options: ["Ignore it", "Fetch messages after 42 from the sync endpoint to fill the gap", "Reconnect immediately", "Display it as 43"], answer: 1, explanation: "Sequence numbers let clients detect and repair gaps." },
+  { q: "2M viewers watch a live stream with 5,000 comments/s. What makes this feasible?", options: ["Send every comment to every viewer", "Sample/prioritise comments, aggregate reactions, batch updates, and fan out hierarchically per gateway", "Use long polling", "Store comments in Redis Pub/Sub only"], answer: 1, explanation: "Delivering everything would be 10B socket writes/s; sampling and batching cut it by orders of magnitude." },
+  { q: "How should 'online' presence usually be tracked at scale?", options: ["Write to the database on every connect and disconnect, and notify all friends", "Heartbeats refresh a TTL key; presence changes are pushed only to users currently viewing that person", "Poll every user every second", "Store it in the JWT"], answer: 1, explanation: "TTL keys handle silent disconnects; targeted fan-out avoids broadcasting to every friend." },
+  { q: "A gateway region fails and 3M clients reconnect simultaneously. What prevents a reconnect storm from overwhelming the system?", options: ["Bigger WebSocket frames", "Client exponential backoff with jitter, server-side admission control, and a cheap cursor-based resync", "Disabling heartbeats", "Switching to UDP"], answer: 1, explanation: "Spreading reconnects over time and keeping resync cheap prevents a second outage." }
 ]} />
 
 ## Related
 
-- [Networking essentials](/learn/hld/networking-essentials/) · [Consistent hashing](/learn/hld/consistent-hashing/)
+- [Networking essentials](/learn/hld/networking-essentials/) · [Consistent hashing](/learn/hld/consistent-hashing/) · [Scaling writes](/learn/hld/scaling-writes/) · [Redis](/learn/hld/redis/)
+
+## Further reading
+
+- [MDN: Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) and [WebSockets API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API)
+- Kleppmann et al., *Local-first software* (2019) and the [Automerge](https://automerge.org/) / [Yjs](https://yjs.dev/) docs
+- Discord, Slack and LinkedIn engineering blogs on real-time messaging and presence at scale

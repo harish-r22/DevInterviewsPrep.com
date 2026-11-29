@@ -1,90 +1,230 @@
 ---
 title: Scaling writes
-description: How to handle high write throughput with sharding, queues, batching and write-optimised storage, without losing data.
+description: An architect-level playbook for write-heavy systems, covering diagnosing write bottlenecks, single-node tuning, partitioning, write-optimised storage, log-based ingestion with Kafka, reducing write volume, hot-key strategies, back-pressure, durability trade-offs and multi-region writes.
 track: hld
 type: concept
 difficulty: hard
-tags: [scalability, sharding, queues, write-heavy]
+tags: [scalability, sharding, kafka, write-heavy, stream-processing, durability]
 order: 21
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Writes are harder to scale than reads: they can't be cached away, and every copy has to be updated.
-- The toolkit: **shard** to spread writes, **choose write-optimised storage** (LSM-based stores), **buffer with a queue** to absorb spikes, and **batch or pre-aggregate** to cut the number of writes.
-- Handle **hot keys** by splitting them, and protect the system with **back-pressure and load shedding** when writes exceed capacity.
+- Writes are harder than reads: they can't be cached away, must be **durable**, update **every index and replica**, and contend for **locks**.
+- Climb the ladder: **tune the single node (batching, fewer indexes, partitioned tables) → split by function → shard → write-optimised storage → log-based ingestion (Kafka) → write less (aggregate, coalesce, sample)**.
+- **Kafka-style logs** absorb spikes and decouple producers from storage. Partition by key for ordering; tune `acks` and replication for durability.
+- **Hot keys** on the write path need **sharded counters, in-memory aggregation, or a single writer per key**.
+- Protect the system with **back-pressure, admission control and load shedding**, and be explicit about **what can be lost** at each durability setting.
 </TLDR>
 
-## When this pattern applies
+## 1. Why writes are hard
 
-Look for requirements like "millions of events per second", "every click is recorded", "location updates every few seconds from millions of drivers", or "metrics from 100k servers". Telemetry, ad clicks, IoT, chat messages, logs and analytics all fit.
+Every write must:
+1. Be made **durable** (written to a log and flushed to disk, often with `fsync`).
+2. Update the table **and every index** on it.
+3. Be **replicated** to followers (synchronously or not).
+4. Acquire **locks** or pass conflict checks against concurrent writes.
+5. Often trigger **downstream work** (cache invalidation, search indexing, events).
 
-## 1. Shard the writes
+You can't serve a write from a cache, and you can't just add replicas: every replica must apply every write too.
 
-One primary database has a ceiling. [Sharding](/learn/hld/sharding/) splits writes across many primaries by a key such as `user_id` or `device_id`. Choose a key that spreads writes **evenly**. A timestamp-based range key sends every new write to the same shard.
+**Typical requirements:** clicks, impressions and telemetry (millions of events per second), location pings, chat messages, IoT sensor streams, logs and metrics, likes and views, financial ticks.
 
-## 2. Pick write-optimised storage
+## 2. Diagnose before scaling
 
-| Store | Why it writes fast |
-|---|---|
-| **Cassandra / ScyllaDB** | LSM trees: writes are appended in memory and flushed sequentially; they scale horizontally |
-| **Kafka** | An append-only log with sequential disk writes and batching |
-| **Time-series databases** | Columnar compression, append-mostly, time-partitioned |
-| **DynamoDB** | Partitioned automatically; throughput scales with partitions |
+| Bottleneck | Symptom | Fix direction |
+|---|---|---|
+| **Log flush / fsync** | High commit latency, disk write IOPS saturated | Group commit, batching, faster disks (NVMe), relaxed durability where acceptable |
+| **Index maintenance** | Write latency grows with every index | Drop unused indexes; covering only where needed; LSM storage |
+| **Lock contention / hot rows** | Lock waits, deadlocks, retries | Spread the hot key; atomic operations; single writer |
+| **Replication lag** | Replicas fall behind | Fewer, faster replicas; parallel apply; reduce write volume |
+| **CPU** | Expensive triggers, constraints, JSON parsing | Move work out of the write path |
+| **Total capacity** | One primary at its limit with all of the above tuned | Shard / partition |
 
-A relational database is still fine up to tens of thousands of writes per second per primary. Don't switch without a number that demands it.
+## 3. Tune the single node first
 
-## 3. Buffer with a queue
+A tuned relational primary handles far more than people assume:
 
-Put **Kafka** (or SQS) between the producers and the database:
+- **Batch writes:** multi-row `INSERT`, `COPY` for bulk loads. Each transaction has a fixed overhead (log flush, round trip), so batching 500 rows per transaction can raise throughput 10–100x.
+- **Group commit:** the database flushes many transactions' log records in one `fsync`. It happens automatically under concurrency; batching amplifies it.
+- **Fewer indexes** on write-hot tables; avoid indexing columns that change frequently (it breaks Postgres HOT updates).
+- **Short transactions:** don't hold locks across network calls.
+- **Partitioned tables** (Postgres declarative partitioning, e.g. monthly partitions of an events table): smaller indexes, and dropping old data becomes a cheap `DROP PARTITION` instead of a huge `DELETE`.
+- **Relaxed durability for low-value data:** Postgres `synchronous_commit = off` for a specific transaction or session can lose the last few hundred milliseconds of commits on a crash, but doesn't corrupt data. Never use it for money or orders.
+- **Hardware:** NVMe SSDs, enough RAM to keep indexes hot, separate disks for the write-ahead log.
+
+## 4. Partition the writes
+
+### Functional (vertical) partitioning
+
+Split unrelated write workloads into separate databases: payments, user profiles, activity events. Each gets the full capacity of its own primary, and one noisy workload no longer slows the others.
+
+### Sharding
+
+Spread one table's writes across many primaries by key; see [sharding](/learn/hld/sharding/). For writes specifically:
+- The key must **spread inserts evenly**: never a timestamp or auto-increment with range sharding.
+- Group data that's **written together** on the same shard to keep transactions local.
+- Size for the peak: with 100k writes/s at peak and about 10k writes/s per shard as a comfortable target, plan for **10+ shards** plus headroom, usually as many logical partitions mapped onto fewer machines.
+
+## 5. Write-optimised storage
+
+| Store | Why it writes fast | Good for | Trade-off |
+|---|---|---|---|
+| **Cassandra / ScyllaDB** | LSM trees (sequential writes), leaderless, linear horizontal scale | Messages, events, time series, feeds | Query-first modeling, limited ad-hoc queries, tombstones |
+| **DynamoDB** | Auto-partitioned by key; throughput scales with partitions | Key-value and item collections at any scale | Hot partitions; access patterns fixed up front |
+| **Bigtable / HBase** | LSM + range-partitioned tablets | Huge sparse tables, time series | Row-key design critical |
+| **Kafka (as a store of record for events)** | Append-only, sequential, batched, zero-copy reads | Event streams, ingestion buffers | Not queryable by key; retention-bound |
+| **Time-series DBs** (TimescaleDB, InfluxDB, ClickHouse) | Columnar, compressed, append-mostly, time-partitioned | Metrics, IoT | Updates and deletes are expensive |
+| **Object storage + columnar files** (Parquet on S3) | Large batched writes, effectively infinite capacity | Raw event archives, data lakes | Minutes of latency; batch-oriented |
+
+See [database indexing](/learn/hld/database-indexing/) for why LSM trees trade read cost for write speed.
+
+## 6. Log-based ingestion: put a log in front
 
 ```mermaid
 flowchart LR
-  C[Clients] --> API[Ingest API<br/>validate, ack]
-  API --> K[[Kafka<br/>partitioned by key]]
-  K --> W1[Writer 1]
-  K --> W2[Writer 2]
-  W1 --> DB[(Sharded store)]
-  W2 --> DB
+  C[Clients / devices] --> I[Stateless ingest API<br/>auth, validate, enrich]
+  I --> K[[Kafka topic<br/>partitioned by key<br/>RF=3]]
+  K --> A[Aggregator<br/>Flink / consumers]
+  K --> RAW[Archiver] --> S3[(S3 / data lake)]
+  A --> DB[(Serving store<br/>Cassandra / ClickHouse)]
+  A --> R[(Redis<br/>real-time counters)]
 ```
 
-- **Absorbs spikes:** the queue grows during a burst and the consumers catch up afterwards.
-- **Decouples** ingestion from storage, so a slow database doesn't slow down clients.
-- **Durability:** once Kafka acknowledges the write (with replication), the data won't be lost even if the writers crash.
-- **The trade-off:** writes become **asynchronous**. The client gets "accepted", not "stored", so reads may lag behind.
+**Why it works:**
+- **Absorbs bursts:** producers write at peak rate; consumers process at a sustainable rate; the log holds the backlog.
+- **Decouples** producers from slow or failing storage: a database outage becomes consumer lag, not lost data or client errors.
+- **Fan-out:** several independent consumers (aggregation, archiving, search indexing) read the same stream.
+- **Replay:** reprocess history after a bug fix or to build a new store.
 
-## 4. Write less: batching and pre-aggregation
+### Kafka design decisions
 
-- **Batch:** writing 1,000 rows in one request is far cheaper than 1,000 single-row writes.
-- **Pre-aggregate:** for an ad click counter you don't need every click as a row. Count in memory or in a stream processor per (ad, minute) and write one row a minute. See [Flink / stream processing](/learn/hld/flink/).
-- **Sample or drop:** for telemetry, keeping 1 in 100 debug events may be enough.
-- **Coalesce:** a driver's location only needs the **latest** value, so overwrite instead of appending.
+| Decision | Guidance |
+|---|---|
+| **Partition key** | The entity whose events must stay **ordered** (user, device, account). Same key → same partition → ordered |
+| **Partition count** | Enough for peak throughput **and** consumer parallelism (consumers in a group ≤ partitions). Hard to reduce later; increasing it changes key → partition mapping |
+| **Replication factor** | 3 in production |
+| **Producer `acks`** | `acks=all` + `min.insync.replicas=2` for data you can't lose; `acks=1` for faster, slightly riskier delivery |
+| **Batching** | `linger.ms` (a few ms) + `batch.size` + compression (lz4/zstd): large throughput gains |
+| **Delivery semantics** | At-least-once by default → **idempotent consumers** (dedupe on event ID). The idempotent producer plus transactions give exactly-once within Kafka pipelines |
+| **Retention** | Days for buffering and replay; tiered storage for longer |
 
-## 5. Hot keys on the write path
+**Sizing example:** 1M events/s × 300 bytes ≈ **300 MB/s** of ingest. If each partition comfortably handles ~10 MB/s of produce throughput, you need **30+ partitions**; choose 64–128 for headroom and consumer parallelism.
 
-One counter, such as likes on a viral post, can't absorb 100k increments a second on a single row.
+**The trade-off:** writes become **asynchronous**. The client hears "accepted", not "stored and queryable". Make that explicit, and provide read-your-writes where users need it (e.g. return the created object in the response).
 
-- **Split the counter** into N sub-counters (`post:123:likes:0` … `:15`). Each write picks one at random; reads sum them.
-- **Aggregate in memory** on the ingest servers and flush increments every second.
-- Use a store built for counters (Redis `INCRBY`), then periodically persist the totals.
+## 7. Write less
 
-## 6. Protect the system
+Often the biggest win is not storing every raw write in the serving database.
 
-- **Back-pressure:** when the queue lag grows, slow producers down (`429`, `Retry-After`).
-- **Load shedding:** drop low-priority writes, such as debug logs, before critical ones, such as payments.
-- **Idempotent writes:** retries during overload must not double-count, so use event IDs and deduplicate.
+| Technique | Example | Reduction |
+|---|---|---|
+| **Pre-aggregate in windows** | Count clicks per (ad, minute) in a stream processor; write one row per minute | 1,000s of writes → 1 |
+| **Coalesce to the latest value** | A driver's location: overwrite instead of append | Unbounded → 1 row per driver |
+| **Batch on the client or edge** | Mobile SDK sends analytics every 30 s in one request | ~100x fewer requests |
+| **Sample** | Keep 1% of debug traces, 100% of errors | 100x |
+| **Delta / change-only** | Send updates only when a value changes by more than a threshold | Depends on volatility |
+| **Tiered storage** | Raw events to S3 (cheap, batched); only aggregates to the hot store | Hot store sees a fraction |
 
-<Callout type="interview">
-A strong answer for "10M location updates a minute": "Clients send updates to a stateless ingest tier, which writes to Kafka partitioned by driver ID. Consumers keep only the latest position in Redis (with a geo index) for matching, and batch the full history into Cassandra or S3 for analytics. That's about 170k writes a second, spread across partitions."
+**Windowing** in stream processors (Flink, Kafka Streams, Spark Structured Streaming):
+- **Tumbling** windows: fixed, non-overlapping (per minute).
+- **Sliding / hopping** windows: overlapping (the last 5 minutes, every minute).
+- **Session** windows: grouped by gaps in activity.
+- Handle **late events** with watermarks and allowed lateness; write corrections when late data arrives.
+
+## 8. Hot keys on the write path
+
+A single key receiving a large share of writes (a viral post's like counter, a flash-sale SKU, a global "online users" counter) caps throughput at what one row, partition or thread can do.
+
+| Strategy | How | Read cost | Best for |
+|---|---|---|---|
+| **Sharded counter** | N sub-counters (`likes:post42:0..15`); each write picks one at random | Sum N values (or cache the sum) | Counts, likes, views |
+| **In-memory aggregation + periodic flush** | Each app server accumulates deltas and flushes every 1 s as `+delta` | Slightly stale | Very high-rate counters |
+| **Atomic in-memory store** | Redis `INCRBY` (100k+ ops/s on one key), persisted to the DB periodically | Read Redis | Counters, rate limits |
+| **CRDT counters** | PN-counters per replica or region, merged | Merge on read | Multi-region counters |
+| **Single writer per key** | Route all writes for a key to one partition / actor that applies them sequentially | Fast, ordered | Auctions, inventory, game state |
+| **Write sharding with salt** | Spread one logical partition key over `key#0..#N` | Fan-in N partitions | DynamoDB/Cassandra hot partitions |
+
+## 9. Back-pressure, admission control and load shedding
+
+When incoming writes exceed capacity, something must give. Decide **what**, deliberately:
+
+- **Back-pressure:** bounded queues; when full, slow producers (`429`/`503` with `Retry-After`; TCP and gRPC flow control).
+- **Admission control:** cap concurrent in-flight writes per tenant or per endpoint; fail fast rather than queueing forever.
+- **Prioritise:** payments and orders before analytics; paid tenants before free; critical events on separate topics and consumer pools.
+- **Shed load:** drop or sample low-value writes (debug logs, duplicate telemetry) first.
+- **Monitor consumer lag:** alert on lag growth, autoscale consumers (up to the partition count), and know your **catch-up rate** (how fast you drain a backlog after an outage).
+- **Dead-letter queues** for poison messages, so one bad event doesn't block a partition.
+
+## 10. Durability vs. latency: know what you can lose
+
+| Setting | Latency | What a crash can lose |
+|---|---|---|
+| DB: sync commit + synchronous replica | Highest | Nothing acknowledged |
+| DB: sync commit, async replicas | Medium | Writes not yet replicated if the primary is lost permanently |
+| DB: async commit | Low | Last ~hundreds of ms on that node |
+| Kafka: `acks=all`, `min.insync.replicas=2`, RF=3 | Medium | Nothing acknowledged, unless 2 brokers fail together |
+| Kafka: `acks=1` | Low | Messages acknowledged by a leader that dies before followers copy them |
+| Cassandra: `QUORUM` writes (RF=3) | Medium | Nothing acknowledged, if quorum reads are used |
+| Cassandra: `ONE` | Low | Writes on a single node that fails before hinted handoff or repair |
+| In-memory aggregation, flushed every second | Lowest | Up to 1 s of increments per crashed server |
+
+Match the setting to the data: **money and orders → strongest; telemetry and counts → cheapest.**
+
+## 11. Multi-region writes
+
+- **Single home region per entity** (user, tenant, account): all writes for it go to one region; other regions get async copies. It's simple, conflict-free, and adds latency for far-away users.
+- **Multi-leader / active-active:** every region accepts writes and replicates to the others. It needs conflict resolution: last-write-wins (lossy), CRDTs (counters, sets), or application merges. Good for shopping carts and presence; bad for inventory and balances.
+- **Global consensus** (Spanner, CockroachDB multi-region): strongly consistent writes across regions at the cost of cross-region round trips per commit. Place leaders near most writers.
+
+## 12. Worked example: ad click aggregation at 1M clicks/s
+
+1. **Ingest:** stateless click endpoint validates the click, attaches a click ID, writes to Kafka `clicks` (key = `ad_id`, 128 partitions, RF=3, `acks=all`), and returns a `302` redirect immediately.
+2. **Raw archive:** a consumer batches clicks to S3 as Parquet every minute, the source of truth for billing reconciliation.
+3. **Aggregation:** Flink counts clicks per `(ad_id, minute)` with event-time windows and watermarks; it deduplicates by click ID (within a time window) for idempotency.
+4. **Serving:** writes about one row per ad per minute to an OLAP store (ClickHouse / Druid / Pinot) for advertiser dashboards. That's thousands of writes/s instead of a million.
+5. **Hot ads:** the key spreads across partitions by `ad_id`; for a single ad big enough to skew a partition, salt the key (`ad_id#0..7`) and merge in the aggregator.
+6. **Correctness:** a nightly batch job recomputes from S3 and reconciles with the streaming counts.
+
+## 13. The interview playbook
+
+1. **Quantify** peak write QPS, bytes per second, and growth.
+2. **Say what can be async and what can be lost.** Separate critical writes from bulk telemetry.
+3. **Pick the path:** tuned single primary → shard by an even key → write-optimised store → Kafka buffer + stream aggregation.
+4. **Reduce volume** (aggregate, coalesce, sample) before scaling storage.
+5. **Handle hot keys** explicitly.
+6. **Protect the system:** back-pressure, priorities, DLQs, lag alerts.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Sharding by a sensible key; a queue to absorb spikes |
+| Senior | Kafka partitioning and durability settings; batching and aggregation; hot-key strategies; idempotent consumers |
+| Staff+ | End-to-end throughput sizing; durability-by-data-type; reconciliation (stream + batch); multi-region write strategy; overload behaviour |
+
+<Callout type="warning" title="Common mistakes">
+- Writing every raw event synchronously into the primary OLTP database.
+- Timestamp-based shard keys (one permanently hot shard).
+- "Exactly-once" claims without idempotent consumers.
+- No plan for consumer lag or catch-up after an outage.
+- Using `acks=1` or relaxed commits for money.
 </Callout>
 
 <Quiz questions={[
-  { q: "What's the main trade-off of putting Kafka in front of the database?", options: ["Data loss", "Writes become asynchronous: clients get 'accepted', and reads may lag", "Reads get slower", "It can't scale"], answer: 1, explanation: "The queue decouples ingestion from storage, so stored state trails the accepted writes." },
-  { q: "A post receives 100k likes/second. How do you avoid a single-row hot spot?", options: ["Bigger database server", "Split the counter into many sub-counters (or aggregate in memory) and sum on read", "Add an index", "Use offset pagination"], answer: 1, explanation: "Sharding the counter spreads the increments; reads add the parts back together." },
-  { q: "Why are LSM-based stores like Cassandra good for heavy writes?", options: ["They support joins", "They append writes in memory and flush sequentially, avoiding random disk I/O", "They don't replicate", "They are single-node"], answer: 1, explanation: "Sequential writes and horizontal partitioning give very high write throughput." },
-  { q: "You only need each driver's current location for matching. What's the cheapest write strategy?", options: ["Append every update to Postgres", "Overwrite the latest location per driver (e.g. in Redis)", "Store every update in Elasticsearch", "Write each update to S3"], answer: 1, explanation: "Coalescing to the latest value turns an unbounded stream into one small record per driver." }
+  { q: "Why can batching 500 rows per transaction raise insert throughput dramatically?", options: ["Smaller rows", "Each transaction has a fixed overhead (log flush, round trip), shared across the whole batch", "It disables indexes", "Batches skip replication"], answer: 1, explanation: "One commit and flush for 500 rows instead of 500 commits." },
+  { q: "Kafka: events for the same account must be processed in order. How?", options: ["Use one topic per account", "Use account_id as the message key so all its events land in one partition", "Set acks=0", "Use more consumers than partitions"], answer: 1, explanation: "Kafka guarantees ordering within a partition; keying by account keeps its events together." },
+  { q: "Which producer setting avoids losing acknowledged messages if a single broker fails?", options: ["acks=0", "acks=1", "acks=all with min.insync.replicas=2 and replication factor 3", "linger.ms=0"], answer: 2, explanation: "The write is acknowledged only after at least two in-sync replicas have it." },
+  { q: "A like counter receives 200k increments/s on one post. Which approach fits?", options: ["UPDATE posts SET likes = likes + 1 per like", "Sharded counters or in-memory aggregation flushed periodically", "A new table per like", "A bigger primary"], answer: 1, explanation: "Spreading or batching increments removes the single-row bottleneck." },
+  { q: "You need per-ad click counts per minute at 1M clicks/s. What most reduces database writes?", options: ["Writing each click to Postgres", "Windowed pre-aggregation in a stream processor, writing one row per ad per minute", "Adding read replicas", "Larger cache TTLs"], answer: 1, explanation: "Aggregation turns millions of raw writes into thousands of summary writes." },
+  { q: "What's the main trade-off of putting Kafka in front of the database?", options: ["Data loss is guaranteed", "Writes become asynchronous: accepted before they're stored and queryable", "Reads get slower", "It can't scale"], answer: 1, explanation: "You gain buffering and decoupling at the cost of immediacy; design read-your-writes where needed." }
 ]} />
 
 ## Related
 
-- [Sharding](/learn/hld/sharding/) · [Scaling reads](/learn/hld/scaling-reads/) · [Kafka](/learn/hld/kafka/)
+- [Sharding](/learn/hld/sharding/) · [Scaling reads](/learn/hld/scaling-reads/) · [Kafka](/learn/hld/kafka/) · [Stream processing (Flink)](/learn/hld/flink/) · [Dealing with contention](/learn/hld/dealing-with-contention/)
+
+## Further reading
+
+- Kleppmann, *Designing Data-Intensive Applications*, chapters 3, 6 and 11
+- [Apache Kafka documentation: design](https://kafka.apache.org/documentation/#design)
+- Akidau et al., *The Dataflow Model* (VLDB 2015): windowing and watermarks
+- [Postgres: asynchronous commit](https://www.postgresql.org/docs/current/wal-async-commit.html)
