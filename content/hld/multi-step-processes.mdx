@@ -1,0 +1,100 @@
+---
+title: Multi-step processes
+description: Coordinating workflows that span several services, such as orders, bookings and payments, so they finish correctly even when steps fail.
+track: hld
+type: concept
+difficulty: hard
+tags: [sagas, workflows, distributed-transactions, reliability]
+order: 24
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- When one business action touches several services (reserve inventory → charge card → create shipment), you can't wrap it in one database transaction.
+- **Two-phase commit** gives atomicity but blocks on failures and couples services, so it's rarely used across microservices.
+- **Sagas** run a sequence of local transactions, each with a **compensating action** (refund, release) that undoes it if a later step fails.
+- Run sagas with an **orchestrator**, ideally a **durable workflow engine** (Temporal, AWS Step Functions), and make every step **idempotent**.
+- Use the **transactional outbox** so "update the database" and "publish an event" never get out of sync.
+</TLDR>
+
+## When this pattern applies
+
+E-commerce checkout, ride booking (match driver → confirm → charge), travel booking (flight + hotel + car), user onboarding (create account → provision resources → send email), and payment payouts: anything with several steps where **partial completion is a bug**.
+
+## Why not one big transaction?
+
+Each service owns its own database. A distributed transaction (**two-phase commit**) needs a coordinator to ask every participant to *prepare* and then *commit*. If the coordinator dies mid-way, participants are left holding locks, unsure what to do. It also ties the availability of every service together. For a handful of internal databases it can work; across independently deployed services it's usually avoided.
+
+## Sagas
+
+A saga is a sequence of **local transactions**. If step N fails, run the **compensations** for steps N−1 … 1 in reverse order.
+
+```mermaid
+flowchart LR
+  A[Reserve stock] --> B[Charge payment] --> C[Create shipment] --> D[Done]
+  C -. fails .-> CB[Refund payment] --> CA[Release stock]
+```
+
+| Step | Action | Compensation |
+|---|---|---|
+| 1 | Reserve inventory | Release inventory |
+| 2 | Charge card | Refund card |
+| 3 | Create shipment | Cancel shipment |
+
+**Important properties:**
+- Compensations are **semantic undos**, not rollbacks. A refund is a new transaction; the charge still happened.
+- Between steps, the system is **temporarily inconsistent** (stock reserved, not yet paid). Make that state visible, for example `status = 'pending_payment'`.
+- Order steps so the hardest-to-undo step goes **last** (send the confirmation email after payment succeeds, not before).
+
+## Orchestration vs. choreography
+
+| | Orchestration | Choreography |
+|---|---|---|
+| How | A central coordinator tells each service what to do next | Each service reacts to events and emits its own |
+| Pros | The flow lives in one place; easy to see, change and debug | Loose coupling; no central component |
+| Cons | The orchestrator is an extra component (but can be durable) | The flow is spread across services; hard to trace; cyclic event chains |
+| Use when | More than 2–3 steps, or the flow will change often | Simple, stable flows with few steps |
+
+<Callout type="interview">
+For anything beyond a couple of steps, say: "I'll use an **orchestrated saga** on a durable workflow engine like **Temporal**. It persists each step's progress, retries failures with backoff, and resumes after crashes, so I don't have to build that state machine myself."
+</Callout>
+
+## Durable execution (workflow engines)
+
+A workflow engine (Temporal, AWS Step Functions, Azure Durable Functions) stores the **state of every running workflow**. If a worker crashes mid-workflow, another worker picks it up from the last completed step. You get:
+
+- Automatic **retries** with backoff for each step.
+- **Timers** ("cancel if not paid within 15 minutes") that survive restarts.
+- Visibility into every in-flight workflow.
+
+The catch: steps must be **idempotent**, because a step may run more than once after a crash.
+
+## The transactional outbox
+
+A classic bug: the service commits an order to its database, then crashes before publishing the `OrderCreated` event. Downstream services never hear about it.
+
+**Fix:** write the event to an **outbox table in the same transaction** as the business change. A separate relay (a poller or [change data capture](/learn/hld/change-data-capture/)) publishes outbox rows to Kafka and marks them as sent.
+
+```sql
+BEGIN;
+  INSERT INTO orders (...) VALUES (...);
+  INSERT INTO outbox (event_type, payload) VALUES ('OrderCreated', '{...}');
+COMMIT;
+```
+
+Delivery is then **at least once**, so consumers must deduplicate by event ID.
+
+## Idempotency everywhere
+
+Retries are unavoidable in distributed workflows. Every step should accept an **idempotency key** (for example `order_id + step`) and return the previous result if it has already run. Payment providers support this natively; build it into your own services too.
+
+<Quiz questions={[
+  { q: "In a saga, what happens when step 3 of 4 fails?", options: ["The database rolls everything back automatically", "Compensating actions run for steps 2 and 1, in reverse order", "The saga retries forever", "Nothing: partial state is left"], answer: 1, explanation: "Sagas undo completed steps with explicit compensating transactions." },
+  { q: "What does the transactional outbox prevent?", options: ["Slow queries", "Committing a database change but failing to publish the matching event (or the reverse)", "Duplicate events entirely", "Network partitions"], answer: 1, explanation: "Writing the event in the same transaction ties the two together; a relay publishes it afterwards." },
+  { q: "Why must saga steps be idempotent?", options: ["To make them faster", "Because retries and crash recovery can run a step more than once", "Because sagas use UDP", "They don't need to be"], answer: 1, explanation: "At-least-once execution is the norm; idempotency makes repeats harmless." },
+  { q: "Which step should usually run last in a checkout saga?", options: ["Reserve inventory", "Charge payment", "Send the confirmation email", "Validate the cart"], answer: 2, explanation: "Put hard-to-undo, user-visible side effects last, after everything that might fail." }
+]} />
+
+## Related
+
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Managing long-running tasks](/learn/hld/long-running-tasks/)

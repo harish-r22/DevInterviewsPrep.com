@@ -1,0 +1,109 @@
+---
+title: Data modeling
+description: Choosing a database type and shaping your schema around the queries your system actually runs.
+track: hld
+type: concept
+difficulty: medium
+tags: [databases, schema, sql, nosql]
+order: 12
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- **Design around your access patterns.** List the queries first, then shape tables and keys so each hot query is a single cheap lookup or range scan.
+- **Default to a relational database** (Postgres). Move to a key-value or wide-column store only for a concrete reason: huge write volume, simple key access, or easy horizontal scale.
+- **Normalise** for correctness, and **denormalise** deliberately for read speed, accepting the cost of keeping copies in sync.
+- In NoSQL, the **partition key** decides scalability; pick one that spreads load evenly and keeps related data together.
+</TLDR>
+
+## Start from the queries
+
+Before drawing tables, write the queries the API needs. For a chat app:
+
+1. Get the latest 50 messages in a conversation (very hot).
+2. Post a message to a conversation (hot).
+3. List a user's conversations, ordered by most recent activity (hot).
+4. Search a user's messages (rare, and can be eventually consistent).
+
+Each hot query should map to **one indexed lookup or range scan**. If a hot query needs a five-table join or a full scan, the model is wrong for the workload.
+
+## Picking a database type
+
+| Type | Examples | Fits | Avoid when |
+|---|---|---|---|
+| **Relational** | PostgreSQL, MySQL | Most things: transactions, joins, constraints, flexible queries | Write volume beyond what a sharded relational setup can handle comfortably |
+| **Key-value** | Redis, DynamoDB | Lookups by key at huge scale; sessions, carts, counters | You need ad-hoc queries or joins |
+| **Wide-column** | Cassandra, ScyllaDB, Bigtable | Very high write throughput, time-ordered data within a partition (messages, events, metrics) | You need multi-row transactions or flexible queries |
+| **Document** | MongoDB, Firestore | Self-contained records with varying shapes | Data is highly relational |
+| **Search** | Elasticsearch, OpenSearch | Full-text search, relevance ranking, faceted filters | As the primary source of truth |
+| **Graph** | Neo4j | Multi-hop relationship queries (friends of friends) | Simple one-hop lookups, which any database handles |
+| **Time-series** | TimescaleDB, InfluxDB | Metrics and sensor data with time-range queries and downsampling | General-purpose data |
+| **Object storage** | S3, GCS | Files, images, video, backups | Anything you need to query by field |
+
+<Callout type="interview">
+A strong default: "**Postgres** as the primary store, **Redis** for caching and hot counters, **S3** for files, and **Elasticsearch** for search, fed asynchronously from Postgres." Then justify any departure with a requirement and a number.
+</Callout>
+
+## Normalisation and denormalisation
+
+**Normalised** data keeps each fact in one place: `users`, `posts` and `likes` are separate tables, joined when read. Writes are simple and consistent, but reads need joins.
+
+**Denormalised** data copies facts to where they're read, for example storing `author_name` and `like_count` on each post row, or **precomputing** each user's feed. Reads are fast, but every change must update every copy.
+
+Denormalise when a read is **hot**, the copied data **changes rarely**, and slightly stale copies are acceptable. Keep the normalised data as the source of truth and update the copies asynchronously (events or change data capture).
+
+## Modeling in a wide-column / key-value store
+
+You design the **table around the query**, not around the entities. For "latest messages in a conversation":
+
+```text
+Table: messages
+  partition key : conversation_id      -- all messages for a chat live together
+  sort key      : message_id (time-ordered, e.g. a Snowflake ID or ULID)
+  columns       : sender_id, body, created_at
+Query: WHERE conversation_id = ? ORDER BY message_id DESC LIMIT 50
+```
+
+And for "a user's conversations by recent activity", a **second table** keyed by `user_id`, written to whenever a message is sent. Duplicating data into one table per query is normal in this world.
+
+**Choosing a partition key:**
+- **High cardinality**, so load spreads across many nodes. User ID is good; country is bad.
+- **No hot partitions:** one partition shouldn't receive a large share of all traffic. A celebrity's inbox or a single viral event can break this, so consider splitting such keys into buckets (`event_id#bucket`).
+- **Bounded size:** a partition that grows forever, such as all messages from a five-year-old group chat, should be bucketed by time (`conversation_id#2026-11`).
+
+## Relational schema tips for interviews
+
+- Write the key columns, the primary key and the **indexes your hot queries need**. Skip the boring columns.
+- Use **foreign keys and unique constraints** to enforce invariants such as "one booking per seat", instead of check-then-insert in application code.
+- Use time-sortable IDs (Snowflake, ULID, UUIDv7) when you'll paginate by time or shard later.
+
+```sql
+CREATE TABLE bookings (
+  id          BIGINT PRIMARY KEY,
+  event_id    BIGINT NOT NULL REFERENCES events(id),
+  seat_id     BIGINT NOT NULL,
+  user_id     BIGINT NOT NULL REFERENCES users(id),
+  status      TEXT   NOT NULL,            -- reserved | confirmed | cancelled
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (event_id, seat_id)              -- the database guarantees no double booking
+);
+CREATE INDEX ON bookings (user_id, created_at DESC);   -- "my bookings" page
+```
+
+## Common mistakes
+
+- Picking a NoSQL database "because it scales" without a requirement that needs it.
+- Designing tables around entities in Cassandra or DynamoDB and then discovering the hot query needs a scan.
+- Partition keys with low cardinality, or a few extremely hot values.
+- Forgetting that every denormalised copy needs a way to stay in sync.
+
+<Quiz questions={[
+  { q: "What should you design a wide-column (Cassandra/DynamoDB) schema around?", options: ["The entities in your domain", "The queries the application runs", "The number of columns", "Foreign keys"], answer: 1, explanation: "These stores have no joins and limited query flexibility, so each table is shaped to answer a specific query efficiently." },
+  { q: "Which is the worst partition key for a global social app's posts table?", options: ["user_id", "post_id", "country", "user_id plus month"], answer: 2, explanation: "Country has very low cardinality and huge skew, so a few partitions would take most of the traffic." },
+  { q: "When is denormalisation a good idea?", options: ["Always: joins are slow", "When a hot read needs data that changes rarely and slight staleness is acceptable", "Only in relational databases", "Never"], answer: 1, explanation: "Denormalisation trades write complexity and possible staleness for read speed; it pays off on hot reads of slow-changing data." },
+  { q: "How should you guarantee a seat can't be booked twice in Postgres?", options: ["Check if it's free, then insert", "A unique constraint on (event_id, seat_id)", "A cache lock only", "Retry until it works"], answer: 1, explanation: "A unique constraint is enforced atomically by the database, unlike check-then-insert, which has a race." }
+]} />
+
+## Related
+
+- [Database indexing](/learn/hld/database-indexing/) · [Sharding](/learn/hld/sharding/) · [Caching](/learn/hld/caching/)

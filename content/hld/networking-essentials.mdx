@@ -1,0 +1,109 @@
+---
+title: Networking essentials
+description: The networking you actually need for system design, covering protocols, load balancing, real-time connections and where latency comes from.
+track: hld
+type: concept
+difficulty: easy
+tags: [networking, http, load-balancing, websockets]
+order: 10
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Most designs use **HTTP over TCP** (with TLS). Reach for something else only for a specific reason: **WebSockets** or **SSE** for real-time updates, **gRPC** between internal services, **UDP** for latency-critical media.
+- **Load balancers** spread traffic across servers. Layer 4 balancers route by connection; Layer 7 balancers can route by URL, headers or cookies.
+- Keep services **stateless** so any server can handle any request; put state in databases and caches.
+- Latency is dominated by **round trips** and **distance**: use CDNs, keep chatty calls inside one data centre, and reuse connections.
+</TLDR>
+
+## The layers that matter
+
+You don't need the full OSI model. Three layers come up in interviews:
+
+| Layer | Protocols | Why you care |
+|---|---|---|
+| Network (L3) | IP | Addressing and routing between machines |
+| Transport (L4) | **TCP**, **UDP**, QUIC | Reliable ordered delivery (TCP) versus fast, best-effort delivery (UDP) |
+| Application (L7) | **HTTP**, WebSocket, gRPC, DNS | What your services actually speak |
+
+**TCP** guarantees ordered, reliable delivery, which makes it the default for anything where losing data is unacceptable. **UDP** sends packets with no guarantees and no connection setup; it's used where late data is useless anyway, such as video calls, live gaming and DNS. **HTTP/3** runs over **QUIC**, which is built on UDP to get faster connection setup and avoid head-of-line blocking.
+
+## What happens when a user loads a page
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant D as DNS
+  participant CDN as CDN edge
+  participant LB as Load balancer
+  participant S as App server
+  C->>D: resolve api.example.com
+  D-->>C: IP of nearest edge
+  C->>CDN: TLS handshake + GET /
+  CDN-->>C: cached static assets
+  C->>LB: GET /api/feed
+  LB->>S: forward to a healthy server
+  S-->>LB: JSON
+  LB-->>C: JSON
+```
+
+Every arrow is at least one round trip. A new TLS connection to a distant server can cost several round trips before the first byte arrives. That's why **connection reuse** (keep-alive, HTTP/2 multiplexing) and **edge termination** (CDNs) matter.
+
+## API protocols
+
+| Protocol | Use it for | Trade-offs |
+|---|---|---|
+| **REST over HTTP/JSON** | Public and client-facing APIs | Universal, cacheable, easy to debug; verbose payloads |
+| **gRPC** (HTTP/2 + Protobuf) | Internal service-to-service calls | Fast, typed contracts, streaming; harder to call from browsers and harder to inspect |
+| **GraphQL** | Clients with very varied data needs (many screens, many teams) | Flexible queries; harder caching, and risk of expensive queries |
+
+In an interview, default to REST for client APIs. Mention gRPC for internal hops if latency or strong contracts matter. See [API design](/learn/hld/api-design/).
+
+## Real-time communication
+
+When the server needs to push data to the client:
+
+| Technique | How it works | Good for |
+|---|---|---|
+| **Short polling** | Client asks every N seconds | Simple, but wasteful and slow; fine for infrequent updates |
+| **Long polling** | Server holds the request open until there's data | Works everywhere; one message per request |
+| **Server-Sent Events (SSE)** | One long-lived HTTP response streaming events | One-way server → client: live scores, notifications, LLM token streaming |
+| **WebSockets** | A persistent two-way connection | Chat, multiplayer games, collaborative editing |
+
+<Callout type="interview">
+Default to **SSE** when updates only flow from server to client, and **WebSockets** when the client also sends frequent messages. Both need stateful connection servers, so mention how you'll route messages to the right server. [Real-time updates](/learn/hld/real-time-updates/) covers this in depth.
+</Callout>
+
+## Load balancing
+
+A load balancer spreads requests across a pool of servers and removes unhealthy ones using health checks.
+
+- **Layer 4** balancers route TCP or UDP connections by IP and port. They're very fast, but blind to HTTP content. They're a good fit for long-lived connections such as WebSockets.
+- **Layer 7** balancers understand HTTP: they can route `/api/*` and `/static/*` differently, terminate TLS, retry requests and add headers. They're the default for web APIs.
+
+**Algorithms:** round robin (simple), least connections (better when requests vary in cost), and **consistent hashing** on a key when the same user should keep landing on the same server, for example for cache locality. See [consistent hashing](/learn/hld/consistent-hashing/).
+
+**Stateless services** make load balancing trivial: any server can handle any request, and you scale by adding servers. Keep sessions in a shared store such as Redis, or in a signed token, rather than in server memory.
+
+## DNS and CDNs
+
+- **DNS** maps names to IP addresses and can do simple global load balancing (GeoDNS), but changes spread slowly because results are cached for the record's TTL.
+- **CDNs** cache content at edge locations close to users. Use them for static assets, images and video, and increasingly for cacheable API responses. They're the single biggest latency win for global users.
+
+## Failure handling between services
+
+- **Timeouts** on every network call. Without them, one slow dependency ties up all your threads.
+- **Retries with exponential backoff and jitter**, only for **idempotent** operations.
+- **Circuit breakers** stop calling a failing dependency for a while, so it can recover and you fail fast.
+- **Bulkheads** give each dependency its own pool of resources, so one bad dependency can't exhaust everything.
+
+<Quiz questions={[
+  { q: "A stock-ticker page needs live price updates pushed to browsers; the browser never sends data back. What's the simplest good fit?", options: ["Short polling every 100 ms", "Server-Sent Events", "UDP multicast", "GraphQL"], answer: 1, explanation: "SSE is designed for one-way server-to-client streams over plain HTTP." },
+  { q: "Why are stateless application servers easier to scale?", options: ["They use less memory", "Any server can handle any request, so you just add servers behind the load balancer", "They don't need a database", "They avoid TCP"], answer: 1, explanation: "No per-user state on the server means no sticky routing and no state migration when scaling." },
+  { q: "When is it safe to automatically retry a failed request?", options: ["Always", "Only when the operation is idempotent (or made idempotent with a key)", "Only for POST requests", "Never"], answer: 1, explanation: "Retrying a non-idempotent call, such as a charge, can perform it twice." },
+  { q: "What can a Layer 7 load balancer do that a Layer 4 one can't?", options: ["Balance TCP connections", "Route requests based on URL path or headers", "Run health checks", "Handle UDP"], answer: 1, explanation: "L7 balancers understand HTTP, so they can route by path, host, headers and cookies." }
+]} />
+
+## Related
+
+- [API design](/learn/hld/api-design/) · [Real-time updates](/learn/hld/real-time-updates/) · [Consistent hashing](/learn/hld/consistent-hashing/)

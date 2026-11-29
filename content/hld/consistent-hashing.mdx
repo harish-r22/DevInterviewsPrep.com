@@ -1,0 +1,87 @@
+---
+title: Consistent hashing
+description: How to spread keys across a changing set of servers while moving as little data as possible.
+track: hld
+type: concept
+difficulty: medium
+tags: [hashing, sharding, distributed-systems, caching]
+order: 16
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- `hash(key) mod N` remaps **almost every key** when N changes, which is a disaster for caches and sharded databases.
+- **Consistent hashing** puts servers and keys on a ring; each key belongs to the next server clockwise. Adding or removing a server moves only about **1/N of the keys**.
+- **Virtual nodes** (many ring positions per server) even out the load and let bigger servers take a bigger share.
+- It's used in distributed caches, Cassandra and Dynamo-style databases, and load balancers that need stickiness.
+</TLDR>
+
+## The problem with mod N
+
+Say you have 4 cache servers and route keys with `hash(key) % 4`. You add a 5th server, and now it's `hash(key) % 5`. For most keys the result changes, so roughly **80% of keys move**. The cache hit rate collapses and the database behind it gets flooded.
+
+In general, going from N to N+1 servers with mod hashing moves about N/(N+1) of all keys.
+
+## The hash ring
+
+1. Hash each **server** onto a circle of values (say 0 to 2³²−1).
+2. Hash each **key** onto the same circle.
+3. A key belongs to the **first server clockwise** from its position.
+
+```mermaid
+flowchart LR
+  subgraph Ring["Hash ring (clockwise)"]
+    direction LR
+    A((Server A)) --> k1[key 1] --> k2[key 2] --> B((Server B)) --> k3[key 3] --> C((Server C)) --> k4[key 4] --> A
+  end
+```
+
+Here keys 1 and 2 belong to server B, key 3 to C, and key 4 to A.
+
+**Adding server D** between A and B: only the keys between A and D move (from B to D). Everything else stays put.
+**Removing server C:** only C's keys move, to the next server clockwise (A).
+
+So each change moves only about **1/N** of the keys.
+
+## Virtual nodes
+
+With only a few servers, their positions on the ring are random, so one server might own 40% of the ring and another 10%. And when a server dies, **all** its load lands on one neighbour.
+
+**Virtual nodes** fix both: each physical server is placed on the ring at many points (100–200 is common), for example by hashing `"serverA#1"`, `"serverA#2"`, and so on.
+
+- Load evens out statistically.
+- When a server fails, its keys spread across **many** remaining servers instead of one.
+- A server with twice the capacity gets twice as many virtual nodes.
+
+## Replication on the ring
+
+Dynamo-style databases (Cassandra, Riak, DynamoDB's design) store each key on the **first R distinct servers clockwise**. With R = 3, every key has three replicas on different machines, and the same ring tells you where they are.
+
+## Where you'll use it in an interview
+
+| Scenario | How consistent hashing helps |
+|---|---|
+| **Distributed cache** | Adding a cache node invalidates only about 1/N of entries |
+| **Sharded database** | Adding capacity moves the minimum amount of data |
+| **Sticky load balancing** | Route the same user, room or document to the same server (chat rooms, collaborative editing) and survive server changes |
+| **Partitioned queues and workers** | Assign partitions to consumers with minimal reshuffling |
+
+<Callout type="tip" title="Alternatives worth naming">
+- **Fixed logical partitions:** hash into, say, 1,024 slots and keep a slot → server map (Redis Cluster uses 16,384 hash slots). Rebalancing moves whole slots and is easy to reason about.
+- **Rendezvous (highest random weight) hashing:** for each key, pick the server with the highest `hash(key, server)`. It's simple, gives even spread and needs no ring, but costs O(N) per lookup.
+</Callout>
+
+<Callout type="interview">
+You don't need to implement the ring. Explain the **problem** (mod N reshuffles everything), the **idea** (ring plus next clockwise), and **virtual nodes**. That's what interviewers check.
+</Callout>
+
+<Quiz questions={[
+  { q: "With mod-N hashing, roughly what fraction of keys move when going from 9 to 10 servers?", options: ["~10%", "~50%", "~90%", "0%"], answer: 2, explanation: "About N/(N+1) = 9/10 of keys change their server." },
+  { q: "With consistent hashing, roughly what fraction of keys move when a 10th server joins?", options: ["~10%", "~50%", "~90%", "100%"], answer: 0, explanation: "Only the keys in the new server's range move, about 1/N." },
+  { q: "What problem do virtual nodes solve?", options: ["Hash collisions", "Uneven load and one neighbour absorbing a failed node's whole load", "Slow hash functions", "Network partitions"], answer: 1, explanation: "Many ring positions per server even out ownership and spread a failed server's keys across many others." },
+  { q: "How do Dynamo-style systems pick replicas for a key?", options: ["Random servers", "The next R distinct servers clockwise on the ring", "A central master decides each time", "Servers in alphabetical order"], answer: 1, explanation: "The ring gives each key a deterministic preference list of replica servers." }
+]} />
+
+## Related
+
+- [Sharding](/learn/hld/sharding/) · [Caching](/learn/hld/caching/)

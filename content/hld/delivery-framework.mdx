@@ -1,0 +1,117 @@
+---
+title: The delivery framework
+description: A step-by-step structure for any system design question, with a time budget so you never run out of time.
+track: hld
+type: concept
+difficulty: easy
+tags: [framework, interview-prep]
+order: 2
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Use the same six steps every time: **requirements → non-functional requirements → estimates → entities & API → high-level design → deep dives**.
+- Budget time: roughly **5 + 5 + 3 + 5 + 12 + 15 minutes** in a 45-minute slot.
+- Build the high-level design **one functional requirement at a time**, so every box you draw has a reason to exist.
+- Save scaling and failure handling for the deep dives, and let the non-functional requirements decide what to go deep on.
+</TLDR>
+
+## Why a framework
+
+Without structure, candidates either spend half the interview on requirements or start drawing boxes before they know what they're building. A fixed sequence keeps you moving, makes your thinking easy to follow, and frees your head for the actual problem.
+
+```mermaid
+flowchart LR
+  R[1. Functional<br/>requirements] --> N[2. Non-functional<br/>requirements]
+  N --> E[3. Estimates]
+  E --> A[4. Entities<br/>& API]
+  A --> H[5. High-level<br/>design]
+  H --> D[6. Deep dives]
+```
+
+| Step | Time (45 min) | Output on the whiteboard |
+|---|---|---|
+| 1. Functional requirements | ~5 min | 3–4 "users can…" bullets, plus what's out of scope |
+| 2. Non-functional requirements | ~5 min | 3–5 qualities with numbers: scale, latency, availability vs. consistency |
+| 3. Estimates | ~3 min | Only the numbers that change a decision |
+| 4. Entities & API | ~5 min | Core data objects, then one endpoint per requirement |
+| 5. High-level design | ~12 min | A diagram that satisfies every functional requirement |
+| 6. Deep dives | ~15 min | 2–4 improvements that meet the non-functional requirements |
+
+## 1. Functional requirements
+
+Ask what the system must **do**, and write the answers as "users should be able to…" statements. Aim for the **3–4 most important**. Clarifying questions belong here: who are the users, which platforms, and what's the core flow?
+
+Then say explicitly what's **out of scope**. It shows you're prioritising, and the interviewer will tell you if they disagree.
+
+<Callout type="interview">
+"Users should be able to post a tweet, follow other users, and see a timeline of posts from people they follow. I'll leave out search, DMs and notifications unless you'd like me to include them."
+</Callout>
+
+## 2. Non-functional requirements
+
+These are the **qualities** the system needs, and they drive your deep dives. Make each one specific to this problem and put a number on it where you can:
+
+- **Scale:** daily active users, requests per second, data volume.
+- **Latency:** "feed loads in under 200 ms at p99", not just "fast".
+- **Availability vs. consistency:** which matters more, and **for which feature**? Booking a seat needs consistency; a like count doesn't.
+- **Durability, security, compliance**, if they're relevant.
+- **Problem-specific qualities:** for example "a celebrity post with 100M followers must not take down the system".
+
+## 3. Back-of-the-envelope estimates
+
+Only calculate numbers that **change a decision**: whether data fits on one machine, whether reads dominate writes, or how much a cache must hold. Say the conclusion out loud: "about 40 writes a second, so the write path is trivial; reads are 100 times higher, so I'll focus there."
+
+Many interviewers are happy for you to skip detailed maths and estimate when a decision needs it. Ask them. See [numbers to know](/learn/hld/numbers-to-know/) for the reference values.
+
+## 4. Core entities and API
+
+List the **nouns** the system stores (User, Post, Follow), without full schemas yet. Then define **one API endpoint per functional requirement**:
+
+```http
+POST /v1/posts            { "content": "..." }           → 201 { "postId": "..." }
+POST /v1/users/{id}/follow                                → 204
+GET  /v1/feed?cursor=...                                  → 200 { "posts": [...], "nextCursor": "..." }
+```
+
+Get the user's identity from the auth token, not from the request body. Use cursor pagination for anything that grows without limit.
+
+## 5. High-level design
+
+Go through the API endpoints **one at a time** and add only the components each one needs: client → load balancer or API gateway → service → database. Talk while you draw, and note the key columns of each table as you add it.
+
+Keep it simple on purpose. If you notice a scaling problem, say "I'll come back to this in the deep dives" and keep going. The goal of this step is a design that **works end to end**.
+
+## 6. Deep dives
+
+Now harden the design against the non-functional requirements. Typical topics:
+
+- **Scaling the hot path:** caching, read replicas, sharding, CDN.
+- **Correctness under concurrency:** locks, transactions, idempotency.
+- **Failures:** what happens when a service, cache or region goes down?
+- **The problem-specific hard part:** fan-out for celebrities, real-time location updates, double-booking.
+
+At senior level and above, **you** should propose the deep dives: "The two riskiest parts of this design are X and Y. Shall I start with X?" Junior candidates can let the interviewer pick.
+
+<Callout type="tip">
+Each deep dive should end with a change to the diagram. Don't just describe a better approach; draw it.
+</Callout>
+
+## Common mistakes
+
+- Spending 15 or more minutes on requirements and estimates.
+- Drawing a "perfect" scaled-out design before a simple one works.
+- Treating non-functional requirements as a checklist ("scalable, reliable, fast") instead of specific, measurable targets.
+- Ignoring the interviewer's questions. They're steering you towards what they want to assess.
+
+<Quiz questions={[
+  { q: "What should drive which deep dives you pick?", options: ["The technologies you know best", "Your non-functional requirements and the hardest part of the problem", "Whatever the famous company's real architecture uses", "Alphabetical order of components"], answer: 1, explanation: "Deep dives exist to meet the non-functional requirements and resolve the riskiest parts of the design." },
+  { q: "How should you build the high-level design?", options: ["Draw the full scaled-out architecture first", "Go through the API endpoints one at a time and add only what each needs", "Start with the database schema in full detail", "Copy a standard microservices template"], answer: 1, explanation: "Building requirement by requirement ensures every component has a reason to exist and keeps you on track." },
+  { q: "Which non-functional requirement is best stated?", options: ["The system should be scalable", "The system should be fast", "The feed should load in under 200 ms at p99 for 100M daily users", "The system should be reliable"], answer: 2, explanation: "Specific and measurable requirements guide real decisions; vague ones don't." },
+  { q: "When are back-of-the-envelope calculations most useful?", options: ["Always, in full detail, at the start", "When the result changes a design decision", "Never: interviewers don't care", "Only for storage"], answer: 1, explanation: "Calculate what changes a decision (does it fit on one machine? is it read-heavy?), and say the conclusion out loud." }
+]} />
+
+## Related
+
+- [Numbers to know](/learn/hld/numbers-to-know/)
+- [Design a URL Shortener](/learn/hld/url-shortener/): the framework applied end to end.

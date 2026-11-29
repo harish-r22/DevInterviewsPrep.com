@@ -1,0 +1,101 @@
+---
+title: Sharding
+description: Splitting data across machines when one database isn't enough, covering shard keys, strategies, hot spots and the problems sharding creates.
+track: hld
+type: concept
+difficulty: medium
+tags: [sharding, partitioning, scalability, databases]
+order: 15
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Shard when **one machine can't hold the data or absorb the writes**, not before. Scale vertically, add read replicas and add caching first.
+- The **shard key** is the most important decision: it should spread load evenly and keep each hot query on **one shard**.
+- Strategies: **hash-based** (even spread, no range queries), **range-based** (good range queries, risk of hot spots), **directory-based** (flexible, needs a lookup service).
+- Sharding makes **cross-shard queries, transactions and rebalancing** hard. Say so, and say how you'd handle each.
+</TLDR>
+
+## When to shard
+
+A single modern database server holds terabytes of data and handles tens of thousands of writes per second (see [numbers to know](/learn/hld/numbers-to-know/)). Before sharding, reach for:
+
+1. **Vertical scaling:** a bigger machine.
+2. **Read replicas:** if reads are the bottleneck.
+3. **Caching:** if hot reads repeat.
+4. **Archiving:** move cold data out of the hot table.
+
+Shard when **write throughput** or **total data size** outgrows one primary, or when you need data in multiple regions.
+
+<Callout type="interview">
+Show you know the threshold: "That's 50 TB over five years and 20k writes a second at peak, which is more than one Postgres primary should handle, so I'll shard by `user_id`." Or the opposite: "It's 500 GB, so one primary with replicas is fine and I won't shard."
+</Callout>
+
+## Choosing a shard key
+
+A good shard key:
+- **Has high cardinality:** millions of distinct values, so data spreads across many shards.
+- **Spreads load evenly:** no single value gets a big share of traffic.
+- **Matches the hot query:** the most common query includes the key, so it hits **one** shard instead of all of them.
+
+| System | Good shard key | Why |
+|---|---|---|
+| Chat messages | `conversation_id` | "Load this chat" hits one shard |
+| User profiles, orders | `user_id` | Most queries are about one user |
+| Multi-tenant SaaS | `tenant_id` | Tenant data stays together, which gives isolation |
+| Metrics | `metric_id` + time bucket | Spreads writes; queries are per metric over a time range |
+
+**Bad keys:** `created_at` (all new writes hit the newest shard), `country` (too few values, very skewed), or a boolean.
+
+## Sharding strategies
+
+```mermaid
+flowchart TB
+  subgraph Hash-based
+    K1[key] --> H[hash function] --> S1[(shard = hash mod N)]
+  end
+  subgraph Range-based
+    K2[key] --> R{range lookup<br/>A–F, G–M, N–Z} --> S2[(shard)]
+  end
+  subgraph Directory-based
+    K3[key] --> D[lookup service<br/>key → shard] --> S3[(shard)]
+  end
+```
+
+| Strategy | Pros | Cons |
+|---|---|---|
+| **Hash-based** | Even spread; simple | Range queries hit every shard; naive `mod N` remaps almost everything when N changes, so use [consistent hashing](/learn/hld/consistent-hashing/) |
+| **Range-based** | Efficient range scans; easy to split a hot range | Sequential keys (timestamps) create a hot latest shard |
+| **Directory-based** | Move any key anywhere; handles skew | The lookup service is extra latency and a critical dependency |
+
+Many real systems combine these: hash the key into a fixed number of **logical partitions** (say 4,096), then map partitions to physical machines. Rebalancing then means moving whole partitions, not re-hashing keys.
+
+## Problems sharding creates
+
+**Cross-shard queries.** "Top 10 posts across all users" must ask every shard and merge the results (scatter-gather), which is slow and fragile. Fix it by keeping a separate, denormalised read model (a search index, or a precomputed leaderboard in Redis), or by changing the key.
+
+**Cross-shard transactions.** Moving money between two users on different shards can't use a single local transaction. Options are two-phase commit (slow, blocks during failures), a [saga](/learn/hld/multi-step-processes/) with compensating actions, or choosing a key that keeps both sides on one shard.
+
+**Hot shards.** One celebrity or viral event overloads its shard. Fix it by splitting that key into sub-keys (`event_id#0` … `event_id#15`), caching it, or giving it a dedicated shard.
+
+**Rebalancing.** Adding shards means moving data while serving traffic: copy in the background, dual-write or replay the change log, then switch reads over. Fixed logical partitions or consistent hashing keep the amount moved small.
+
+**Unique IDs.** Auto-increment no longer works across shards. Use UUIDs, or time-sortable IDs such as Snowflake (timestamp + machine ID + sequence).
+
+## Replication is not sharding
+
+- **Replication** copies the **same** data to several machines, for read scaling and availability.
+- **Sharding** splits **different** data across machines, for write scaling and capacity.
+
+Production systems do both: each shard has a primary and replicas.
+
+<Quiz questions={[
+  { q: "Why is created_at a poor shard key for a high-write table?", options: ["Timestamps are too large", "All new writes go to the shard holding the latest range: a hot spot", "It can't be indexed", "It has low cardinality"], answer: 1, explanation: "Monotonic keys with range sharding send every new write to the same shard." },
+  { q: "What's the main downside of hash-based sharding?", options: ["Uneven data distribution", "Range queries must hit every shard", "It needs a directory service", "It can't scale"], answer: 1, explanation: "Hashing destroys key order, so ranges scatter across all shards." },
+  { q: "A chat app's hottest query is 'load the latest messages in a conversation'. Best shard key?", options: ["sender_id", "message_id", "conversation_id", "created_at"], answer: 2, explanation: "All messages for a conversation then live on one shard, so the hot query hits a single shard." },
+  { q: "What should you try before sharding a read-heavy database?", options: ["Nothing: shard immediately", "Read replicas and caching", "Switching to UDP", "Removing indexes"], answer: 1, explanation: "Read replicas and caches scale reads far more simply than sharding." }
+]} />
+
+## Related
+
+- [Consistent hashing](/learn/hld/consistent-hashing/) · [Data modeling](/learn/hld/data-modeling/) · [Scaling writes](/learn/hld/scaling-writes/)

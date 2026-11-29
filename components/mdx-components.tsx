@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
+import { getAllPages } from "@/lib/content";
 import { Info, Lightbulb, AlertTriangle, Zap, MessageSquareQuote } from "lucide-react";
 import clsx from "clsx";
 import { Mermaid } from "./mermaid";
@@ -68,10 +69,38 @@ function Table(props: React.ComponentProps<"table">) {
 }
 
 /** Internal links go through next/link so they respect BASE_PATH on GitHub Pages. */
-function Anchor({ href = "", ...rest }: React.ComponentProps<"a">) {
-  if (href.startsWith("/")) return <Link href={href} {...rest} />;
-  if (href.startsWith("#")) return <a href={href} {...rest} />;
-  return <a href={href} target="_blank" rel="noopener noreferrer" {...rest} />;
+function pageExists(href: string) {
+  const m = /^\/learn\/([^/]+)\/([^/#?]+)/.exec(href);
+  if (!m) return true; // not a content page link (e.g. /problems/)
+  return getAllPages().some((p) => p.track === m[1] && p.slug === m[2]);
+}
+
+function Anchor({ href = "", children, ...rest }: React.ComponentProps<"a">) {
+  if (href.startsWith("/")) {
+    // Links to planned-but-unwritten pages render as text instead of a 404.
+    if (!pageExists(href))
+      return (
+        <span className="text-zinc-500 underline decoration-dotted underline-offset-2" title="Coming soon">
+          {children}
+        </span>
+      );
+    return (
+      <Link href={href} {...rest}>
+        {children}
+      </Link>
+    );
+  }
+  if (href.startsWith("#"))
+    return (
+      <a href={href} {...rest}>
+        {children}
+      </a>
+    );
+  return (
+    <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+      {children}
+    </a>
+  );
 }
 
 export const mdxComponents = {

@@ -1,0 +1,88 @@
+---
+title: Database indexing
+description: How indexes turn full scans into fast lookups, which index type to pick, and what they cost.
+track: hld
+type: concept
+difficulty: medium
+tags: [databases, indexes, b-tree, performance]
+order: 13
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- An index is a separate, sorted data structure that finds rows **without scanning the whole table**. Lookups go from O(n) to roughly O(log n).
+- **B-trees** are the default: they handle equality, ranges and sorting. **Hash** indexes handle equality only. **LSM trees** favour heavy writes. **Inverted indexes** power full-text search, and **geospatial** and **vector** indexes handle location and similarity.
+- **Composite indexes** follow the left-most prefix rule: an index on `(user_id, created_at)` serves `WHERE user_id = ? ORDER BY created_at`.
+- Indexes cost **write speed and storage**, so index for your hot queries, not for every column.
+</TLDR>
+
+## Why indexes matter
+
+Without an index, `SELECT * FROM posts WHERE user_id = 42` reads **every row**. With 1 billion rows, that takes minutes. With a B-tree index on `user_id`, the database walks a shallow tree (three or four levels for billions of rows) and jumps straight to the matching rows in milliseconds.
+
+## B-tree indexes (the default)
+
+A B-tree keeps keys **sorted** in a balanced tree of wide pages, so it supports:
+- Equality: `WHERE email = ?`
+- Ranges: `WHERE created_at > ?`
+- Sorting without an extra sort step: `ORDER BY created_at DESC LIMIT 20`
+- Prefix matches: `WHERE name LIKE 'ann%'`, but **not** `LIKE '%ann'`
+
+It's the default in PostgreSQL, MySQL (InnoDB) and most relational databases. When you say "add an index" in an interview, this is what you mean.
+
+## Composite indexes and the left-most prefix rule
+
+An index on `(user_id, created_at)` is sorted by `user_id`, then by `created_at` within each user. It serves:
+
+| Query | Uses the index? |
+|---|---|
+| `WHERE user_id = ?` | ✅ |
+| `WHERE user_id = ? ORDER BY created_at DESC LIMIT 20` | ✅ ideal: one seek, then read in order |
+| `WHERE user_id = ? AND created_at > ?` | ✅ |
+| `WHERE created_at > ?` (no user_id) | ❌ not efficiently |
+
+**Rule of thumb:** put **equality columns first**, then the **range or sort column**.
+
+A **covering index** contains every column the query needs (for example via `INCLUDE (title)` in Postgres), so the database never visits the table itself. It's useful for the very hottest queries.
+
+## Other index types
+
+| Index | How it works | Use for |
+|---|---|---|
+| **Hash** | Hash of key → location | Equality only. Built into in-memory stores; rarely chosen explicitly in SQL |
+| **LSM tree** | Writes go to an in-memory table, flushed to sorted immutable files that are merged in the background | Write-heavy stores: Cassandra, RocksDB, ScyllaDB. Fast writes, slightly slower reads |
+| **Inverted index** | Maps each word → list of documents containing it | Full-text search: Elasticsearch, Postgres GIN with `tsvector` |
+| **Geospatial** | Geohash, quadtree, R-tree, S2 or H3 cells | "Find restaurants within 2 km": PostGIS, Redis GEO |
+| **Vector (ANN)** | Graph (HNSW) or cluster (IVF) structures over embeddings | Semantic search and recommendations: pgvector, dedicated vector databases |
+
+<Callout type="interview">
+When the problem involves **text search**, say you'll index into Elasticsearch, fed asynchronously from the primary database. When it involves **"nearby"**, name a geospatial index (geohash or quadtree) and explain why a plain index on latitude and longitude doesn't work: a range on two independent columns can't be served by one sorted index efficiently.
+</Callout>
+
+## B-tree vs. LSM tree
+
+| | B-tree | LSM tree |
+|---|---|---|
+| Writes | Update pages in place (random I/O) | Append to memory, flush sequentially: **very fast** |
+| Reads | One tree walk: predictable | May check several files (Bloom filters help) |
+| Space | Some fragmentation | Background compaction rewrites data |
+| Typical engines | Postgres, MySQL InnoDB | Cassandra, RocksDB, LevelDB, ScyllaDB |
+
+## The cost of indexes
+
+- **Every write updates every index** on the table. Ten indexes means a slower insert.
+- They use **disk and memory**: a large index that doesn't fit in RAM is much slower.
+- The query planner may ignore an index on a **low-selectivity** column (such as `status` with three values) because scanning is cheaper.
+
+Index the columns in the `WHERE`, `JOIN` and `ORDER BY` clauses of your **hot** queries, and check with `EXPLAIN`.
+
+<Quiz questions={[
+  { q: "Which query can a B-tree index on (user_id, created_at) NOT serve efficiently?", options: ["WHERE user_id = 5", "WHERE user_id = 5 ORDER BY created_at DESC", "WHERE created_at > '2026-01-01'", "WHERE user_id = 5 AND created_at > '2026-01-01'"], answer: 2, explanation: "Without the left-most column, the index's sort order doesn't help; the database would scan." },
+  { q: "Why do write-heavy databases like Cassandra use LSM trees?", options: ["They support joins", "Writes are buffered in memory and flushed sequentially, which is very fast", "They use less memory", "They are better for range scans than B-trees in every case"], answer: 1, explanation: "LSM trees turn random writes into sequential ones, trading some read cost and background compaction." },
+  { q: "What's the main cost of adding many indexes to a table?", options: ["Slower reads", "Slower writes and more storage", "Less consistency", "Higher network latency"], answer: 1, explanation: "Each insert or update must also update every index." },
+  { q: "What index type powers keyword search across millions of documents?", options: ["Hash index", "B-tree on the text column", "Inverted index", "Geohash"], answer: 2, explanation: "An inverted index maps each term to the documents that contain it." }
+]} />
+
+## Related
+
+- [Data modeling](/learn/hld/data-modeling/) · [Sharding](/learn/hld/sharding/)

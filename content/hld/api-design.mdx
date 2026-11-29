@@ -1,0 +1,101 @@
+---
+title: API design
+description: How to design clean, scalable APIs in an interview, covering resources, pagination, idempotency, versioning and security.
+track: hld
+type: concept
+difficulty: easy
+tags: [apis, rest, pagination, idempotency]
+order: 11
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Write **one endpoint per functional requirement**, as REST resources (nouns) with HTTP verbs.
+- Take the user's identity from the **auth token**, never from the request body.
+- Use **cursor pagination** for any list that keeps growing.
+- Make anything that moves money or changes state **idempotent** (idempotency keys), so clients can retry safely.
+- Spend about 5 minutes on this. Interviewers want a clear contract, not every field.
+</TLDR>
+
+## REST basics
+
+Model **resources** as nouns and use HTTP methods for actions:
+
+| Method | Meaning | Idempotent? | Example |
+|---|---|---|---|
+| `GET` | Read | Yes | `GET /v1/events/123` |
+| `POST` | Create, or trigger an action | **No** (unless you add a key) | `POST /v1/bookings` |
+| `PUT` | Replace a resource completely | Yes | `PUT /v1/users/me/settings` |
+| `PATCH` | Partial update | Usually | `PATCH /v1/posts/42` |
+| `DELETE` | Remove | Yes | `DELETE /v1/posts/42` |
+
+Use plural nouns and nest resources only one level deep: `/v1/events/123/tickets` is fine; `/v1/venues/1/events/2/sections/3/seats` is too much. When an action doesn't fit neatly into CRUD, a sub-resource like `POST /v1/rides/123/cancel` is acceptable and clear.
+
+**Status codes worth using:** `200` OK, `201` Created, `204` No Content, `400` bad input, `401` not authenticated, `403` not allowed, `404` not found, `409` conflict (for example, a seat already taken), `429` rate limited, `5xx` server errors.
+
+## An interview-ready example
+
+For a ticket booking system:
+
+```http
+GET  /v1/events?city=seattle&cursor=abc       → 200 { "events": [...], "nextCursor": "def" }
+GET  /v1/events/{eventId}                      → 200 { "event": {...}, "venue": {...} }
+POST /v1/bookings                              → 201 { "bookingId": "...", "status": "reserved", "expiresAt": "..." }
+     Idempotency-Key: 7f3c...
+     { "eventId": "...", "seatIds": ["A12", "A13"] }
+POST /v1/bookings/{bookingId}/confirm          → 200 { "status": "confirmed" }
+```
+
+Notice what's **not** in the booking body: a `userId`. The server reads it from the authenticated session or JWT. Accepting a user ID from the client lets anyone act as anyone else.
+
+## Pagination
+
+| Style | How | Pros | Cons |
+|---|---|---|---|
+| **Offset** | `?limit=20&offset=40` | Simple; can jump to any page | Slow at large offsets; items shift when new data arrives |
+| **Cursor** | `?limit=20&cursor=eyJpZCI6...` | Stable and fast at any depth | No "jump to page 37" |
+
+Use **cursor pagination** for feeds, timelines, chat history and search results. The cursor is usually an encoded "last seen" sort key (for example `created_at` + `id`), which maps directly to an indexed query: `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC LIMIT 20`.
+
+## Idempotency
+
+Networks fail **after** the server has done the work but **before** the client hears back. The client retries, and without protection you charge the card twice.
+
+The fix: the client generates an **`Idempotency-Key`** (a UUID) for each logical operation. The server stores the key with the result, **in the same transaction** as the change. When a repeat key arrives, the server returns the stored result instead of doing the work again.
+
+## Versioning and evolution
+
+- Put the version in the path (`/v1/...`) or a header. The path is simpler to explain.
+- Make **additive** changes (new optional fields) without a new version. Clients should ignore fields they don't recognise.
+- Remove or rename fields only in a new version, and give clients a deprecation window.
+
+## Security and limits
+
+- **Authentication:** session cookies for web apps; OAuth 2.0 / OIDC with short-lived **JWT** access tokens for mobile and third-party clients.
+- **Authorisation:** check on every request that this user may access **this** resource.
+- **Rate limiting** per user or API key, returning `429` with a `Retry-After` header. See [the rate limiter problem](/learn/hld/rate-limiter/).
+- Validate input sizes so nobody can upload a 1 GB JSON body.
+
+## REST vs. gRPC vs. GraphQL
+
+| | REST | gRPC | GraphQL |
+|---|---|---|---|
+| Best for | Public and client APIs | Internal microservices | Many clients with varied data needs |
+| Format | JSON | Protobuf (binary) | JSON |
+| Strengths | Simple, cacheable, universal | Fast, typed, streaming | Fetch exactly what you need in one call |
+| Weaknesses | Over- or under-fetching | Not browser-native | Caching is harder; expensive queries need limits |
+
+<Callout type="interview">
+In most interviews, use REST for the client-facing API and say "internal calls could use gRPC for lower latency". Only bring up GraphQL if the problem is clearly about many clients that need very different data from the same backend.
+</Callout>
+
+<Quiz questions={[
+  { q: "Where should the server get the current user's ID when creating a booking?", options: ["The JSON body", "A query parameter", "The authenticated session or token", "The Referer header"], answer: 2, explanation: "Client-supplied user IDs can be forged; identity must come from authentication." },
+  { q: "Which pagination style fits an infinite-scroll feed where new posts keep arriving?", options: ["Offset/limit", "Cursor-based", "Page numbers", "No pagination"], answer: 1, explanation: "Cursors stay stable when new items are inserted, and stay fast at any depth." },
+  { q: "A payment POST times out, and the client retries. What prevents a double charge?", options: ["Using PUT instead of POST", "An idempotency key stored with the result", "A longer timeout", "HTTP/2"], answer: 1, explanation: "The server recognises the repeated key and returns the original result instead of charging again." },
+  { q: "Which status code fits 'that seat was just taken by someone else'?", options: ["200", "404", "409", "500"], answer: 2, explanation: "409 Conflict means the request conflicts with the current state of the resource." }
+]} />
+
+## Related
+
+- [Networking essentials](/learn/hld/networking-essentials/) · [Data modeling](/learn/hld/data-modeling/)

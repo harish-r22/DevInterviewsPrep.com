@@ -1,0 +1,84 @@
+---
+title: Real-time updates
+description: Pushing changes to users within milliseconds, from choosing polling, SSE or WebSockets to routing messages across many connection servers.
+track: hld
+type: concept
+difficulty: hard
+tags: [websockets, sse, pub-sub, real-time]
+order: 22
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Two halves: **(1) the client connection** (polling, long polling, SSE, WebSockets) and **(2) server-side routing**, which gets an update to whichever server holds the recipient's connection.
+- Use **SSE** for server → client streams and **WebSockets** for frequent two-way messages. Polling is fine when a few seconds of delay is acceptable.
+- For routing, use **pub/sub** (Redis Pub/Sub, Kafka) with a topic per user, room or document, or **consistent hashing** so related users land on the same server.
+- Plan for **reconnects**: clients resume from their last-seen ID, so nothing is lost.
+</TLDR>
+
+## When this pattern applies
+
+Chat, live comments, notifications, collaborative editing, live sports scores, ride tracking, stock tickers, multiplayer games and streaming LLM responses: anything where users expect to see changes without refreshing.
+
+## Part 1: client connection options
+
+| Option | Latency | Server cost | Direction | Use when |
+|---|---|---|---|---|
+| **Short polling** | Up to the poll interval | High (many empty requests) | Client asks | Updates every 10 s or more are fine; simplest |
+| **Long polling** | Low | Medium | Client asks, server holds | Restrictive networks; occasional updates |
+| **SSE** | Low | Low (one HTTP stream) | Server → client | Notifications, feeds, scores, LLM tokens |
+| **WebSockets** | Lowest | One persistent connection per client | Both ways | Chat, games, collaborative editing |
+| **WebRTC** | Lowest (peer-to-peer) | Signalling only | Peer ↔ peer | Video and voice calls |
+
+<Callout type="interview">
+Don't pick WebSockets by reflex. If users only **receive** updates (live comments, notifications), SSE is simpler: it's plain HTTP, reconnects automatically, and works through most proxies. Pick WebSockets when clients also **send** frequently.
+</Callout>
+
+## Part 2: getting the message to the right server
+
+With millions of users, connections are spread across hundreds of **connection servers** (also called gateways). When Alice sends Bob a message, Alice's server must deliver it through **Bob's** server.
+
+```mermaid
+flowchart LR
+  A[Alice] -- WebSocket --> G1[Gateway 1]
+  B[Bob] -- WebSocket --> G2[Gateway 2]
+  G1 --> CS[Chat service] --> DB[(Messages DB)]
+  CS -- publish to user:bob --> PS[[Pub/Sub<br/>Redis / Kafka]]
+  PS -- subscribed: user:bob --> G2
+  G2 --> B
+```
+
+**Option A: pub/sub.** Each gateway subscribes to channels for the users (or rooms) connected to it. The service publishes to `user:bob`, and whichever gateway holds Bob receives it. Redis Pub/Sub is simple and fast but fire-and-forget; Kafka is durable but channels map less naturally onto individual users.
+
+**Option B: a connection registry.** Store `user_id → gateway_id` in Redis when a user connects. The service looks it up and calls that gateway directly. It's precise, but the registry must be kept accurate as connections drop.
+
+**Option C: consistent hashing.** Route every member of a room or document to the **same** gateway, using [consistent hashing](/learn/hld/consistent-hashing/) on the room ID, so a broadcast stays on one server. This is great for collaborative editing and game rooms.
+
+## Fan-out for big audiences
+
+Live comments on a stream with 1M viewers: don't publish a million individual messages. Publish **once per stream** to a channel, have each gateway subscribe to the streams its viewers are watching, and let the gateway fan out locally. When even that is too much, **sample** what you show (viewers can't read 10k comments a second anyway) or batch updates every 100–500 ms.
+
+## Reliability: reconnects and missed messages
+
+Connections drop all the time, especially on mobile. Design for it:
+
+- **Persist first, push second.** Store the message in the database, then push. The push is a notification, not the source of truth.
+- Clients track the **last-seen message ID or sequence number**. On reconnect they ask "give me everything after X".
+- Use **heartbeats** (ping/pong) to detect dead connections and clean up the registry.
+- If the user is offline, fall back to **push notifications** (APNs/FCM).
+
+## Scaling the connection tier
+
+- One well-tuned server can hold **hundreds of thousands of idle connections**. The limits are memory and file descriptors, not CPU.
+- Keep gateways **thin**: authenticate, hold sockets, forward messages. Put business logic in stateless services behind them.
+- Use **Layer 4** load balancing or sticky routing for long-lived connections, and drain connections gracefully when deploying.
+
+<Quiz questions={[
+  { q: "A sports app pushes live scores; clients never send data. Best transport?", options: ["WebSockets", "Server-Sent Events", "Short polling every 100 ms", "WebRTC"], answer: 1, explanation: "SSE is designed for one-way server-to-client streams over plain HTTP." },
+  { q: "Alice and Bob are connected to different gateway servers. How does Alice's message reach Bob?", options: ["Gateways share memory", "Publish to a channel Bob's gateway subscribes to (or look up Bob's gateway in a registry)", "Broadcast to every gateway and client", "Bob polls Alice's gateway"], answer: 1, explanation: "Pub/sub or a connection registry routes the message to the specific server holding Bob's socket." },
+  { q: "A user's phone loses signal for 30 seconds. How do they avoid missing messages?", options: ["They can't", "Messages are persisted first, and on reconnect the client fetches everything after its last-seen ID", "The server buffers in memory forever", "Use UDP"], answer: 1, explanation: "Treat the push as a hint; the database is the source of truth, and clients resume from a cursor." }
+]} />
+
+## Related
+
+- [Networking essentials](/learn/hld/networking-essentials/) · [Consistent hashing](/learn/hld/consistent-hashing/)

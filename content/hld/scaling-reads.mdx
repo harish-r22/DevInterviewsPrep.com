@@ -1,0 +1,91 @@
+---
+title: Scaling reads
+description: The step-by-step playbook for read-heavy systems, from indexes and replicas to caches, CDNs and precomputed views.
+track: hld
+type: concept
+difficulty: medium
+tags: [scalability, caching, replication, read-heavy]
+order: 20
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Most products are **read-heavy** (often 10:1 to 1000:1). Scale reads in order of cost: **optimise queries → read replicas → caching → CDN → precomputed (denormalised) views**.
+- Each step trades **freshness** and **complexity** for throughput. Know which data can be stale and for how long.
+- Watch for **hot keys** (one viral item) and **replication lag** (users not seeing their own writes).
+</TLDR>
+
+## When this pattern applies
+
+You'll recognise it from requirements like "100M users browse, a few post", "p99 under 200 ms for the feed", or "the product page gets 50k views a second". Feeds, catalogues, URL redirects, profiles, search results and leaderboards all fit.
+
+## The playbook, cheapest first
+
+```mermaid
+flowchart LR
+  A[1. Indexes &<br/>query tuning] --> B[2. Read replicas]
+  B --> C[3. Cache<br/>Redis]
+  C --> D[4. CDN / edge]
+  D --> E[5. Precomputed<br/>views]
+```
+
+### 1. Make the database fast first
+
+Add the right [indexes](/learn/hld/database-indexing/), avoid N+1 queries, and select only the columns you need. A well-indexed query on one Postgres instance handles thousands of reads per second. It's free, and it's often enough.
+
+### 2. Read replicas
+
+Copy the primary's data to replicas asynchronously and send reads to them. Throughput scales roughly linearly with the number of replicas.
+
+- **Catch: replication lag.** A replica may be a few milliseconds to seconds behind, so a user who just posted might not see their post. Route **a user's reads to the primary briefly after they write** (read-your-writes), or read from a replica that has caught up to the user's last write.
+- Replicas don't help with **write** throughput.
+
+### 3. Caching
+
+Put Redis or Memcached in front of the database for hot data. With a 95% hit rate, the database sees only 5% of reads. See [caching](/learn/hld/caching/) for patterns (cache-aside, TTLs) and failure modes (stampedes, hot keys).
+
+### 4. CDN and edge caching
+
+For content that's the same for many users (images, video, static pages, public API responses), cache at the CDN. Requests are served from a location close to the user and never reach your servers.
+
+### 5. Precompute: denormalised read models
+
+When even a cached query is too expensive to compute, **compute the answer ahead of time**, when data is written:
+
+- **Fan-out on write:** when someone posts, push the post ID into each follower's precomputed feed list.
+- **Materialised counters:** keep `like_count` on the post instead of running `COUNT(*)` on every view.
+- **Search indexes:** stream changes into Elasticsearch so search never touches the primary database.
+
+This shifts work from reads (frequent) to writes (rare), at the cost of more storage and slightly stale data.
+
+## Hot keys
+
+One item can be so popular that its cache shard maxes out: a celebrity profile, a viral video, the Super Bowl stream.
+
+- **Replicate the hot key** across several cache nodes (`key#1` … `key#8`) and pick a copy at random on each read.
+- **Local in-process cache** with a TTL of a few seconds on each app server, in front of Redis.
+- **Request coalescing** so a thousand concurrent misses become one database query.
+
+## Trade-offs to state out loud
+
+| Technique | Read gain | Staleness | Complexity |
+|---|---|---|---|
+| Indexes | Large for targeted queries | None | Low |
+| Read replicas | Linear with the number of replicas | Milliseconds to seconds | Low |
+| Cache | Very large | TTL-bounded | Medium (invalidation) |
+| CDN | Huge for shared content | TTL-bounded; purges are slow | Low to medium |
+| Precomputed views | Huge | Seconds (async pipeline) | High |
+
+<Callout type="interview">
+Don't jump straight to the most complex option. Say: "Reads are 100 times writes. I'll start with read replicas and a Redis cache for hot items. If the feed query is still too expensive, I'll precompute feeds on write." That shows judgement.
+</Callout>
+
+<Quiz questions={[
+  { q: "A user edits a post and immediately sees the old version. You use read replicas. What's the likely cause and fix?", options: ["Cache TTL too long; remove the cache", "Replication lag; route that user's reads to the primary briefly after a write", "Wrong index; add one", "CDN; purge it"], answer: 1, explanation: "Asynchronous replicas lag behind the primary; read-your-writes routing fixes it for the writer." },
+  { q: "Which technique shifts work from read time to write time?", options: ["Read replicas", "Precomputed / denormalised views (e.g. fan-out on write)", "Indexes", "Load balancing"], answer: 1, explanation: "Precomputation builds the answer when data changes, so reads become simple lookups." },
+  { q: "One viral item's cache key overwhelms a single Redis shard. Which fix fits?", options: ["Increase the TTL", "Replicate the key across shards and/or add a short-lived local in-process cache", "Add a database index", "Switch to offset pagination"], answer: 1, explanation: "Spreading copies of the hot key, or absorbing reads locally, removes the single-shard bottleneck." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/) · [Scaling writes](/learn/hld/scaling-writes/) · [Design a URL Shortener](/learn/hld/url-shortener/)

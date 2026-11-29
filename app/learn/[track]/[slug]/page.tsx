@@ -8,6 +8,8 @@ import { getTrack, site } from "@/lib/site";
 import { DifficultyBadge, TypeBadge } from "@/components/ui";
 import { Toc } from "@/components/toc";
 import { PageActions } from "@/components/page-actions";
+import { TrackSidebar } from "@/components/track-sidebar";
+import { getCurriculum } from "@/lib/curriculum";
 
 export const dynamicParams = false;
 export function generateStaticParams() {
@@ -48,8 +50,23 @@ export default async function ContentPage({ params }: Params) {
     license: "https://creativecommons.org/licenses/by-sa/4.0/",
   };
 
+  const hasSidebar = Boolean(getCurriculum(track));
+
   return (
-    <div className="mx-auto grid max-w-7xl grid-cols-1 gap-10 px-4 py-10 lg:grid-cols-[minmax(0,1fr)_220px]">
+    <div
+      className={
+        hasSidebar
+          ? "mx-auto grid max-w-[90rem] grid-cols-1 gap-10 px-4 py-10 lg:grid-cols-[minmax(0,1fr)_220px] xl:grid-cols-[240px_minmax(0,1fr)_220px]"
+          : "mx-auto grid max-w-7xl grid-cols-1 gap-10 px-4 py-10 lg:grid-cols-[minmax(0,1fr)_220px]"
+      }
+    >
+      {hasSidebar && (
+        <aside className="hidden xl:block" data-pagefind-ignore>
+          <div className="sticky top-20 max-h-[calc(100vh-6rem)] overflow-y-auto pb-10 pr-2">
+            <TrackSidebar track={track} current={slug} />
+          </div>
+        </aside>
+      )}
       <article className="mx-auto w-full min-w-0 max-w-[760px]" data-pagefind-body>
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
         <nav aria-label="Breadcrumb" className="mb-4 text-sm text-zinc-500" data-pagefind-ignore>

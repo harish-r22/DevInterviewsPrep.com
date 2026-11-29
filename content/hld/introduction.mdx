@@ -1,0 +1,86 @@
+---
+title: Introduction & how to prepare
+description: What a system design interview really tests, how it's scored at each level, and a study plan that works.
+track: hld
+type: concept
+difficulty: easy
+tags: [interview-prep, study-plan]
+order: 1
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- A system design interview is a **45–60 minute conversation** where you design a large system out loud. There's no single right answer; you're graded on how you reason.
+- Interviewers look for four things: **structured problem solving, technical depth, trade-off thinking, and communication**.
+- The bar rises with level: mid-level candidates need a working design, seniors need depth and trade-offs, and staff candidates need to drive the conversation.
+- Prepare in three layers: **concepts → patterns → practice problems**, and practise out loud, against a clock.
+</TLDR>
+
+## What the interview looks like
+
+You're given a vague prompt such as "Design a ride-sharing app" and a whiteboard (real or virtual). Over the next 45 minutes you're expected to:
+
+1. Pin down what the system must do, and how big and how fast it must be.
+2. Sketch an architecture that meets those requirements.
+3. Go deep on the hardest parts, usually guided by the interviewer's questions.
+
+Product-focused companies tend to ask about user-facing products (feeds, chat, booking). Infrastructure teams ask about building blocks (rate limiters, caches, job schedulers). The skills are the same either way.
+
+## How you're evaluated
+
+| Signal | What it looks like in the room |
+|---|---|
+| **Problem navigation** | You clarify requirements, scope the problem, and work through it in a sensible order instead of jumping to boxes and arrows. |
+| **Solution design** | Your design actually satisfies the requirements, with no hand-waving over the critical path. |
+| **Technical depth** | When pushed on a component, you can explain how it works and how it fails, with numbers where they matter. |
+| **Trade-offs** | You name alternatives and say why you picked one: "We could use X, but Y fits better because…" |
+| **Communication** | You think out loud, check in with the interviewer, and keep the whiteboard readable. |
+
+## What changes by level
+
+- **Mid-level (L4 / SDE II):** a complete, working design, with sensible choices for the database, caching and APIs. It's fine if the interviewer leads the deep dives.
+- **Senior (L5):** you identify the bottlenecks yourself, go deep on two or three areas, and justify choices with trade-offs and rough numbers. You handle failure cases without being prompted.
+- **Staff+ (L6+):** you drive the whole conversation, spot the one or two decisions that really matter, and bring in operational concerns such as migrations, cost, multi-region deployment and team boundaries. Breadth across alternatives is expected.
+
+<Callout type="warning" title="The most common failure">
+Candidates rarely fail for not knowing a technology. They fail because they **run out of time** (spending 20 minutes on requirements), **stay too shallow** (a box labelled "database" and nothing more), or **don't respond to hints**. The [delivery framework](/learn/hld/delivery-framework/) fixes the first two. Listening fixes the third.
+</Callout>
+
+## How to prepare
+
+Study in three layers. Each one builds on the one before.
+
+```mermaid
+flowchart LR
+  A[Core concepts<br/>caching, sharding, CAP…] --> B[Patterns<br/>scaling reads, contention…]
+  B --> C[Problem breakdowns<br/>URL shortener, Uber…]
+  C --> D[Mock interviews<br/>out loud, timed]
+```
+
+1. **Core concepts (week 1).** Learn the building blocks until you can explain each one in two minutes: networking, APIs, data modeling, indexing, caching, sharding, consistency.
+2. **Patterns and technologies (week 2).** Most problems are combinations of a few recurring patterns, such as scaling reads, handling contention, or real-time updates. Learn what Redis, Kafka, Postgres and Cassandra are each good at.
+3. **Problem breakdowns (weeks 3–4).** Work through 10–15 classic problems. For each one, **try it yourself first** using [practice mode](/problems/), then compare with the reference answer.
+4. **Mock interviews (throughout).** Explain designs out loud to a friend, a peer, or even a rubber duck. Talking through a design is a separate skill from reading about one, and it only improves with practice.
+
+<Callout type="tip" title="A realistic schedule">
+- **2 weeks, about 1 hour a day:** the delivery framework, all core concepts, the patterns, and 5 problems (URL shortener, rate limiter, news feed, chat, ticket booking).
+- **4–6 weeks:** everything on this site plus 3–5 timed mock interviews.
+</Callout>
+
+## Habits that separate strong candidates
+
+- **Start simple, then evolve.** Get a working design on the board first, then scale it. A sophisticated design that doesn't meet a basic requirement scores worse than a simple one that does.
+- **Use numbers to make decisions.** "4,000 reads a second fits comfortably on one Postgres instance with a cache" is a decision; "we'll need lots of servers" isn't.
+- **Name the trade-off every time** you choose between options.
+- **Don't name-drop.** Saying "Kafka" earns nothing unless you can explain why it fits this problem better than a simple queue.
+- **Treat the interviewer as a teammate.** Their questions are hints about where they want you to go deeper.
+
+<Quiz questions={[
+  { q: "What do system design interviews primarily evaluate?", options: ["Memorised architectures of famous companies", "How you reason: structure, depth, trade-offs and communication", "Whether you can write production code", "Knowledge of the latest cloud services"], answer: 1, explanation: "There's no single correct design. Interviewers score how you get to your answer." },
+  { q: "Which is most expected of a senior candidate but not a mid-level one?", options: ["Drawing a working high-level design", "Choosing a database", "Proactively identifying bottlenecks and going deep with trade-offs", "Defining an API"], answer: 2, explanation: "Mid-level candidates need a working design; seniors should find and resolve the hard parts themselves." },
+  { q: "What's the best way to use a problem breakdown when studying?", options: ["Read it several times until memorised", "Attempt the problem yourself under time pressure first, then compare", "Skip to the deep dives", "Only read the diagrams"], answer: 1, explanation: "Recall under pressure is what the interview tests. Reading alone builds recognition, not recall." }
+]} />
+
+## Next
+
+Read [the delivery framework](/learn/hld/delivery-framework/): the structure you'll use for every problem on this site.

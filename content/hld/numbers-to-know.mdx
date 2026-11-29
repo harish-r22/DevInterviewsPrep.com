@@ -1,0 +1,112 @@
+---
+title: Numbers to know
+description: The latency, throughput and capacity figures that let you make design decisions in seconds, updated for modern hardware.
+track: hld
+type: concept
+difficulty: easy
+tags: [estimation, latency, capacity]
+order: 3
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- You don't need exact figures, just the **order of magnitude**: nanoseconds for memory, microseconds for SSD, milliseconds for the network.
+- **Modern machines are big.** One server can hold hundreds of GB of RAM and tens of TB of disk, and one Postgres or Redis instance handles far more load than most candidates assume.
+- Memorise the conversions: **1M requests a day ≈ 12 a second**, **1B a day ≈ 12k a second**, and peak is usually 2–5 times the average.
+- Use numbers to **avoid over-engineering** as much as to justify scaling.
+</TLDR>
+
+## Time conversions
+
+| Per day | Per second (average) |
+|---|---|
+| 1 million | ~12 |
+| 10 million | ~120 |
+| 100 million | ~1,200 |
+| 1 billion | ~12,000 |
+
+A day has 86,400 seconds; round it to **100,000** for quick maths. A month is about 2.5 million seconds. For peak traffic, multiply the average by 2–5, or more for spiky events such as ticket sales.
+
+## Latency, by order of magnitude
+
+| Operation | Rough latency |
+|---|---|
+| CPU cache (L1/L2) | ~1–10 ns |
+| Main memory read | ~100 ns |
+| Read from a Redis-style in-memory store, same data centre | ~0.2–1 ms (dominated by the network) |
+| Random read from an NVMe SSD | ~20–100 µs |
+| Round trip within a data centre | ~0.2–0.5 ms |
+| Simple indexed database query (warm) | ~1–5 ms |
+| Round trip between regions on the same continent | ~20–50 ms |
+| Round trip across an ocean | ~70–150 ms |
+| Spinning disk seek | ~5–10 ms |
+
+**Takeaways:**
+- Memory is about **1,000 times faster** than SSD, and SSD is about 100 times faster than a spinning disk seek. That gap is why caches exist.
+- **Network hops** dominate most request latency inside a data centre. Every extra service call costs around a millisecond.
+- Cross-region round trips cost tens of milliseconds, so **synchronous replication across regions is expensive**, and it's why CDNs and edge caches matter for global users.
+
+## Throughput and capacity of common components
+
+These are rough figures for a single well-provisioned modern node with a simple workload. Real numbers depend heavily on query shape, item size and hardware.
+
+| Component | Rough single-node capacity |
+|---|---|
+| App server (stateless API) | ~1k–10k+ requests/s, depending on work per request |
+| PostgreSQL / MySQL | ~10k–50k simple writes/s; reads higher, especially when the working set fits in memory |
+| Redis | ~100k+ operations/s per node (much more with pipelining) |
+| Kafka broker | Hundreds of MB/s; a cluster handles millions of messages/s |
+| Cassandra / DynamoDB | Scales horizontally; each node handles thousands to tens of thousands of writes/s |
+| Elasticsearch | Thousands of queries/s per cluster for typical search workloads |
+
+| Hardware | Typical modern server |
+|---|---|
+| RAM | 128 GB – 1 TB common; multiple TB available |
+| Local SSD | Several TB to tens of TB |
+| Network | 10–100 Gbit/s |
+| Cores | 32–128+ |
+
+<Callout type="interview">
+Use these to push back on over-engineering: "That's about 3 TB in total, which fits on a single Postgres primary with read replicas, so I don't need to shard yet. I'd revisit that if we reach about 10 times this scale."
+</Callout>
+
+## Sizes of common things
+
+| Item | Rough size |
+|---|---|
+| ID: integer / UUID | 8 bytes / 16 bytes |
+| Short text post or tweet with metadata | ~0.5–1 KB |
+| Typical database row | ~0.1–1 KB |
+| Thumbnail image | ~10–50 KB |
+| Phone photo (compressed) | ~1–5 MB |
+| One minute of 1080p video (compressed) | ~50–150 MB |
+| Text embedding (1,024 float32 values) | ~4 KB |
+
+## Powers of two
+
+| Power | Exact | Approx. | Name |
+|---|---|---|---|
+| 2¹⁰ | 1,024 | thousand | KB |
+| 2²⁰ | 1,048,576 | million | MB |
+| 2³⁰ | ~1.07 billion | billion | GB |
+| 2⁴⁰ | ~1.1 trillion | trillion | TB |
+| 2⁵⁰ | — | quadrillion | PB |
+
+Handy facts: **1 million × 1 KB = 1 GB**, and **1 billion × 1 KB = 1 TB**.
+
+## A worked example
+
+"100M daily users each view 20 posts a day; posts are about 1 KB."
+
+- Reads: 100M × 20 = 2B a day ≈ **23k reads/s** average, roughly 70k–100k at peak. That needs a cache and read replicas, or a sharded cache.
+- If 10% of users post once a day: 10M writes a day ≈ **120 writes/s**. Trivial.
+- Storage: 10M × 1 KB = 10 GB a day ≈ **3.6 TB a year**. That's manageable, but plan for sharding or archiving over several years.
+
+The conclusion, **"read-heavy, write-light, moderate storage"**, is what actually shapes the design.
+
+<Quiz questions={[
+  { q: "About how many requests per second is 500 million requests per day (average)?", options: ["~60", "~600", "~6,000", "~60,000"], answer: 2, explanation: "500M ÷ ~86,400 s ≈ 5,800/s." },
+  { q: "Roughly how much faster is a main memory read than a random NVMe SSD read?", options: ["About the same", "~10x", "~100–1,000x", "~1,000,000x"], answer: 2, explanation: "~100 ns vs ~20–100 µs is a factor of a few hundred to a thousand." },
+  { q: "How much storage do 2 billion rows of 1 KB each take?", options: ["2 GB", "200 GB", "2 TB", "200 TB"], answer: 2, explanation: "1 billion × 1 KB = 1 TB, so 2 billion is about 2 TB." },
+  { q: "Why is synchronous replication across distant regions costly?", options: ["Disks are slower in other regions", "Each write waits for a round trip of tens to hundreds of milliseconds", "It doubles storage cost", "It requires a spinning disk"], answer: 1, explanation: "Inter-region round trips are 20–150 ms, added to every synchronously replicated write." }
+]} />

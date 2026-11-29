@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 import type { TrackSlug } from "./site";
+import { getCurriculum } from "./curriculum";
 
 export type Difficulty = "easy" | "medium" | "hard";
 export type PageType = "concept" | "problem";
@@ -72,7 +73,14 @@ export function getAllPages(): ContentPage[] {
   return pages;
 }
 
-export const getTrackPages = (track: string) => getAllPages().filter((p) => p.track === track);
+/** Pages in a track, in curriculum (reading) order when the track has one, otherwise by `order`. */
+export function getTrackPages(track: string) {
+  const pages = getAllPages().filter((p) => p.track === track);
+  const cur = getCurriculum(track);
+  if (!cur) return pages;
+  const rank = new Map(cur.flatMap((s) => s.items).map((it, i) => [it.slug, i]));
+  return [...pages].sort((a, b) => (rank.get(a.slug) ?? 9999) - (rank.get(b.slug) ?? 9999));
+}
 
 export const getPage = (track: string, slug: string) =>
   getAllPages().find((p) => p.track === track && p.slug === slug);

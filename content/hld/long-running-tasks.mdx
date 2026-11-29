@@ -1,0 +1,85 @@
+---
+title: Managing long-running tasks
+description: Running slow work such as video transcoding, report generation or LLM batch jobs asynchronously, with queues, workers, progress tracking and retries.
+track: hld
+type: concept
+difficulty: medium
+tags: [queues, workers, async, background-jobs]
+order: 26
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- If work takes more than a second or two, **don't do it inside the request**. Accept the request, return a **job ID** (`202 Accepted`), and do the work on a **worker** pulling from a **queue**.
+- Track job state in a database (`queued → running → succeeded / failed`), and let clients **poll**, receive a **push**, or get a **webhook**.
+- Make jobs **idempotent**, retry with **backoff**, send poison messages to a **dead-letter queue**, and use **visibility timeouts or heartbeats** to recover jobs from crashed workers.
+- Scale the workers separately from the API, based on **queue depth**.
+</TLDR>
+
+## When this pattern applies
+
+Video transcoding, PDF and report generation, sending bulk email, data exports, ML inference batches, image processing, web crawling, code execution (online judges), and anything that calls a slow third party.
+
+## The async job pattern
+
+```mermaid
+flowchart LR
+  C[Client] -- POST /jobs --> API[API]
+  API -- insert job: queued --> DB[(Jobs table)]
+  API -- enqueue job_id --> Q[[Queue<br/>SQS / Kafka / Redis]]
+  API -- 202 + job_id --> C
+  Q --> W1[Worker]
+  Q --> W2[Worker]
+  W1 -- status: running / done --> DB
+  C -- GET /jobs/id or push --> API
+```
+
+1. The API validates the request, writes a job row (`status = queued`), enqueues the job ID, and returns `202 Accepted` with the job ID right away.
+2. Workers pull jobs, mark them `running`, do the work, store the results (often in object storage), and mark them `succeeded` or `failed`.
+3. The client finds out via **polling** (`GET /jobs/{id}`), a **push** (SSE/WebSocket), or a **webhook** for server-to-server integrations.
+
+## Choosing a queue
+
+| Queue | Good for |
+|---|---|
+| **SQS / RabbitMQ** | Classic task queues: per-message acknowledgements, visibility timeouts, dead-letter queues |
+| **Kafka** | Very high throughput, ordered processing per partition, replay. Less natural for per-task retries |
+| **Redis-based (Sidekiq, BullMQ, Celery)** | Simple and fast for moderate scale |
+| **Workflow engine (Temporal, Step Functions)** | Multi-step jobs with timers, retries and state. See [multi-step processes](/learn/hld/multi-step-processes/) |
+
+## Reliability details interviewers probe
+
+**Worker crashes mid-job.** With SQS-style queues, a received message becomes invisible for a **visibility timeout**. If it isn't deleted in time, it reappears and another worker takes it. For long jobs, workers **heartbeat** to extend the timeout. With a database-backed queue, store `lease_expires_at` and have a sweeper re-queue expired leases.
+
+**Duplicates.** Most queues deliver **at least once**, so a job can run twice. Make jobs **idempotent**: write output to a deterministic location (`results/{job_id}`), and check status before doing side effects.
+
+**Failures.** Retry with **exponential backoff and jitter**. After N attempts, move the job to a **dead-letter queue** for inspection, so one bad input doesn't loop forever and block others.
+
+**Priorities and fairness.** Use separate queues for priority levels (paid vs. free users), and per-tenant limits so one customer's huge batch doesn't starve everyone else.
+
+## Scaling workers
+
+- Workers are stateless, so **autoscale on queue depth** or on the age of the oldest message.
+- Size worker pools by resource type: GPU workers for inference and transcoding, CPU workers for everything else.
+- Split giant jobs into chunks: transcode a video as independent segments in parallel, then stitch them together.
+
+## Progress and cancellation
+
+- Store `progress_pct` and `updated_at` on the job row; workers update them periodically.
+- Support `POST /jobs/{id}/cancel` by setting a flag that workers check between chunks.
+- Set a **deadline**: jobs stuck in `running` for too long are marked failed and alerted on.
+
+<Callout type="interview">
+A good one-liner: "Uploads return immediately with a job ID; a transcoding queue feeds an autoscaled worker pool that processes segments in parallel; job status is in Postgres, and the client gets an SSE event when it's ready."
+</Callout>
+
+<Quiz questions={[
+  { q: "What should an API return for a request that starts a 5-minute job?", options: ["Wait and return 200 after 5 minutes", "202 Accepted with a job ID to check later", "500 if it takes too long", "Nothing"], answer: 1, explanation: "Return immediately with a handle; deliver the result asynchronously." },
+  { q: "A worker crashes halfway through a job. How does the job get retried with SQS-style queues?", options: ["It's lost", "The message reappears after the visibility timeout and another worker picks it up", "The client must resubmit", "The database rolls back the queue"], answer: 1, explanation: "Unacknowledged messages become visible again after the timeout." },
+  { q: "Why use a dead-letter queue?", options: ["To speed up jobs", "To set aside jobs that keep failing so they don't retry forever or block others", "To store successful results", "To prioritise jobs"], answer: 1, explanation: "Poison messages are isolated for inspection after a set number of attempts." },
+  { q: "What metric is best for autoscaling job workers?", options: ["API CPU usage", "Queue depth or age of the oldest message", "Database size", "Number of users"], answer: 1, explanation: "Backlog directly measures whether the workers are keeping up." }
+]} />
+
+## Related
+
+- [Multi-step processes](/learn/hld/multi-step-processes/) · [Handling large files](/learn/hld/handling-large-blobs/)
