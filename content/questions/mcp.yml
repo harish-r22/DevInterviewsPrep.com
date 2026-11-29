@@ -1,0 +1,50 @@
+- id: mcp-why
+  q: What problem does the Model Context Protocol (MCP) solve?
+  difficulty: easy
+  tags: [fundamentals]
+  answer: |
+    Before MCP, every AI application needed its own custom integration for every tool or data source: M apps × N tools.
+
+    MCP is an **open protocol** that standardises how AI applications connect to external tools and data. A tool provider writes **one MCP server**, and any MCP-compatible application (a **host**, with an MCP **client** per connection) can use it. That turns M × N integrations into M + N.
+
+- id: mcp-vs-rest
+  q: How does an MCP server differ from a plain REST API for an agent?
+  difficulty: medium
+  tags: [architecture]
+  answer: |
+    A REST API is designed for programmers: an agent would need custom code or a hand-written tool definition for each endpoint.
+
+    An MCP server is designed for models:
+    - It **describes itself**: clients discover its tools, resources and prompts at runtime, with names, descriptions and input schemas the model can read.
+    - It uses a **standard protocol** (JSON-RPC over stdio or Streamable HTTP), so any MCP client can connect without custom glue.
+    - It can expose more than actions: read-only **resources** and reusable **prompts**.
+
+    Many MCP servers are thin wrappers around existing REST APIs.
+  followups:
+    - What's the difference between a tool and a resource in MCP?
+
+- id: mcp-primitives
+  q: What are the main MCP primitives?
+  difficulty: medium
+  tags: [fundamentals]
+  answer: |
+    **Server-side primitives:**
+    - **Tools:** functions the model can choose to call (search tickets, create an issue).
+    - **Resources:** data the application can read and add to context (files, records).
+    - **Prompts:** reusable templates, usually chosen by the user.
+
+    **Client-side features** a server can ask the host for include **sampling** (requesting an LLM completion through the client) and **elicitation** (asking the user for input).
+
+    The spec evolves quickly; check modelcontextprotocol.io for the current list.
+
+- id: mcp-security
+  q: What are the main security risks with MCP servers?
+  difficulty: hard
+  tags: [security]
+  answer: |
+    - **Tool poisoning:** a malicious server hides instructions in tool descriptions that steer the model.
+    - **Prompt injection through tool results:** content returned by a tool (an email, a web page) carries instructions.
+    - **Over-broad permissions:** a server holding powerful credentials becomes a high-value target, and the model may call tools the user never intended.
+    - **Supply-chain risk:** installing unvetted local servers runs someone else's code on your machine.
+
+    Mitigations: install only trusted servers, scope OAuth tokens narrowly, require user confirmation for sensitive tool calls, show users what a tool will do, and log tool activity.

@@ -1,0 +1,35 @@
+- id: precision-recall
+  q: When do you optimise for precision versus recall?
+  difficulty: easy
+  tags: [metrics]
+  answer: |
+    - **Precision:** of the items you flagged, how many were right? Optimise for it when false positives are costly, such as blocking a legitimate payment or auto-deleting content.
+    - **Recall:** of the items that should be flagged, how many did you catch? Optimise for it when misses are costly, such as cancer screening or catching fraud before it ships.
+
+    You move between them by changing the decision threshold. Choose it from the business cost of each error type, and report precision at a fixed recall (or the reverse) rather than accuracy, especially when classes are imbalanced.
+
+- id: data-leakage
+  q: What is data leakage, and how do you prevent it?
+  difficulty: medium
+  tags: [evaluation, data]
+  answer: |
+    Leakage is when training data contains information that won't be available at prediction time, so offline results look much better than real performance.
+
+    Common causes: features computed using future data, random splits of time-series data, and duplicates or the same user appearing in both train and test sets.
+
+    Prevent it by splitting **by time** (and by user or entity where relevant), computing features with **point-in-time** correctness, and being suspicious of any feature that looks too predictive.
+
+- id: offline-online-gap
+  q: Your model improved offline metrics but lost the A/B test. Why might that happen?
+  difficulty: hard
+  tags: [ab-testing, evaluation]
+  answer: |
+    Common reasons:
+
+    - The **offline metric doesn't match the business goal**: for example, better click prediction that promotes clickbait and lowers long-term engagement.
+    - **Training/serving skew:** features are computed differently online than offline.
+    - **Feedback loops:** the offline data was produced by the old model, so it's biased towards what that model showed.
+    - **Leakage** inflated the offline numbers.
+    - **Latency:** a heavier model slowed the product down.
+
+    Investigate by checking feature parity, slicing results by segment, and confirming that the offline metric correlates with online results historically.

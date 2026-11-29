@@ -25,9 +25,14 @@ No backend and no database: the whole site is static HTML.
 
 ```bash
 npm install
-npm run dev            # http://localhost:3000
-npm run build          # static site in ./out, plus the search index
-npx serve out          # preview the production build
+npm run dev
+```
+
+Open http://localhost:3000. To build and preview the production site (static files in `./out`, plus the search index):
+
+```bash
+npm run build
+npx serve out
 ```
 
 > Search is built by Pagefind after `next build`, so it only works on the production build.
@@ -45,9 +50,10 @@ npx serve out          # preview the production build
 ## Project structure
 
 ```
-app/                 Next.js routes (landing, tracks, pages, problems, contribute)
+app/                 Next.js routes (landing, tracks, pages, problems, Q&A, practice, bookmarks)
 components/          UI and MDX components (Callout, TLDR, Quiz, Mermaid, search, TOC)
 content/<track>/     All learning content as MDX ← most contributions go here
+content/questions/   Q&A bank, one YAML file per track
 lib/                 Content loading, MDX rendering, site config
 scripts/             Content linter
 ```

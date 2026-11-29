@@ -9,6 +9,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   return [
     { url: u("/") },
     { url: u("/problems/") },
+    { url: u("/questions/") },
     { url: u("/contribute/") },
     ...tracks.map((t) => ({ url: u(`/learn/${t.slug}/`) })),
     ...getAllPages().map((p) => ({ url: u(`/learn/${p.track}/${p.slug}/`), lastModified: p.frontmatter.lastReviewed || undefined })),

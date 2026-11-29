@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
-import { ChevronLeft, ChevronRight, Pencil } from "lucide-react";
+import { ChevronLeft, ChevronRight, Pencil, Timer } from "lucide-react";
 import { getAllPages, getNeighbours, getPage, getToc } from "@/lib/content";
 import { renderMdx } from "@/lib/mdx";
 import { getTrack, site } from "@/lib/site";
@@ -72,7 +72,17 @@ export default async function ContentPage({ params }: Params) {
           </h1>
           <p className="mt-3 text-lg text-zinc-600 dark:text-zinc-400">{fm.description}</p>
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3" data-pagefind-ignore>
-            <PageActions id={`${track}/${slug}`} />
+            <div className="flex flex-wrap gap-2">
+              <PageActions id={`${track}/${slug}`} />
+              {fm.type === "problem" && (
+                <Link
+                  href={`/practice/${track}/${slug}/`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-700"
+                >
+                  <Timer size={16} /> Practice this problem
+                </Link>
+              )}
+            </div>
             <span className="text-xs text-zinc-500">Last reviewed {fm.lastReviewed}</span>
           </div>
         </header>

@@ -28,6 +28,9 @@ export default function Home() {
             <Link href="/learn/hld/" className="inline-flex items-center gap-2 rounded-xl bg-zinc-900 px-5 py-3 font-semibold text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200">
               Start learning <ArrowRight size={18} />
             </Link>
+            <Link href="/questions/" className="inline-flex items-center gap-2 rounded-xl border border-zinc-300 px-5 py-3 font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900">
+              Interview Q&amp;A
+            </Link>
             <a href={site.repo} className="inline-flex items-center gap-2 rounded-xl border border-zinc-300 px-5 py-3 font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900">
               <GithubIcon /> Star on GitHub
             </a>

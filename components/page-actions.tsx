@@ -5,7 +5,7 @@ import { Bookmark, BookmarkCheck, CheckCircle2, Circle } from "lucide-react";
 import clsx from "clsx";
 import { BOOKMARK_KEY, PROGRESS_KEY, readJSON, writeJSON } from "./storage";
 
-function useStoredSet(key: string) {
+export function useStoredSet(key: string) {
   const [set, setSet] = useState<string[]>([]);
   useEffect(() => {
     const sync = () => setSet(readJSON<string[]>(key, []));
@@ -26,6 +26,10 @@ function useStoredSet(key: string) {
 
 export function useProgress() {
   return useStoredSet(PROGRESS_KEY);
+}
+
+export function useBookmarks() {
+  return useStoredSet(BOOKMARK_KEY);
 }
 
 export function PageActions({ id }: { id: string }) {

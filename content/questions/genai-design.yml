@@ -1,0 +1,24 @@
+- id: llm-cost-control
+  q: How would you cut the cost of an LLM feature by 5x without hurting quality much?
+  difficulty: hard
+  tags: [cost, llm-gateway]
+  answer: |
+    Measure where tokens go first, then combine:
+
+    - **Model routing:** send easy requests to a small, cheap model and escalate only hard ones.
+    - **Prompt caching / prefix caching** for long, repeated system prompts and documents.
+    - **Semantic caching** of answers to repeated questions, where freshness allows.
+    - **Trim context:** retrieve fewer, better chunks, and summarise long histories.
+    - **Batch** non-interactive work, often at a discount.
+    - **Cap output length** and use structured outputs to avoid rambling.
+
+    Guard quality with an evaluation set that runs before and after each change.
+
+- id: streaming-responses
+  q: How do you stream LLM responses to a web client at scale?
+  difficulty: medium
+  tags: [streaming, architecture]
+  answer: |
+    Use **Server-Sent Events** (or WebSockets if you need two-way messages) so tokens appear as they're generated, which hides most of the latency.
+
+    At scale: keep the streaming tier stateless and long-connection friendly (tune load balancer idle timeouts), apply back-pressure, persist the final message once generation completes, and support resuming or regenerating if the connection drops. Make cancellation propagate to the model call, so users who close the tab stop costing you tokens.

@@ -1,0 +1,55 @@
+- id: chunk-size
+  q: How do you choose a chunking strategy and chunk size?
+  difficulty: medium
+  tags: [chunking]
+  answer: |
+    Chunks should be small enough to be specific, but large enough to make sense on their own.
+
+    - Start with **structure-aware** splitting: by headings, paragraphs or code blocks, with a token limit (a few hundred tokens is a common starting point) and a small overlap.
+    - Attach **context** to each chunk: document title, section path, and metadata for filtering.
+    - Consider **parent-child** retrieval: match on small chunks, but pass the larger surrounding section to the model.
+
+    Then decide with an evaluation set: measure retrieval recall for a few configurations rather than guessing.
+  followups:
+    - How would you chunk tables or source code?
+
+- id: hybrid-search
+  q: Why combine keyword (BM25) search with vector search?
+  difficulty: medium
+  tags: [retrieval, hybrid-search]
+  answer: |
+    They fail in different ways:
+
+    - **Vector search** matches meaning ("reset my password" ≈ "forgot login") but can miss exact terms such as error codes, product SKUs and names.
+    - **BM25** nails exact terms but misses paraphrases.
+
+    Hybrid search runs both and merges the results, commonly with **reciprocal rank fusion**, which needs no score calibration. A **reranker** (a cross-encoder) then reorders the merged top results by relevance to the query. Together they usually beat either method alone.
+  followups:
+    - Why is a cross-encoder more accurate but slower than the embedding model?
+
+- id: rag-evaluation
+  q: How do you evaluate a RAG system?
+  difficulty: hard
+  tags: [evaluation]
+  answer: |
+    Evaluate **retrieval** and **generation** separately, so you know which one to fix:
+
+    - **Retrieval:** recall@k and precision (did the right passages come back?), and MRR or nDCG (were they ranked near the top?). This needs a labelled set of questions with known relevant documents.
+    - **Generation:** **faithfulness** (is every claim supported by the retrieved context?), **answer relevance**, and correctness against reference answers.
+
+    Build a few hundred representative questions, including ones that have no answer in the corpus. Use LLM-as-judge with spot-checked human labels, run the set in CI on every change, and watch real-user signals in production.
+  followups:
+    - How do you build an evaluation set when you have no labelled data?
+
+- id: rag-access-control
+  q: How do you stop a RAG chatbot from leaking documents a user isn't allowed to see?
+  difficulty: hard
+  tags: [security, access-control]
+  answer: |
+    Enforce permissions **at retrieval time**, never only in the prompt.
+
+    - Store access metadata (owner, groups, tenant) on every chunk when indexing.
+    - Filter the vector and keyword search by the **current user's** permissions, so forbidden chunks are never retrieved.
+    - Keep permissions in sync with the source system (event-driven updates, plus periodic reconciliation), and fail closed when in doubt.
+
+    Telling the model "don't reveal restricted documents" is not a control: once text is in the context, assume it can leak.

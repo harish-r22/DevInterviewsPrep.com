@@ -9,10 +9,16 @@ You can fix a typo in the GitHub web editor, or add a whole topic without touchi
 git clone https://github.com/harish-r22/DevInterviewsPrep.com.git
 cd DevInterviewsPrep.com
 npm install
-npm run dev          # http://localhost:3000
-npm run lint:content # check frontmatter before opening a PR
-npm run build        # full static build + search index (search only works after this)
+npm run dev
 ```
+
+The site runs at http://localhost:3000. Before opening a PR, check your content with:
+
+```bash
+npm run lint:content
+```
+
+Search only works on the production build (`npm run build`, then `npx serve out`).
 
 ## Ground rules
 
@@ -91,6 +97,23 @@ rather than "&lt; 50 ms", or put them in `inline code`.
 ```
 
 The content linter checks that problem pages include sections 1, 2, 5 and 6.
+
+## Adding interview questions
+
+Questions live in `content/questions/<track>.yml`, one file per track. Add an entry:
+
+```yaml
+- id: cache-stampede            # kebab-case, unique within the file
+  q: How do you prevent a cache stampede?
+  difficulty: medium            # easy | medium | hard
+  tags: [caching]
+  answer: |
+    Markdown is fine here: **bold**, lists, `code`.
+  followups:                    # optional
+    - What if the lock holder crashes?
+```
+
+Keep answers short (one to three paragraphs or a short list) and practical: what you'd actually say in the interview.
 
 ## Pull request checklist
 

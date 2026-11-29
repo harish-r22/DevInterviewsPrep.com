@@ -1,0 +1,53 @@
+- id: temperature-top-p
+  q: What do temperature and top-p control, and how would you set them?
+  difficulty: easy
+  tags: [sampling, llm]
+  answer: |
+    Both shape how the next token is picked from the model's probability distribution.
+
+    - **Temperature** rescales the distribution before sampling. Low values (around 0–0.3) make output more deterministic; higher values flatten it for more variety.
+    - **Top-p (nucleus sampling)** samples only from the smallest set of tokens whose probabilities add up to p, cutting off the long tail of unlikely tokens.
+
+    Use low temperature for extraction, classification and code; use higher for brainstorming and creative writing. Usually tune one of them, not both at once. Note that temperature 0 is not always perfectly reproducible, because of batching and floating-point effects on the serving side.
+  followups:
+    - Why might two calls at temperature 0 still return different outputs?
+
+- id: rag-vs-finetuning
+  q: When would you choose fine-tuning over RAG?
+  difficulty: medium
+  tags: [rag, fine-tuning]
+  answer: |
+    They solve different problems:
+
+    - **RAG** gives the model **knowledge** at query time: fresh, private or large document sets, with citations and per-user access control. Updating it means re-indexing, not retraining.
+    - **Fine-tuning** changes **behaviour**: a consistent format, tone or domain-specific style, a narrow task done more cheaply by a smaller model, or shorter prompts.
+
+    Try prompting first, add RAG for knowledge, and fine-tune when prompts can't reliably produce the behaviour you need or cost and latency demand a smaller model. They combine well: a fine-tuned model can still use retrieval.
+  followups:
+    - How would you evaluate whether fine-tuning actually helped?
+
+- id: kv-cache
+  q: What is the KV cache, and why does it matter for serving LLMs?
+  difficulty: hard
+  tags: [inference, transformers]
+  answer: |
+    During generation, each new token attends to every previous token. Instead of recomputing the attention **keys and values** for the whole prefix at every step, the server caches them, so each step only computes them for the new token.
+
+    It turns generation from quadratic recomputation into incremental work, but the cache uses a lot of GPU memory: it grows with sequence length × layers × batch size. That memory, not compute, often limits how many requests a GPU can serve at once. This is why techniques like **paged attention** (vLLM), prefix caching and KV-cache quantization matter.
+  followups:
+    - How does prefix caching reduce cost for a chatbot with a long system prompt?
+
+- id: hallucination-mitigation
+  q: How do you reduce hallucinations in an LLM application?
+  difficulty: medium
+  tags: [reliability, rag, evaluation]
+  answer: |
+    Layer several defences:
+
+    - **Ground the answer:** retrieve relevant sources and instruct the model to answer only from them and to say when it doesn't know.
+    - **Ask for citations**, then check that cited passages actually support the claims.
+    - **Constrain the output:** structured outputs, enums and validation for anything a program consumes.
+    - **Verify:** a second pass or a smaller judge model checks faithfulness for high-stakes answers.
+    - **Measure:** keep an evaluation set and track faithfulness over time, especially after changing prompts or models.
+
+    No single technique eliminates hallucinations, so design the product to show sources and make errors easy to spot.

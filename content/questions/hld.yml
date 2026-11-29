@@ -1,0 +1,94 @@
+# Q&A bank: High-Level System Design
+# Each entry: id (kebab-case, unique), q, difficulty (easy|medium|hard), tags, answer (markdown), followups (optional)
+- id: cache-stampede
+  q: How do you prevent a cache stampede when a hot key expires?
+  difficulty: medium
+  tags: [caching]
+  answer: |
+    A stampede happens when many requests miss on the same key at once and all hit the database together. Three standard fixes:
+
+    - **Request coalescing:** the first request to miss takes a short lock (for example `SET key:lock NX PX 5000`) and rebuilds the value. The others wait briefly or get the stale value.
+    - **Stale-while-revalidate:** keep serving the expired value while one background job refreshes it.
+    - **Early probabilistic refresh:** each request has a small, rising chance of refreshing the key before it expires, so expiry never lands on every request at once.
+
+    Add TTL jitter as well, so keys written together don't all expire together.
+  followups:
+    - What happens to waiting requests if the lock holder crashes?
+    - How would you do this across multiple data centres?
+
+- id: sql-vs-nosql
+  q: How do you choose between a relational database and a NoSQL store?
+  difficulty: easy
+  tags: [databases]
+  answer: |
+    Start from the **access patterns**, not the brand.
+
+    - Choose **relational** (PostgreSQL, MySQL) when you need joins, multi-row transactions, strong consistency, or ad-hoc queries over data whose shape is well understood. A single well-tuned instance with replicas handles far more than most people assume.
+    - Choose **key-value or wide-column** (DynamoDB, Cassandra) when access is mostly by key, write volume is very high, and you need predictable horizontal scaling, at the cost of joins and flexible querying.
+    - Choose **document** stores when records are self-contained and vary in shape.
+
+    In an interview, say "Postgres by default" and justify any move away from it with a specific requirement.
+  followups:
+    - At what point would you shard Postgres rather than switch databases?
+
+- id: cap-in-practice
+  q: What does the CAP theorem actually mean for a system design?
+  difficulty: medium
+  tags: [consistency, distributed-systems]
+  answer: |
+    During a **network partition**, a distributed system must choose between staying **consistent** (refusing some requests) and staying **available** (answering with possibly stale data). Without a partition you can have both, so "pick two of three" is misleading.
+
+    The useful version is **PACELC**: if there's a Partition, choose Availability or Consistency; **Else**, choose Latency or Consistency. Most real decisions are the second half, for example whether to wait for replicas to acknowledge a write.
+
+    Decide **per feature**, not per system: a ticket booking needs consistency, while a like counter can be eventually consistent.
+  followups:
+    - Give an example of a feature in the same app that needs each choice.
+
+- id: consistent-hashing
+  q: Why use consistent hashing instead of hash(key) mod N?
+  difficulty: medium
+  tags: [sharding, hashing]
+  answer: |
+    With `hash(key) mod N`, changing N (adding or losing a node) remaps almost **every** key, which empties caches and triggers huge data movement.
+
+    Consistent hashing places nodes and keys on a ring; each key belongs to the next node clockwise. Adding or removing a node only moves the keys in **its** neighbouring segment, roughly 1/N of the data.
+
+    **Virtual nodes** (many ring positions per physical node) smooth out uneven load and let stronger machines take more positions.
+  followups:
+    - How do virtual nodes help when a node fails?
+
+- id: idempotency-keys
+  q: How do you make a payment API safe to retry?
+  difficulty: medium
+  tags: [idempotency, apis, payments]
+  answer: |
+    Have the client send an **idempotency key** (a UUID per logical operation). The server stores the key with the result in the same transaction as the side effect. If the key arrives again, it returns the stored result instead of charging twice.
+
+    Details that matter: scope keys per client, expire them after a sensible window (often 24 hours), and handle a retry that arrives while the first attempt is still running (return 409 or wait).
+  followups:
+    - Where would you store idempotency keys at very high volume?
+
+- id: queue-vs-stream
+  q: When would you use a message queue versus an event stream like Kafka?
+  difficulty: medium
+  tags: [messaging, kafka]
+  answer: |
+    - A **queue** (SQS, RabbitMQ) hands each message to one consumer, which deletes it once processed. It's ideal for distributing work items: send this email, resize this image.
+    - A **log/stream** (Kafka, Kinesis) keeps an ordered, replayable log. Many independent consumer groups read it at their own pace, and ordering is guaranteed **within a partition**.
+
+    Choose a stream when several systems need the same events, when you need replay, or when per-key ordering matters. Choose a queue for simple task distribution with per-message retries.
+  followups:
+    - How do you keep events for the same user in order in Kafka?
+
+- id: rate-limiter-algorithms
+  q: Compare token bucket and sliding window rate limiting.
+  difficulty: medium
+  tags: [rate-limiting]
+  answer: |
+    - **Token bucket:** tokens refill at a steady rate up to a capacity; each request uses one. It allows short bursts up to the capacity while enforcing the average rate. It's cheap, using two numbers per key.
+    - **Sliding window log:** stores a timestamp per request and counts those in the last window. It's exact, but memory grows with traffic.
+    - **Sliding window counter:** blends the current and previous fixed-window counts, weighted by overlap. It's nearly exact and cheap, and it avoids the edge-of-window double burst of fixed windows.
+
+    For a distributed limiter, keep state in Redis and update it atomically (a Lua script), or accept slight over-admission with local counters that sync periodically.
+  followups:
+    - Where should the rate limiter sit in the request path?

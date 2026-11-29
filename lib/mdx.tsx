@@ -25,9 +25,11 @@ function remarkMermaid() {
   };
 }
 
-export async function renderMdx(source: string) {
+/** Render MDX (default) or plain Markdown (format: "md", no JSX, safe for any text). */
+export async function renderMdx(source: string, format: "mdx" | "md" = "mdx") {
   const { default: Content } = await evaluate(source, {
     ...(runtime as any),
+    format,
     remarkPlugins: [remarkGfm, remarkMermaid],
     rehypePlugins: [
       rehypeSlug,

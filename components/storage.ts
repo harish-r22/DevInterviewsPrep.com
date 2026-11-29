@@ -21,3 +21,4 @@ export function writeJSON(key: string, value: unknown) {
 
 export const PROGRESS_KEY = "dip:completed";
 export const BOOKMARK_KEY = "dip:bookmarks";
+export const KNOWN_KEY = "dip:known-questions";

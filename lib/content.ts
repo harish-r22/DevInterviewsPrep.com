@@ -15,6 +15,8 @@ export interface Frontmatter {
   tags: string[];
   order: number;
   lastReviewed: string;
+  /** Optional interview prompt shown in practice mode (defaults to description). */
+  prompt?: string;
   draft?: boolean;
 }
 
@@ -43,7 +45,7 @@ export function getAllPages(): ContentPage[] {
 
   for (const track of fs.readdirSync(CONTENT_DIR)) {
     const dir = path.join(CONTENT_DIR, track);
-    if (!fs.statSync(dir).isDirectory()) continue;
+    if (!fs.statSync(dir).isDirectory() || track === "questions") continue;
     for (const file of fs.readdirSync(dir)) {
       if (!file.endsWith(".mdx")) continue;
       const raw = fs.readFileSync(path.join(dir, file), "utf8");
@@ -103,4 +105,50 @@ export async function getToc(body: string): Promise<TocItem[]> {
     }
   }
   return items;
+}
+
+/** Serializable summary passed to client components (filters, bookmarks). */
+export interface PageSummary {
+  id: string; // "<track>/<slug>"
+  href: string;
+  title: string;
+  description: string;
+  track: TrackSlug;
+  type: PageType;
+  difficulty: Difficulty;
+  tags: string[];
+}
+
+export const toSummary = (p: ContentPage): PageSummary => ({
+  id: `${p.track}/${p.slug}`,
+  href: `/learn/${p.track}/${p.slug}/`,
+  title: p.frontmatter.title,
+  description: p.frontmatter.description,
+  track: p.track,
+  type: p.frontmatter.type,
+  difficulty: p.frontmatter.difficulty,
+  tags: p.frontmatter.tags,
+});
+
+export interface Section {
+  title: string;
+  body: string;
+}
+
+/** Split an MDX body into its "## " sections (ignores headings inside code fences). Text before the first h2 is dropped. */
+export function splitSections(body: string): Section[] {
+  const out: Section[] = [];
+  let cur: Section | null = null;
+  let inFence = false;
+  for (const line of body.split("\n")) {
+    if (line.trim().startsWith("```")) inFence = !inFence;
+    const m = !inFence && /^##\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      cur = { title: m[1], body: "" };
+      out.push(cur);
+    } else if (cur) {
+      cur.body += line + "\n";
+    }
+  }
+  return out;
 }

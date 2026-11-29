@@ -1,0 +1,52 @@
+- id: workflow-vs-agent
+  q: When should you build a fixed workflow instead of an autonomous agent?
+  difficulty: medium
+  tags: [architecture]
+  answer: |
+    A **workflow** runs LLM calls along predefined code paths; an **agent** lets the model decide which steps and tools to use in a loop.
+
+    Prefer a workflow when the steps are known in advance: it's cheaper, faster, easier to test, and fails predictably. Reach for an agent when the path genuinely depends on what's discovered along the way (open-ended research, debugging, multi-step tasks in unfamiliar environments), and accept the cost of more tokens, more latency and harder evaluation.
+
+    Start with the simplest thing that works, and add autonomy only where it measurably helps.
+
+- id: react-pattern
+  q: Explain the ReAct pattern.
+  difficulty: easy
+  tags: [planning, tool-use]
+  answer: |
+    **ReAct** (reason + act) interleaves reasoning and tool use in a loop:
+
+    1. The model reasons about what it needs next.
+    2. It calls a tool (search, code execution, an API).
+    3. The tool's result (the **observation**) is added to the context.
+    4. Repeat until the model can answer.
+
+    Grounding each step in real observations reduces hallucination compared with planning everything up front. Production loops add a step limit, a budget, and a clear stop condition.
+  followups:
+    - How would you stop an agent that's stuck in a loop?
+
+- id: agent-memory
+  q: What kinds of memory can an agent have, and how do you implement them?
+  difficulty: medium
+  tags: [memory]
+  answer: |
+    - **Short-term (working) memory:** the conversation and tool results in the context window. Manage it by summarising or trimming old turns.
+    - **Long-term memory:** facts and preferences saved across sessions, usually in a database or vector store, and retrieved by relevance when needed.
+    - **Episodic memory:** records of past tasks and their outcomes, used to avoid repeating mistakes.
+
+    Key design questions: what's worth remembering, who can see it, how stale memories are corrected or deleted, and how users can inspect what's stored.
+
+- id: prompt-injection
+  q: How do you defend an agent against prompt injection?
+  difficulty: hard
+  tags: [security, guardrails]
+  answer: |
+    Assume any untrusted text the agent reads (web pages, emails, documents, tool results) may contain instructions. There's no complete fix, so **limit the damage**:
+
+    - **Least privilege:** give the agent only the tools and scopes the task needs.
+    - **Human approval** for irreversible or sensitive actions such as sending, paying, deleting and sharing.
+    - **Separate trusted instructions from untrusted data**, and never let retrieved content change the agent's permissions.
+    - **Block exfiltration paths:** restrict outbound URLs and watch for data being sent to unexpected destinations.
+    - **Monitor and log** tool calls, and test regularly with injection attempts.
+  followups:
+    - Why is "tell the model to ignore instructions in documents" not enough on its own?
