@@ -1,109 +1,310 @@
 ---
 title: Data modeling
-description: Choosing a database type and shaping your schema around the queries your system actually runs.
+description: An architect-level guide to data modeling, covering access-pattern-driven design, relational modeling, denormalization and read models, wide-column, DynamoDB and document modeling, trees, graphs, time series, event sourcing, ledgers, multi-tenancy, polyglot persistence, schema evolution and data lifecycle.
 track: hld
 type: concept
 difficulty: medium
-tags: [databases, schema, sql, nosql]
+tags: [databases, schema, sql, nosql, dynamodb, cassandra, event-sourcing, multi-tenancy]
 order: 12
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- **Design around your access patterns.** List the queries first, then shape tables and keys so each hot query is a single cheap lookup or range scan.
-- **Default to a relational database** (Postgres). Move to a key-value or wide-column store only for a concrete reason: huge write volume, simple key access, or easy horizontal scale.
-- **Normalise** for correctness, and **denormalise** deliberately for read speed, accepting the cost of keeping copies in sync.
-- In NoSQL, the **partition key** decides scalability; pick one that spreads load evenly and keeps related data together.
+- **Model from access patterns.** List every query with its frequency, latency target and consistency need, then shape keys and tables so each hot query is **one lookup or one range scan**.
+- **Default to relational** (Postgres): constraints, transactions and flexible queries. Choose wide-column, key-value, document, search or graph stores for a **specific** requirement.
+- **Normalise for truth, denormalise for reads.** Every copy needs a sync mechanism (same transaction, outbox/CDC, or a rebuildable projection).
+- In NoSQL you design **one table (or index) per query shape**. Partition keys decide scale; sort keys decide ordering.
+- Know the standard shapes: trees, social graphs, time series, ledgers, event sourcing, multi-tenancy, plus how to **evolve schemas online** and **age data out**.
 </TLDR>
 
-## Start from the queries
+## 1. The modeling process
 
-Before drawing tables, write the queries the API needs. For a chat app:
-
-1. Get the latest 50 messages in a conversation (very hot).
-2. Post a message to a conversation (hot).
-3. List a user's conversations, ordered by most recent activity (hot).
-4. Search a user's messages (rare, and can be eventually consistent).
-
-Each hot query should map to **one indexed lookup or range scan**. If a hot query needs a five-table join or a full scan, the model is wrong for the workload.
-
-## Picking a database type
-
-| Type | Examples | Fits | Avoid when |
-|---|---|---|---|
-| **Relational** | PostgreSQL, MySQL | Most things: transactions, joins, constraints, flexible queries | Write volume beyond what a sharded relational setup can handle comfortably |
-| **Key-value** | Redis, DynamoDB | Lookups by key at huge scale; sessions, carts, counters | You need ad-hoc queries or joins |
-| **Wide-column** | Cassandra, ScyllaDB, Bigtable | Very high write throughput, time-ordered data within a partition (messages, events, metrics) | You need multi-row transactions or flexible queries |
-| **Document** | MongoDB, Firestore | Self-contained records with varying shapes | Data is highly relational |
-| **Search** | Elasticsearch, OpenSearch | Full-text search, relevance ranking, faceted filters | As the primary source of truth |
-| **Graph** | Neo4j | Multi-hop relationship queries (friends of friends) | Simple one-hop lookups, which any database handles |
-| **Time-series** | TimescaleDB, InfluxDB | Metrics and sensor data with time-range queries and downsampling | General-purpose data |
-| **Object storage** | S3, GCS | Files, images, video, backups | Anything you need to query by field |
-
-<Callout type="interview">
-A strong default: "**Postgres** as the primary store, **Redis** for caching and hot counters, **S3** for files, and **Elasticsearch** for search, fed asynchronously from Postgres." Then justify any departure with a requirement and a number.
-</Callout>
-
-## Normalisation and denormalisation
-
-**Normalised** data keeps each fact in one place: `users`, `posts` and `likes` are separate tables, joined when read. Writes are simple and consistent, but reads need joins.
-
-**Denormalised** data copies facts to where they're read, for example storing `author_name` and `like_count` on each post row, or **precomputing** each user's feed. Reads are fast, but every change must update every copy.
-
-Denormalise when a read is **hot**, the copied data **changes rarely**, and slightly stale copies are acceptable. Keep the normalised data as the source of truth and update the copies asynchronously (events or change data capture).
-
-## Modeling in a wide-column / key-value store
-
-You design the **table around the query**, not around the entities. For "latest messages in a conversation":
-
-```text
-Table: messages
-  partition key : conversation_id      -- all messages for a chat live together
-  sort key      : message_id (time-ordered, e.g. a Snowflake ID or ULID)
-  columns       : sender_id, body, created_at
-Query: WHERE conversation_id = ? ORDER BY message_id DESC LIMIT 50
+```mermaid
+flowchart LR
+  A[Entities &<br/>relationships] --> B[Access patterns<br/>+ frequency, latency,<br/>consistency]
+  B --> C["Choose store(s)"]
+  C --> D[Keys, tables,<br/>indexes]
+  D --> E[Validate each<br/>query = 1 lookup/scan]
+  E --> F[Plan evolution<br/>& lifecycle]
 ```
 
-And for "a user's conversations by recent activity", a **second table** keyed by `user_id`, written to whenever a message is sent. Duplicating data into one table per query is normal in this world.
+### Write the access-pattern table first
 
-**Choosing a partition key:**
-- **High cardinality**, so load spreads across many nodes. User ID is good; country is bad.
-- **No hot partitions:** one partition shouldn't receive a large share of all traffic. A celebrity's inbox or a single viral event can break this, so consider splitting such keys into buckets (`event_id#bucket`).
-- **Bounded size:** a partition that grows forever, such as all messages from a five-year-old group chat, should be bucketed by time (`conversation_id#2026-11`).
+For a ticketing system:
 
-## Relational schema tips for interviews
+| # | Access pattern | Frequency | Latency | Consistency |
+|---|---|---|---|---|
+| 1 | Get event details + venue | Very high | under 100 ms | Stale OK (seconds) |
+| 2 | Seat map availability for an event | High | under 200 ms | Near real time |
+| 3 | Reserve seats | Medium, spiky | under 300 ms | **Strong**: no double booking |
+| 4 | My bookings | Medium | under 200 ms | Read-your-writes |
+| 5 | Search events by text, city, date | High | under 300 ms | Stale OK |
+| 6 | Sales report per event | Low | Seconds | Eventual |
 
-- Write the key columns, the primary key and the **indexes your hot queries need**. Skip the boring columns.
-- Use **foreign keys and unique constraints** to enforce invariants such as "one booking per seat", instead of check-then-insert in application code.
-- Use time-sortable IDs (Snowflake, ULID, UUIDv7) when you'll paginate by time or shard later.
+Now every table, key and index must justify itself against a row here. Pattern 5 goes to a search index, pattern 6 to a warehouse, pattern 3 to the transactional store.
+
+## 2. Relational modeling
+
+### Normalisation in one paragraph
+
+Store each fact **once**. 1NF: atomic values, no repeating groups. 2NF and 3NF: every non-key column depends on the key, the whole key, and nothing but the key. In practice: separate tables for separate entities, foreign keys for relationships, and no copied attributes unless you have deliberately denormalised.
+
+### Relationships
+
+| Relationship | Pattern | Example |
+|---|---|---|
+| 1:1 | Same table, or a separate table sharing the PK | `users` ↔ `user_settings` |
+| 1:N | FK on the "many" side + index on it | `orders.user_id` |
+| M:N | Junction table with a composite PK | `event_performers(event_id, performer_id)` |
+| Self-referencing | FK to the same table | `employees.manager_id`, `comments.parent_id` |
+
+### Constraints are correctness tools
+
+Use the database to enforce invariants, especially under concurrency:
 
 ```sql
-CREATE TABLE bookings (
-  id          BIGINT PRIMARY KEY,
-  event_id    BIGINT NOT NULL REFERENCES events(id),
-  seat_id     BIGINT NOT NULL,
-  user_id     BIGINT NOT NULL REFERENCES users(id),
-  status      TEXT   NOT NULL,            -- reserved | confirmed | cancelled
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (event_id, seat_id)              -- the database guarantees no double booking
+CREATE TABLE seats (
+  event_id   BIGINT NOT NULL REFERENCES events(id),
+  seat_id    TEXT   NOT NULL,
+  status     TEXT   NOT NULL CHECK (status IN ('available','held','sold')),
+  holder_id  BIGINT,
+  held_until TIMESTAMPTZ,
+  version    INT    NOT NULL DEFAULT 0,
+  PRIMARY KEY (event_id, seat_id)
 );
-CREATE INDEX ON bookings (user_id, created_at DESC);   -- "my bookings" page
+
+CREATE TABLE bookings (
+  id          BIGINT PRIMARY KEY,               -- Snowflake / UUIDv7
+  user_id     BIGINT NOT NULL REFERENCES users(id),
+  event_id    BIGINT NOT NULL,
+  seat_id     TEXT   NOT NULL,
+  status      TEXT   NOT NULL,
+  total_cents BIGINT NOT NULL CHECK (total_cents >= 0),
+  currency    CHAR(3) NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (event_id, seat_id),                   -- no double booking, enforced by the DB
+  FOREIGN KEY (event_id, seat_id) REFERENCES seats(event_id, seat_id)
+);
+CREATE INDEX bookings_by_user ON bookings (user_id, created_at DESC);
 ```
 
-## Common mistakes
+### Practical relational patterns
 
-- Picking a NoSQL database "because it scales" without a requirement that needs it.
-- Designing tables around entities in Cassandra or DynamoDB and then discovering the hot query needs a scan.
-- Partition keys with low cardinality, or a few extremely hot values.
-- Forgetting that every denormalised copy needs a way to stay in sync.
+- **Surrogate keys** (Snowflake / UUIDv7) as primary keys; natural keys (email) as `UNIQUE` constraints.
+- **Audit columns:** `created_at`, `updated_at`, `created_by`, and a `version` for optimistic locking.
+- **Soft deletes** (`deleted_at`): good for undo and audits, but every query must filter, and unique constraints need partial indexes (`WHERE deleted_at IS NULL`).
+- **JSONB columns** for genuinely variable attributes (product specs, settings), while core fields stay as columns. Index JSONB paths with GIN when queried.
+- **Avoid polymorphic associations** (`commentable_type` + `commentable_id` with no FK); prefer separate FK columns or separate tables.
+- **Money** as integer minor units plus a currency code; **timestamps** as `timestamptz` in UTC.
+
+## 3. Denormalisation and read models
+
+When a hot read is too expensive (joins, aggregates, fan-in), **precompute** it.
+
+| Technique | Example | Keeps in sync via |
+|---|---|---|
+| Duplicated column | `posts.author_name` | Update on author rename (async OK) |
+| Counter column | `posts.like_count` | Atomic increment in the same transaction, or async aggregation |
+| Materialised view | Daily sales per event | `REFRESH MATERIALIZED VIEW` on a schedule, or an incremental pipeline |
+| Precomputed feed | `timeline(user_id, post_id, ts)` | Fan-out on write via events |
+| Search document | Event + venue + performer in Elasticsearch | CDC → indexer |
+| CQRS read model | A separate query database shaped for screens | Events or CDC from the write model |
+
+### Sync mechanisms compared
+
+| Mechanism | Consistency | Coupling | Failure mode |
+|---|---|---|---|
+| Same DB transaction | Strong | Tight (same DB) | Write latency grows with every copy |
+| Database triggers | Strong | Hidden logic | Hard to debug; slows writes |
+| App dual-write (DB + other store) | **Unsafe** | — | Partial failure leaves copies diverged |
+| **Transactional outbox → events** | Eventual | Loose | Needs idempotent consumers |
+| **CDC from WAL/binlog** | Eventual | Loosest (captures every writer) | Lag; schema changes need care |
+
+**Rule:** the normalised store is the **source of truth**. Every denormalised copy must be **rebuildable** from it (replay events or re-run a backfill).
+
+## 4. Modeling for wide-column stores (Cassandra, ScyllaDB, Bigtable)
+
+**Query-first:** one table per query, keyed for that query. Duplication is expected.
+
+```sql
+-- Q1: latest messages in a channel
+CREATE TABLE messages_by_channel (
+  channel_id  bigint,
+  bucket      int,          -- e.g. 10-day time window, keeps partitions bounded
+  message_id  bigint,       -- time-ordered (Snowflake)
+  author_id   bigint,
+  body        text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Q2: a user's channels, ordered by last activity
+CREATE TABLE channels_by_user (
+  user_id        bigint,
+  last_activity  timestamp,
+  channel_id     bigint,
+  PRIMARY KEY ((user_id), last_activity, channel_id)
+) WITH CLUSTERING ORDER BY (last_activity DESC);
+```
+
+- **Partition key** `(channel_id, bucket)`: decides the node; every query must specify it.
+- **Clustering key** `message_id`: orders rows inside the partition for range scans.
+- **Keep partitions bounded:** a common guideline is to stay under roughly 100 MB and around 100k rows per partition. Use time buckets for unbounded growth.
+- **Avoid hot partitions:** high-cardinality keys; split celebrity keys.
+- **Tombstones:** deletes and TTL expiries leave markers that slow reads until compaction. Avoid delete-heavy queue-like tables.
+- **No joins, limited secondary indexes:** if you need another query shape, write another table (or materialised view, carefully).
+
+## 5. Modeling for DynamoDB: single-table design
+
+DynamoDB tables have a **partition key (PK)** and optional **sort key (SK)**. Advanced designs put several entity types in **one table**, using generic `PK`/`SK` attributes so that related items form an **item collection** you can fetch in one query.
+
+| PK | SK | Attributes |
+|---|---|---|
+| `USER#42` | `PROFILE` | name, email |
+| `USER#42` | `ORDER#2026-11-29#o_981` | total, status |
+| `USER#42` | `ORDER#2026-11-02#o_870` | total, status |
+| `ORDER#o_981` | `ITEM#1` | sku, qty, price |
+| `ORDER#o_981` | `ITEM#2` | sku, qty, price |
+
+- "User + recent orders" = `Query PK = USER#42, SK begins_with ORDER#, ScanIndexForward = false`: one request.
+- "Order with items" = `Query PK = ORDER#o_981`.
+- **GSIs** (global secondary indexes) re-key the same items for other access patterns, e.g. `GSI1PK = STATUS#pending`, `GSI1SK = created_at`. GSIs are **eventually consistent**.
+- **Adjacency lists** model many-to-many (`PK = GROUP#7, SK = USER#42` plus an inverted GSI).
+- **Trade-offs:** extremely predictable performance at any scale, but access patterns must be known up front, and ad-hoc analytics need export (to S3 / Athena or a warehouse). Single-table design is optional; multiple tables are fine when access patterns don't need item collections.
+
+## 6. Modeling for document stores (MongoDB, Firestore)
+
+**Embed or reference?**
+
+| Embed when | Reference when |
+|---|---|
+| The child is read with the parent almost always | The child is read independently |
+| The relationship is **1:few** and **bounded** (addresses on a user) | The relationship is **1:many / unbounded** (comments on a post, orders of a user) |
+| The child doesn't change independently | Many parents share the child (a product in many orders) |
+
+Documents have size limits (16 MB in MongoDB), and huge, growing documents get slow to rewrite. Multi-document transactions exist but are costlier than in relational databases. Design so that most writes touch one document.
+
+## 7. Modeling common structures
+
+### Hierarchies and trees (categories, org charts, comment threads)
+
+| Pattern | Shape | Strengths | Weaknesses |
+|---|---|---|---|
+| **Adjacency list** | `parent_id` column | Simple writes and moves | Subtree queries need recursive CTEs |
+| **Materialised path** | `path = '/1/7/42/'` | Subtree = prefix query; easy ordering | Moving a subtree rewrites its paths |
+| **Nested sets** | `lft`, `rgt` numbers | Fast subtree reads | Expensive inserts and moves |
+| **Closure table** | `(ancestor, descendant, depth)` rows | Any ancestor/descendant query is indexed | O(depth) rows per node |
+
+Comment threads usually use adjacency list + materialised path (for ordering), and load a page of top-level comments with their first few replies.
+
+### Social graphs (follow, friends)
+
+- **Follows** (directed): `follows(follower_id, followee_id, created_at)` with a PK on `(follower_id, followee_id)` and a reverse index on `(followee_id, follower_id)` for "followers of X". At scale, store both directions as separate tables or partitions.
+- **Counts** (followers, following) as denormalised counters.
+- **Multi-hop queries** (friends of friends, shortest path, recommendations) are where **graph databases** (Neo4j) or offline graph processing earn their place; one-hop queries are fine in any database.
+
+### Time series (metrics, sensor data, location history)
+
+- Append-only rows keyed by `(series_id, time_bucket)` with time as the clustering key.
+- **Downsample** (1-second data → 1-minute → 1-hour rollups) and apply **retention** per resolution.
+- Columnar or time-series stores (TimescaleDB, ClickHouse, InfluxDB, Prometheus-style TSDBs) compress this data heavily. See [time-series databases](/learn/hld/time-series-databases/).
+
+### Ledgers and money
+
+- **Double-entry**: every transaction is two or more **immutable** entries that sum to zero (debit one account, credit another).
+- **Balances are derived** (the sum of entries), cached in a balance table updated in the same transaction, never edited by hand.
+- **Corrections are new entries** (reversals), never updates or deletes, which gives a full audit trail.
+- Use idempotency keys on every movement of money.
+
+### Event sourcing
+
+Store **events** ("SeatReserved", "PaymentCaptured") as the source of truth; current state is a **projection** built by replaying them.
+- ✅ Complete audit history, time travel, new read models built later by replaying.
+- ❌ More complex: projections are eventually consistent, event schemas must evolve carefully, and replays need **snapshots** for speed.
+- Use it where history **is** the product (ledgers, workflows, compliance), not for every CRUD entity.
+
+### Multi-tenancy (SaaS)
+
+| Model | Isolation | Cost per tenant | Operations | Use when |
+|---|---|---|---|---|
+| **Shared tables + `tenant_id`** | Logical (row-level security helps) | Lowest | One schema to migrate | Many small tenants |
+| **Schema per tenant** | Better | Medium | Migrations per schema | Hundreds to thousands of medium tenants |
+| **Database per tenant** | Strongest (noisy-neighbour and compliance isolation) | Highest | Fleet management | Large or regulated enterprise tenants |
+
+Common hybrid: shared tables for the long tail, and dedicated databases (or cells) for the largest customers. **Every** query and cache key must include the tenant, and Postgres **row-level security** can enforce it in the database.
+
+## 8. Polyglot persistence: the right store per job
+
+A realistic architecture for an event-ticketing product:
+
+```mermaid
+flowchart LR
+  APP[Services] --> PG[(Postgres<br/>events, seats, bookings<br/>source of truth)]
+  APP --> R[(Redis<br/>seat holds, sessions,<br/>hot event cache)]
+  APP --> S3[(S3<br/>images, tickets PDFs)]
+  PG -- CDC --> K[[Kafka]]
+  K --> ES[(Elasticsearch<br/>event search)]
+  K --> WH[(Warehouse<br/>sales analytics)]
+  K --> CACHE[Cache invalidation]
+```
+
+Each store is chosen for an access pattern, and **CDC from the source of truth** keeps the others in sync. That avoids fragile dual writes.
+
+## 9. Schema evolution
+
+### Relational: expand → migrate → contract
+
+Never rename or drop in one step while old code is running:
+1. **Expand:** add the new column or table (nullable or defaulted); deploy code that **writes both** old and new.
+2. **Migrate:** backfill existing rows in small, throttled batches.
+3. **Switch reads** to the new column; verify.
+4. **Contract:** stop writing the old column; drop it in a later release.
+
+Online DDL tools (`gh-ost`, `pt-online-schema-change`, Postgres `CREATE INDEX CONCURRENTLY`) avoid long locks on big tables.
+
+### NoSQL and events
+
+- Store a `schema_version` on items; readers handle old versions; migrate **lazily** on read or write, plus a background backfill.
+- For events and messages, use **Avro or Protobuf with a schema registry** that enforces backward and forward compatibility; never change the meaning of an existing field.
+
+## 10. Data lifecycle
+
+- **Tiering:** hot data in the primary store, warm data in cheaper replicas or columnar stores, cold data archived to object storage (Parquet on S3) for analytics or compliance.
+- **TTL** for naturally expiring data (sessions, holds, OTP codes, old notifications).
+- **Retention policies** per data type, enforced automatically.
+- **Right to erasure (GDPR):** know every place personal data is copied (caches, search indexes, warehouses, backups, logs). **Crypto-shredding**, where each user's data is encrypted with a per-user key that you delete, makes erasure from immutable stores and backups practical.
+
+## 11. The interview playbook
+
+1. **List the entities**, then **write the access patterns** with frequency and consistency needs.
+2. **Pick the primary store** (usually Postgres) and justify any NoSQL choice with a requirement.
+3. **Sketch the key tables**: primary keys, the **indexes that serve hot queries**, and **constraints that protect invariants**.
+4. **Point out denormalisation** you're doing on purpose and how it stays in sync (outbox or CDC).
+5. **Mention the side stores**: cache, search, object storage, warehouse, each fed from the source of truth.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Sensible tables and keys; relational by default; indexes for hot queries |
+| Senior | Access-pattern-driven design; NoSQL modeling (partition/sort keys, item collections); denormalisation with explicit sync; constraints for concurrency |
+| Staff+ | Polyglot architecture with CDC; multi-tenancy and data residency; schema evolution and backfills at scale; lifecycle, retention and erasure |
 
 <Quiz questions={[
-  { q: "What should you design a wide-column (Cassandra/DynamoDB) schema around?", options: ["The entities in your domain", "The queries the application runs", "The number of columns", "Foreign keys"], answer: 1, explanation: "These stores have no joins and limited query flexibility, so each table is shaped to answer a specific query efficiently." },
-  { q: "Which is the worst partition key for a global social app's posts table?", options: ["user_id", "post_id", "country", "user_id plus month"], answer: 2, explanation: "Country has very low cardinality and huge skew, so a few partitions would take most of the traffic." },
-  { q: "When is denormalisation a good idea?", options: ["Always: joins are slow", "When a hot read needs data that changes rarely and slight staleness is acceptable", "Only in relational databases", "Never"], answer: 1, explanation: "Denormalisation trades write complexity and possible staleness for read speed; it pays off on hot reads of slow-changing data." },
-  { q: "How should you guarantee a seat can't be booked twice in Postgres?", options: ["Check if it's free, then insert", "A unique constraint on (event_id, seat_id)", "A cache lock only", "Retry until it works"], answer: 1, explanation: "A unique constraint is enforced atomically by the database, unlike check-then-insert, which has a race." }
+  { q: "What should drive the shape of a Cassandra or DynamoDB schema?", options: ["The entity-relationship diagram", "The application's access patterns, one table or index per query shape", "The number of columns", "Foreign keys"], answer: 1, explanation: "Without joins, each hot query needs a table keyed exactly for it." },
+  { q: "Messages in a long-lived group chat grow forever in one Cassandra partition. Fix?", options: ["Add a secondary index", "Include a time bucket in the partition key, e.g. (channel_id, bucket)", "Use ALLOW FILTERING", "Increase the replication factor"], answer: 1, explanation: "Bucketing keeps each partition bounded while preserving single-partition reads per window." },
+  { q: "Which keeps a search index in sync with Postgres most reliably, including writes from other services and scripts?", options: ["Application dual-writes", "CDC from the Postgres WAL into the indexer", "Nightly manual export", "Database triggers calling Elasticsearch"], answer: 1, explanation: "CDC captures every committed change regardless of which code made it, with no dual-write gap." },
+  { q: "A user's addresses (max 5) vs. a post's comments (unbounded) in MongoDB: embed or reference?", options: ["Embed both", "Reference both", "Embed addresses, reference comments", "Reference addresses, embed comments"], answer: 2, explanation: "Embed bounded 1:few data read with the parent; reference unbounded or independently-read data." },
+  { q: "How should a correction to a ledger entry be recorded?", options: ["UPDATE the original entry", "DELETE and re-insert", "Append a reversing entry (and a new correct one)", "Edit the balance directly"], answer: 2, explanation: "Ledgers are append-only for auditability; balances derive from entries." },
+  { q: "You must rename a column on a busy table without downtime. First step?", options: ["ALTER TABLE ... RENAME COLUMN in production", "Add the new column and dual-write old and new (expand)", "Drop the old column", "Take the site down"], answer: 1, explanation: "Expand → backfill → switch reads → contract keeps old and new code working throughout." },
+  { q: "Which multi-tenancy model gives the strongest isolation for a large, regulated customer?", options: ["Shared tables with tenant_id", "Schema per tenant", "Database (or cell) per tenant", "Tenant in the cache key only"], answer: 2, explanation: "A dedicated database isolates performance, data and compliance boundaries, at a higher cost." }
 ]} />
 
 ## Related
 
-- [Database indexing](/learn/hld/database-indexing/) · [Sharding](/learn/hld/sharding/) · [Caching](/learn/hld/caching/)
+- [Database indexing](/learn/hld/database-indexing/) · [Sharding](/learn/hld/sharding/) · [Caching](/learn/hld/caching/) · [Change data capture](/learn/hld/change-data-capture/) · [Multi-step processes](/learn/hld/multi-step-processes/)
+
+## Further reading
+
+- Kleppmann, *Designing Data-Intensive Applications*, chapters 2, 3 and 11
+- DeBrie, *The DynamoDB Book* and [AWS: NoSQL design for DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html)
+- [DataStax: Cassandra data modeling](https://docs.datastax.com/en/cql/hcd/data-modeling/index.html)
+- [MongoDB: data modeling](https://www.mongodb.com/docs/manual/data-modeling/)
+- Fowler, [*Event Sourcing*](https://martinfowler.com/eaaDev/EventSourcing.html) and [*CQRS*](https://martinfowler.com/bliki/CQRS.html)

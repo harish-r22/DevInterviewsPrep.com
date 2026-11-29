@@ -1,109 +1,266 @@
 ---
 title: Networking essentials
-description: The networking you actually need for system design, covering protocols, load balancing, real-time connections and where latency comes from.
+description: An architect-level guide to networking for system design, covering latency budgets, TCP/UDP/QUIC, HTTP versions, TLS, DNS and anycast, load balancing algorithms, service discovery and meshes, real-time protocols, resilience patterns, connections at scale, and network security.
 track: hld
 type: concept
-difficulty: easy
-tags: [networking, http, load-balancing, websockets]
+difficulty: medium
+tags: [networking, http, tcp, quic, load-balancing, dns, resilience]
 order: 10
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Most designs use **HTTP over TCP** (with TLS). Reach for something else only for a specific reason: **WebSockets** or **SSE** for real-time updates, **gRPC** between internal services, **UDP** for latency-critical media.
-- **Load balancers** spread traffic across servers. Layer 4 balancers route by connection; Layer 7 balancers can route by URL, headers or cookies.
-- Keep services **stateless** so any server can handle any request; put state in databases and caches.
-- Latency is dominated by **round trips** and **distance**: use CDNs, keep chatty calls inside one data centre, and reuse connections.
+- Most latency is **round trips × distance**: DNS, TCP and TLS handshakes plus the request itself. Cut round trips with **connection reuse, TLS 1.3, HTTP/2–3 and edge termination (CDNs)**.
+- Default to **HTTP over TCP + TLS**. Use **WebSockets / SSE** for push, **gRPC** between services, and **UDP / QUIC** where head-of-line blocking or handshakes hurt.
+- **Load balancers** come in L4 (connections) and L7 (requests) flavours. Algorithms (round robin, least-connections, power-of-two-choices, consistent hashing, Maglev) change tail latency and stickiness.
+- Every network call needs a **timeout, a retry policy with backoff and jitter (only if idempotent), a circuit breaker, and a deadline** that shrinks as it propagates.
+- At scale the problems are **connection counts, retry storms, and cascading failures**, not raw bandwidth.
 </TLDR>
 
-## The layers that matter
+## 1. Where the time goes: a latency budget
 
-You don't need the full OSI model. Three layers come up in interviews:
+A first request from a user in Sydney to a server in Virginia (about 200 ms round trip):
 
-| Layer | Protocols | Why you care |
+| Step | Round trips | Approx. cost |
 |---|---|---|
-| Network (L3) | IP | Addressing and routing between machines |
-| Transport (L4) | **TCP**, **UDP**, QUIC | Reliable ordered delivery (TCP) versus fast, best-effort delivery (UDP) |
-| Application (L7) | **HTTP**, WebSocket, gRPC, DNS | What your services actually speak |
+| DNS lookup (uncached) | 1+ | 20–100 ms (cached: ~0) |
+| TCP handshake (SYN, SYN-ACK, ACK) | 1 | 200 ms |
+| TLS 1.3 handshake | 1 | 200 ms (TLS 1.2: 2 round trips) |
+| HTTP request → first byte of response | 1 + server time | 200 ms + processing |
+| **Total before the first byte** | **3–4** | **~650–800 ms** |
 
-**TCP** guarantees ordered, reliable delivery, which makes it the default for anything where losing data is unacceptable. **UDP** sends packets with no guarantees and no connection setup; it's used where late data is useless anyway, such as video calls, live gaming and DNS. **HTTP/3** runs over **QUIC**, which is built on UDP to get faster connection setup and avoid head-of-line blocking.
+The same request through a **CDN edge in Sydney** (round trip about 5 ms) that keeps a **warm, pooled connection** to the origin pays the handshakes locally and crosses the ocean only once, roughly **210–250 ms**. This is why CDNs and connection reuse matter more than server speed for global users.
 
-## What happens when a user loads a page
+**Rules of thumb:**
+- Light in fibre covers about 200 km per millisecond, so a cross-continent round trip is 60–150 ms **at minimum**. Physics sets the floor.
+- Inside a data centre, a round trip is 0.2–0.5 ms, so a chain of 10 sequential service calls adds several milliseconds before any work is done.
+- **Parallelise** independent calls; **batch** chatty ones; **co-locate** services that talk a lot.
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant D as DNS
-  participant CDN as CDN edge
-  participant LB as Load balancer
-  participant S as App server
-  C->>D: resolve api.example.com
-  D-->>C: IP of nearest edge
-  C->>CDN: TLS handshake + GET /
-  CDN-->>C: cached static assets
-  C->>LB: GET /api/feed
-  LB->>S: forward to a healthy server
-  S-->>LB: JSON
-  LB-->>C: JSON
-```
+## 2. Transport: TCP, UDP and QUIC
 
-Every arrow is at least one round trip. A new TLS connection to a distant server can cost several round trips before the first byte arrives. That's why **connection reuse** (keep-alive, HTTP/2 multiplexing) and **edge termination** (CDNs) matter.
+### TCP
 
-## API protocols
+Reliable, ordered byte stream. Key mechanics:
+- **3-way handshake** before any data: one round trip.
+- **Flow control** (receiver window) and **congestion control** (slow start, then AIMD; modern algorithms such as CUBIC and BBR). A new connection starts slowly, which is another reason to **reuse connections**.
+- **Head-of-line (HOL) blocking:** one lost packet stalls everything behind it on that connection, even unrelated HTTP/2 streams.
+- **TIME_WAIT:** closed connections linger (often for 60 s) on the side that closed them. Opening and closing thousands of short connections per second can exhaust **ephemeral ports** (about 28k–64k per source/destination pair). Fix it with connection pooling and keep-alive.
 
-| Protocol | Use it for | Trade-offs |
-|---|---|---|
-| **REST over HTTP/JSON** | Public and client-facing APIs | Universal, cacheable, easy to debug; verbose payloads |
-| **gRPC** (HTTP/2 + Protobuf) | Internal service-to-service calls | Fast, typed contracts, streaming; harder to call from browsers and harder to inspect |
-| **GraphQL** | Clients with very varied data needs (many screens, many teams) | Flexible queries; harder caching, and risk of expensive queries |
+### UDP
 
-In an interview, default to REST for client APIs. Mention gRPC for internal hops if latency or strong contracts matter. See [API design](/learn/hld/api-design/).
+No handshake, no ordering, no retransmission. Use it when late data is worthless (voice, video, gaming state, metrics), or when you build your own reliability on top (QUIC, DNS).
 
-## Real-time communication
+### QUIC (the transport under HTTP/3)
 
-When the server needs to push data to the client:
+Built on UDP, implemented in user space:
+- **1-RTT handshake** combining transport and TLS 1.3, and **0-RTT** resumption for repeat visitors. (0-RTT data can be replayed, so only allow it for idempotent requests.)
+- **Independent streams**: a lost packet only stalls its own stream, so there's no TCP-style HOL blocking.
+- **Connection migration**: a phone switching from Wi-Fi to cellular keeps the same connection (connection IDs instead of IP:port pairs).
 
-| Technique | How it works | Good for |
-|---|---|---|
-| **Short polling** | Client asks every N seconds | Simple, but wasteful and slow; fine for infrequent updates |
-| **Long polling** | Server holds the request open until there's data | Works everywhere; one message per request |
-| **Server-Sent Events (SSE)** | One long-lived HTTP response streaming events | One-way server → client: live scores, notifications, LLM token streaming |
-| **WebSockets** | A persistent two-way connection | Chat, multiplayer games, collaborative editing |
+## 3. HTTP versions
 
-<Callout type="interview">
-Default to **SSE** when updates only flow from server to client, and **WebSockets** when the client also sends frequent messages. Both need stateful connection servers, so mention how you'll route messages to the right server. [Real-time updates](/learn/hld/real-time-updates/) covers this in depth.
+| | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---|---|---|
+| Transport | TCP | TCP | QUIC (UDP) |
+| Concurrency | One request at a time per connection (browsers open ~6) | **Multiplexed** streams on one connection | Multiplexed, independent streams |
+| Headers | Plain text, repeated | HPACK compression | QPACK compression |
+| HOL blocking | Per connection | At the **TCP** level | Eliminated at transport level |
+| Server push | No | Deprecated in practice | Rarely used |
+| Typical use | Legacy, simple clients | Default for APIs and web; gRPC runs on it | Mobile and lossy networks, global CDNs |
+
+## 4. TLS: encryption and where to terminate it
+
+- **TLS 1.3** cuts the handshake to one round trip and removes weak ciphers; session resumption makes repeat connections cheaper still.
+- **Where to terminate:**
+  - At the **CDN / edge**: fastest for users; the CDN re-encrypts to the origin.
+  - At the **load balancer**: central certificate management; traffic behind it is either plain (inside a trusted network) or re-encrypted.
+  - **End-to-end / mTLS** between services: each service has its own identity certificate. Zero-trust networks require it, and service meshes automate it.
+- Certificates expire: automate issuance and rotation (ACME / Let's Encrypt, cloud certificate managers).
+
+## 5. DNS, GeoDNS and anycast
+
+**Resolution chain:** browser cache → OS cache → recursive resolver (ISP or 1.1.1.1 / 8.8.8.8) → root → TLD (`.com`) → authoritative server. Every layer caches for the record's **TTL**.
+
+| Technique | How | Use | Limitation |
+|---|---|---|---|
+| **Round-robin DNS** | Several A records | Crude load spreading | No health awareness; clients cache |
+| **GeoDNS / latency-based routing** | Answer depends on the resolver's location or measured latency | Send users to the nearest region | Resolver location ≠ user location; TTL delays failover |
+| **DNS failover** | Health checks change the answer | Region-level disaster recovery | Takes TTL + resolver caching time (minutes); some clients ignore TTLs |
+| **Anycast** | The **same IP** is announced from many locations; BGP routes users to the nearest | CDNs, DNS providers, global load balancers, DDoS absorption | Routing is network-shortest, not always latency-shortest; TCP sessions can break if routes flap |
+
+<Callout type="tip">
+For fast regional failover, don't rely on DNS TTLs alone. Put an **anycast global load balancer** or CDN in front that can shift traffic between regions in seconds, and keep DNS for coarse routing.
 </Callout>
 
-## Load balancing
+## 6. Load balancing in depth
 
-A load balancer spreads requests across a pool of servers and removes unhealthy ones using health checks.
+### Layer 4 vs. Layer 7
 
-- **Layer 4** balancers route TCP or UDP connections by IP and port. They're very fast, but blind to HTTP content. They're a good fit for long-lived connections such as WebSockets.
-- **Layer 7** balancers understand HTTP: they can route `/api/*` and `/static/*` differently, terminate TLS, retry requests and add headers. They're the default for web APIs.
+| | L4 (transport) | L7 (application) |
+|---|---|---|
+| Sees | IPs, ports, TCP/UDP | HTTP method, path, headers, cookies, gRPC methods |
+| Routing decisions | Per **connection** | Per **request** |
+| Capabilities | Very fast; preserves end-to-end TLS; long-lived connections | TLS termination, path-based routing, retries, header manipulation, auth, rate limiting, compression, canary splits |
+| Examples | AWS NLB, Google Maglev, IPVS, HAProxy (TCP mode) | AWS ALB, Envoy, NGINX, HAProxy (HTTP mode), API gateways |
 
-**Algorithms:** round robin (simple), least connections (better when requests vary in cost), and **consistent hashing** on a key when the same user should keep landing on the same server, for example for cache locality. See [consistent hashing](/learn/hld/consistent-hashing/).
+**Gotcha with gRPC and HTTP/2:** a client opens **one long-lived connection** and multiplexes every request over it. An L4 balancer pins that connection to one backend, so new backends get no traffic and load is wildly uneven. Use an **L7 balancer** (Envoy) or **client-side load balancing** that spreads requests across several connections.
 
-**Stateless services** make load balancing trivial: any server can handle any request, and you scale by adding servers. Keep sessions in a shared store such as Redis, or in a signed token, rather than in server memory.
+### Algorithms
 
-## DNS and CDNs
+| Algorithm | How | Good for | Watch out |
+|---|---|---|---|
+| Round robin / weighted | Rotate through backends | Uniform, cheap requests | Ignores current load |
+| Least connections | Pick the backend with the fewest active connections | Long-lived or variable-cost requests | Needs shared state across LB nodes |
+| Least response time / EWMA | Pick the backend with the lowest recent latency | Mixed hardware, noisy neighbours | Can herd onto one "fast" backend that's actually failing fast |
+| **Power of two choices (P2C)** | Pick 2 random backends, send to the less loaded one | Near-optimal balance with no global state (Envoy, Finagle, Linkerd) | — |
+| Consistent hashing / ring hash | Hash a key (user, session, room) to a backend | Stickiness for caches or local state | Uneven load with hot keys; use bounded loads |
+| Maglev | Fixed lookup table, consistent and fast | High-throughput L4 balancers | Table rebuild on change |
 
-- **DNS** maps names to IP addresses and can do simple global load balancing (GeoDNS), but changes spread slowly because results are cached for the record's TTL.
-- **CDNs** cache content at edge locations close to users. Use them for static assets, images and video, and increasingly for cacheable API responses. They're the single biggest latency win for global users.
+### Health and lifecycle
 
-## Failure handling between services
+- **Active health checks** (probe `/healthz`) and **passive outlier detection** (eject backends with high error rates). Use both.
+- Separate **liveness** (restart me) from **readiness** (don't send me traffic yet).
+- **Connection draining:** stop sending new requests to a backend being removed, let in-flight ones finish, then shut it down. Essential for zero-downtime deploys.
+- **Slow start:** ramp traffic to new instances gradually while caches and JIT compilers warm up.
+- **Sticky sessions** (cookie or source-IP affinity) make scaling and failover harder; prefer stateless services with shared session storage.
 
-- **Timeouts** on every network call. Without them, one slow dependency ties up all your threads.
-- **Retries with exponential backoff and jitter**, only for **idempotent** operations.
-- **Circuit breakers** stop calling a failing dependency for a while, so it can recover and you fail fast.
-- **Bulkheads** give each dependency its own pool of resources, so one bad dependency can't exhaust everything.
+### Making the load balancer itself highly available
+
+- **Multiple LB nodes** behind **anycast/ECMP** (traffic spread across nodes by routers), or an active/passive pair sharing a virtual IP (VRRP / keepalived).
+- **Direct Server Return (DSR):** for L4, responses go straight from the backend to the client, so the balancer only handles the small inbound direction. It's used for very high-throughput media.
+- **Global server load balancing** in front of regional balancers.
+
+```mermaid
+flowchart LR
+  U[Users] --> DNS[GeoDNS / anycast]
+  DNS --> E1[Edge / CDN PoP]
+  E1 --> GLB[Global L7 LB]
+  GLB --> R1[Region A L4 LB]
+  GLB --> R2[Region B L4 LB]
+  R1 --> M1[L7 proxy / mesh] --> S1[Service pods]
+  R2 --> M2[L7 proxy / mesh] --> S2[Service pods]
+```
+
+## 7. Service-to-service communication
+
+### Service discovery
+
+How does service A find healthy instances of B?
+- **DNS-based:** Kubernetes Services, Consul DNS. Simple, but limited by caching.
+- **Registry-based:** instances register in Consul, etcd or ZooKeeper (or Eureka); clients or proxies watch for changes.
+- **Server-side discovery:** A calls a load balancer, which knows B's instances.
+- **Client-side discovery:** A's library fetches B's instance list and balances itself (gRPC xDS, Finagle). It's one fewer hop, but logic in every client.
+
+### Service mesh
+
+A sidecar proxy (Envoy) next to every service handles **mTLS, retries, timeouts, circuit breaking, load balancing, and metrics and tracing** uniformly, configured centrally (Istio, Linkerd, Consul). It gives you consistency and observability, at the cost of extra latency per hop (typically sub-millisecond), more resource use, and operational complexity.
+
+### Protocols between services
+
+| | REST/JSON | gRPC | Async messaging |
+|---|---|---|---|
+| Coupling | Request/response | Request/response and streaming, typed contracts | Temporal decoupling |
+| Performance | OK | High (binary Protobuf, HTTP/2) | Throughput-oriented |
+| Use when | Simple internal APIs, public APIs | Low-latency, high-volume internal calls; streaming | The caller doesn't need an immediate answer; fan-out; buffering spikes |
+
+## 8. Real-time protocols
+
+| Option | Direction | Transport | Use when | Scaling note |
+|---|---|---|---|---|
+| Short polling | Client pulls | HTTP | Updates every 10 s or more are fine | Many wasted requests |
+| Long polling | Client pulls, server holds | HTTP | Firewalls block everything else | One message per round trip |
+| **SSE** | Server → client | One HTTP response stream | Notifications, feeds, scores, LLM token streaming | Auto-reconnect with `Last-Event-ID`; one connection per client |
+| **WebSocket** | Bidirectional | Upgraded TCP connection | Chat, games, collaborative editing | Stateful gateways; route messages via pub/sub |
+| **WebRTC** | Peer-to-peer | UDP (SRTP / SCTP) | Voice, video, low-latency P2P data | Needs signalling, STUN/TURN for NAT traversal, and SFUs for group calls |
+
+[Real-time updates](/learn/hld/real-time-updates/) covers how to route messages across thousands of connection servers.
+
+## 9. Resilience: designing for a network that fails
+
+### Timeouts and deadlines
+
+- **Every** outbound call needs a timeout. Without one, a slow dependency holds threads and connections until the caller collapses.
+- Set timeouts from the dependency's latency profile (e.g. its p99.9 plus a margin), not a round number.
+- **Propagate deadlines**: if the user request has 800 ms left, a downstream call shouldn't be given 2 s. gRPC carries deadlines automatically.
+
+### Retries, done safely
+
+- Retry only **idempotent** operations (or ones made idempotent with keys).
+- **Exponential backoff with jitter**: 100 ms, 200 ms, 400 ms, each randomised, so clients don't retry in sync.
+- **Retry budgets**: cap retries at a fraction of traffic (say 10%) so a struggling service isn't buried.
+- **Retry at one layer only.** If three layers each retry 3 times, one user request can become 3 × 3 × 3 = **27** calls to the bottom service during an incident: a **retry storm**.
+
+### Circuit breakers
+
+```mermaid
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: error rate over threshold
+  Open --> HalfOpen: after cool-down
+  HalfOpen --> Closed: trial requests succeed
+  HalfOpen --> Open: trial requests fail
+```
+
+**Closed:** requests flow normally. **Open:** fail immediately (or serve a fallback) without calling the dependency. **Half-open:** let a few trial requests through to test recovery.
+
+### More patterns
+
+| Pattern | What it does |
+|---|---|
+| **Bulkheads** | Separate thread and connection pools per dependency, so one slow dependency can't exhaust everything |
+| **Load shedding** | Reject excess work early (with 503/429) based on queue length or CPU, prioritising important traffic |
+| **Backpressure** | Signal upstream to slow down (TCP windows, gRPC flow control, queue depth limits) |
+| **Hedged requests** | If a response is slower than the p95, send a duplicate to another replica and use whichever answers first. It cuts tail latency for idempotent reads |
+| **Graceful degradation** | Serve cached, partial or default responses when a non-critical dependency is down (recommendations missing, checkout still works) |
+| **Rate limiting** | Protect services from abusive or runaway clients (per user, per API key, per IP) |
+
+## 10. Connections at scale
+
+- **Connection pooling** between services and to databases avoids repeated handshakes and port exhaustion. Size pools carefully: thousands of app instances × 50 connections each can overwhelm a database, so put a pooler such as **PgBouncer** in front.
+- **Keep-alive** for HTTP/1.1; **one multiplexed connection** for HTTP/2 and gRPC.
+- **Many concurrent connections** (chat, push, IoT): event-driven servers (epoll/kqueue, Netty, Go, Node.js) hold **hundreds of thousands to millions** of mostly-idle connections per host. The limits are memory per connection, file descriptors (`ulimit`), and kernel tuning, not CPU.
+- **NAT and idle timeouts:** mobile networks and load balancers drop idle connections, often after a few minutes. Send heartbeats more often than the shortest idle timeout on the path.
+
+## 11. Network security
+
+- **TLS everywhere**, plus **mTLS** between services (zero trust: network location grants no trust).
+- **Private networking:** databases and internal services in private subnets; only load balancers and gateways are public; egress through controlled NAT or proxies.
+- **DDoS protection:** volumetric (L3/4) attacks are absorbed by anycast networks and scrubbing (Cloudflare, AWS Shield); application-layer (L7) floods need WAF rules, rate limits, bot detection and caching.
+- **WAF** for common web attacks (injection, known exploit patterns).
+- **Security groups / network policies** default-deny, allowing only the required service-to-service paths.
+
+## 12. The interview playbook
+
+1. **Draw the request path** for your design: DNS → CDN → global LB → regional LB → gateway → services → data stores.
+2. **Pick protocols deliberately:** REST for clients, gRPC internally, SSE or WebSockets for push. Say why.
+3. **Name the LB layer and algorithm** when it matters: "L7 with least-request for the API; consistent hashing on room ID for WebSocket gateways."
+4. **Cover the latency budget** for global users: CDN, edge termination, regional deployment.
+5. **Add resilience by default:** timeouts with deadlines, idempotent retries with backoff and budgets, circuit breakers, load shedding.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | HTTP/REST, load balancers, CDN, stateless services, basic real-time choice |
+| Senior | L4 vs. L7, algorithm choice, gRPC balancing gotcha, timeouts/retries/circuit breakers, connection scaling for real-time |
+| Staff+ | Latency budgets across regions, anycast and global LB design, retry storms and cascading-failure prevention, mesh trade-offs, DDoS posture |
 
 <Quiz questions={[
-  { q: "A stock-ticker page needs live price updates pushed to browsers; the browser never sends data back. What's the simplest good fit?", options: ["Short polling every 100 ms", "Server-Sent Events", "UDP multicast", "GraphQL"], answer: 1, explanation: "SSE is designed for one-way server-to-client streams over plain HTTP." },
-  { q: "Why are stateless application servers easier to scale?", options: ["They use less memory", "Any server can handle any request, so you just add servers behind the load balancer", "They don't need a database", "They avoid TCP"], answer: 1, explanation: "No per-user state on the server means no sticky routing and no state migration when scaling." },
-  { q: "When is it safe to automatically retry a failed request?", options: ["Always", "Only when the operation is idempotent (or made idempotent with a key)", "Only for POST requests", "Never"], answer: 1, explanation: "Retrying a non-idempotent call, such as a charge, can perform it twice." },
-  { q: "What can a Layer 7 load balancer do that a Layer 4 one can't?", options: ["Balance TCP connections", "Route requests based on URL path or headers", "Run health checks", "Handle UDP"], answer: 1, explanation: "L7 balancers understand HTTP, so they can route by path, host, headers and cookies." }
+  { q: "A first HTTPS request (TCP + TLS 1.3) to a server 150 ms away takes at least how long before the first response byte, ignoring DNS and server time?", options: ["150 ms", "300 ms", "450 ms", "600 ms"], answer: 2, explanation: "TCP handshake (1 RTT) + TLS 1.3 (1 RTT) + request/response (1 RTT) = 3 × 150 ms." },
+  { q: "Why do gRPC services behind an L4 load balancer often end up badly unbalanced?", options: ["gRPC uses UDP", "HTTP/2 multiplexes all requests over one long-lived connection, which L4 pins to a single backend", "Protobuf is too large", "L4 can't do health checks"], answer: 1, explanation: "Balance per request with an L7 proxy or client-side load balancing." },
+  { q: "Three service layers each retry failed calls 3 times. Worst case, how many calls reach the bottom service per user request?", options: ["3", "9", "27", "81"], answer: 2, explanation: "Retries multiply across layers: 3 × 3 × 3 = 27. Retry at one layer and use retry budgets." },
+  { q: "What does QUIC fix that HTTP/2 over TCP can't?", options: ["Header compression", "Transport-level head-of-line blocking across streams, and slow handshakes", "Encryption", "Request multiplexing"], answer: 1, explanation: "QUIC streams are independent, so one lost packet only stalls its own stream; handshakes are 1-RTT or 0-RTT." },
+  { q: "What's the 'power of two choices' load-balancing algorithm?", options: ["Send to two backends at once", "Pick two random backends and send to the less loaded one", "Alternate between two data centres", "Use two load balancers"], answer: 1, explanation: "It gives near-optimal balance without global state." },
+  { q: "Why is DNS failover alone slow for regional outages?", options: ["DNS is encrypted", "Answers are cached for the TTL by resolvers and clients, and some ignore TTLs", "DNS can't do health checks", "Anycast blocks it"], answer: 1, explanation: "Cached answers keep sending users to the failed region for minutes." },
+  { q: "What is a circuit breaker's half-open state for?", options: ["Blocking all traffic", "Letting a few trial requests through to test whether the dependency has recovered", "Doubling capacity", "Retrying every request"], answer: 1, explanation: "Success closes the breaker; failure reopens it." }
 ]} />
 
 ## Related
 
-- [API design](/learn/hld/api-design/) · [Real-time updates](/learn/hld/real-time-updates/) · [Consistent hashing](/learn/hld/consistent-hashing/)
+- [API design](/learn/hld/api-design/) · [Real-time updates](/learn/hld/real-time-updates/) · [Consistent hashing](/learn/hld/consistent-hashing/) · [API gateways & load balancers](/learn/hld/api-gateway/)
+
+## Further reading
+
+- Grigorik, [*High Performance Browser Networking*](https://hpbn.co/) (free online)
+- [Envoy proxy: load balancing overview](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/overview)
+- Google SRE Book, chapters *Handling Overload* and *Addressing Cascading Failures*
+- Eisenbud et al., *Maglev: A Fast and Reliable Software Network Load Balancer* (NSDI 2016)
+- Dean & Barroso, *The Tail at Scale* (CACM 2013)

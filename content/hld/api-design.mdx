@@ -1,101 +1,327 @@
 ---
 title: API design
-description: How to design clean, scalable APIs in an interview, covering resources, pagination, idempotency, versioning and security.
+description: An architect-level guide to API design, covering resource modeling, HTTP semantics, payload conventions, pagination, idempotency, concurrency control, async operations and webhooks, versioning, authentication and authorization, rate limits, and REST vs. gRPC vs. GraphQL.
 track: hld
 type: concept
-difficulty: easy
-tags: [apis, rest, pagination, idempotency]
+difficulty: medium
+tags: [apis, rest, grpc, graphql, pagination, idempotency, auth, versioning]
 order: 11
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- Write **one endpoint per functional requirement**, as REST resources (nouns) with HTTP verbs.
-- Take the user's identity from the **auth token**, never from the request body.
-- Use **cursor pagination** for any list that keeps growing.
-- Make anything that moves money or changes state **idempotent** (idempotency keys), so clients can retry safely.
-- Spend about 5 minutes on this. Interviewers want a clear contract, not every field.
+- An API is a **long-lived contract**. Design it for the consumer, keep it consistent, and evolve it **without breaking clients**.
+- Model **resources** (nouns) and use HTTP semantics properly: safe and idempotent methods, precise status codes, `ETag`/`If-Match` for concurrency, `Retry-After` for throttling.
+- **Cursor pagination** for growing lists, **idempotency keys** for anything that creates or moves money, **202 + operation resources** or **webhooks** for slow work.
+- **Authenticate** with sessions or OAuth 2.0 / OIDC tokens; **authorise every object access** (broken object-level authorization is the #1 API vulnerability).
+- REST for public and client APIs, **gRPC** for internal low-latency calls, **GraphQL** for many clients with varied data needs. In an interview, spend about 5 minutes here: one clear endpoint per requirement.
 </TLDR>
 
-## REST basics
+## 1. Principles
 
-Model **resources** as nouns and use HTTP methods for actions:
+1. **Consumer first:** design from the client's use cases (screens, workflows), not your database tables.
+2. **Consistency:** the same naming, pagination, errors, timestamps and auth everywhere. Consistency beats cleverness.
+3. **Least surprise:** follow HTTP semantics and common conventions so clients can guess correctly.
+4. **Evolvability:** every field and endpoint you publish is a commitment. Start small, add later.
+5. **Secure by default:** authenticate everything, authorise every object, validate every input.
 
-| Method | Meaning | Idempotent? | Example |
-|---|---|---|---|
-| `GET` | Read | Yes | `GET /v1/events/123` |
-| `POST` | Create, or trigger an action | **No** (unless you add a key) | `POST /v1/bookings` |
-| `PUT` | Replace a resource completely | Yes | `PUT /v1/users/me/settings` |
-| `PATCH` | Partial update | Usually | `PATCH /v1/posts/42` |
-| `DELETE` | Remove | Yes | `DELETE /v1/posts/42` |
+**Audiences:** **public** APIs (third parties, strict compatibility, great docs), **partner** APIs (contracts, SLAs), **internal** APIs (faster evolution, but still versioned), and **client/BFF** APIs (shaped for a specific app).
 
-Use plural nouns and nest resources only one level deep: `/v1/events/123/tickets` is fine; `/v1/venues/1/events/2/sections/3/seats` is too much. When an action doesn't fit neatly into CRUD, a sub-resource like `POST /v1/rides/123/cancel` is acceptable and clear.
+## 2. Resource modeling
 
-**Status codes worth using:** `200` OK, `201` Created, `204` No Content, `400` bad input, `401` not authenticated, `403` not allowed, `404` not found, `409` conflict (for example, a seat already taken), `429` rate limited, `5xx` server errors.
-
-## An interview-ready example
-
-For a ticket booking system:
+### Nouns, collections and hierarchy
 
 ```http
-GET  /v1/events?city=seattle&cursor=abc       → 200 { "events": [...], "nextCursor": "def" }
-GET  /v1/events/{eventId}                      → 200 { "event": {...}, "venue": {...} }
-POST /v1/bookings                              → 201 { "bookingId": "...", "status": "reserved", "expiresAt": "..." }
-     Idempotency-Key: 7f3c...
-     { "eventId": "...", "seatIds": ["A12", "A13"] }
-POST /v1/bookings/{bookingId}/confirm          → 200 { "status": "confirmed" }
+GET    /v1/events                      # collection
+POST   /v1/events                      # create in collection
+GET    /v1/events/{eventId}            # single resource
+PATCH  /v1/events/{eventId}            # partial update
+DELETE /v1/events/{eventId}
+GET    /v1/events/{eventId}/sections   # sub-collection (one level of nesting)
 ```
 
-Notice what's **not** in the booking body: a `userId`. The server reads it from the authenticated session or JWT. Accepting a user ID from the client lets anyone act as anyone else.
+- Plural nouns; IDs in the path; **at most one level** of nesting. For anything deeper, give the child its own top-level route (`/v1/sections/{sectionId}`).
+- Consistent casing: `kebab-case` paths, `camelCase` (or `snake_case`) JSON fields. Pick one and never mix.
 
-## Pagination
+### Actions and state machines
 
-| Style | How | Pros | Cons |
+Not everything is CRUD. When a resource has a lifecycle, expose **transitions** explicitly:
+
+```http
+POST /v1/bookings/{id}/confirm
+POST /v1/bookings/{id}/cancel
+POST /v1/rides/{id}/accept
+```
+
+Document the state machine (`reserved → confirmed → cancelled`, `reserved → expired`) and return `409 Conflict` for an illegal transition (e.g. confirming an expired booking).
+
+### Designing for the client
+
+- Return what the screen needs in **one** call where you can: embed small related objects, or support `?expand=venue,performer`.
+- Support **partial responses** (`?fields=id,name,startTime`) for bandwidth-sensitive mobile clients.
+- A **Backend-for-Frontend (BFF)** per client type (web, iOS, Android) aggregates internal services and shapes responses, keeping the core APIs generic.
+
+## 3. HTTP semantics that matter
+
+### Methods
+
+| Method | Safe (no side effects) | Idempotent | Typical use |
 |---|---|---|---|
-| **Offset** | `?limit=20&offset=40` | Simple; can jump to any page | Slow at large offsets; items shift when new data arrives |
-| **Cursor** | `?limit=20&cursor=eyJpZCI6...` | Stable and fast at any depth | No "jump to page 37" |
+| `GET`, `HEAD` | ✅ | ✅ | Read |
+| `PUT` | ❌ | ✅ | Create-or-replace at a known URI |
+| `DELETE` | ❌ | ✅ | Remove (repeat calls: `204` or `404`, same end state) |
+| `PATCH` | ❌ | Not guaranteed | Partial update (JSON Merge Patch or JSON Patch) |
+| `POST` | ❌ | ❌ (unless you add idempotency keys) | Create in a collection, trigger actions |
 
-Use **cursor pagination** for feeds, timelines, chat history and search results. The cursor is usually an encoded "last seen" sort key (for example `created_at` + `id`), which maps directly to an indexed query: `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC LIMIT 20`.
+**Idempotent** means repeating the request leaves the server in the same state, which is what makes retries safe.
 
-## Idempotency
+### Status codes worth using precisely
 
-Networks fail **after** the server has done the work but **before** the client hears back. The client retries, and without protection you charge the card twice.
+| Code | Meaning | Example |
+|---|---|---|
+| `200` / `201` / `202` / `204` | OK / Created (+ `Location` header) / Accepted for async processing / No content | |
+| `304` | Not Modified (conditional GET with `ETag`) | Cache revalidation |
+| `400` | Malformed or invalid request | Missing field |
+| `401` | Not authenticated | Missing or expired token |
+| `403` | Authenticated but not allowed | Another user's resource |
+| `404` | Not found (also used to avoid leaking existence) | |
+| `409` | Conflicts with current state | Seat taken, illegal transition, idempotency key in flight |
+| `412` | Precondition failed | `If-Match` version mismatch |
+| `422` | Semantically invalid | Valid JSON, but a business rule fails |
+| `429` | Rate limited (+ `Retry-After`) | |
+| `500` / `502` / `503` / `504` | Server error / bad upstream / overloaded or maintenance / upstream timeout | |
 
-The fix: the client generates an **`Idempotency-Key`** (a UUID) for each logical operation. The server stores the key with the result, **in the same transaction** as the change. When a repeat key arrives, the server returns the stored result instead of doing the work again.
+### Headers you should mention
 
-## Versioning and evolution
+`Authorization`, `Idempotency-Key`, `ETag` / `If-None-Match` / `If-Match`, `Cache-Control`, `Location`, `Retry-After`, rate-limit headers, `Content-Type` / `Accept`, and a **request ID** (`X-Request-Id` or W3C `traceparent`) echoed back for debugging.
 
-- Put the version in the path (`/v1/...`) or a header. The path is simpler to explain.
-- Make **additive** changes (new optional fields) without a new version. Clients should ignore fields they don't recognise.
-- Remove or rename fields only in a new version, and give clients a deprecation window.
+## 4. Payload conventions
 
-## Security and limits
+- **Errors:** one consistent shape. RFC 9457 *Problem Details* is a good standard:
 
-- **Authentication:** session cookies for web apps; OAuth 2.0 / OIDC with short-lived **JWT** access tokens for mobile and third-party clients.
-- **Authorisation:** check on every request that this user may access **this** resource.
-- **Rate limiting** per user or API key, returning `429` with a `Retry-After` header. See [the rate limiter problem](/learn/hld/rate-limiter/).
-- Validate input sizes so nobody can upload a 1 GB JSON body.
+```json
+{
+  "type": "https://api.example.com/errors/seat-unavailable",
+  "title": "Seat unavailable",
+  "status": 409,
+  "detail": "Seat A12 was reserved by another customer.",
+  "instance": "/v1/bookings",
+  "requestId": "req_8f2c..."
+}
+```
 
-## REST vs. gRPC vs. GraphQL
+- **Timestamps:** ISO 8601 in UTC (`2026-11-29T18:30:00Z`); never ambiguous local times.
+- **Money:** integer **minor units** plus currency (`{ "amount": 1999, "currency": "USD" }`), never floats.
+- **IDs:** strings (opaque, prefixed like `evt_…` for readability); never expose sequential database IDs if enumeration is a risk.
+- **Enums:** document that new values may be added; clients must handle unknown values.
+- **Nulls vs. missing:** define the semantics, especially for `PATCH` (does `null` mean "clear" or "unchanged"?).
+- **Don't wrap everything** in deep envelopes; a top-level object with the resource (and a `nextCursor` for lists) is enough.
 
-| | REST | gRPC | GraphQL |
+## 5. Pagination, filtering and sorting
+
+### Offset vs. cursor (keyset)
+
+| | Offset (`?limit=20&offset=40`) | Cursor / keyset (`?limit=20&cursor=…`) |
+|---|---|---|
+| Query | `ORDER BY created_at DESC LIMIT 20 OFFSET 40` | `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT 20` |
+| Deep pages | **Slow**: the DB reads and discards all skipped rows | Constant time: index seek |
+| Inserts during paging | Items shift, so you get duplicates or gaps | Stable |
+| Jump to page N | ✅ | ❌ |
+| Use for | Small admin tables | Feeds, timelines, chat, search results, any large list |
+
+**Implementation details:**
+- The cursor encodes the **last item's sort key** (plus a unique tiebreaker such as `id`), base64-encoded so clients treat it as opaque. You can sign it to prevent tampering.
+- The sort order must match an **index** (`(user_id, created_at DESC, id DESC)`).
+- Avoid exact **total counts** on huge sets (`COUNT(*)` is expensive). Return `hasMore`, or an estimate.
+
+```json
+{ "items": [ ... ], "nextCursor": "eyJjIjoiMjAyNi0xMS0yOVQxODozMDowMFoiLCJpIjoiZXZ0XzlmMiJ9", "hasMore": true }
+```
+
+### Filtering and sorting
+
+- Allow-list filter fields and sort fields that are **backed by indexes**; reject the rest rather than letting clients trigger full scans.
+- Simple filters as query parameters (`?status=active&city=seattle`); for complex search, a dedicated `POST /v1/events:search` with a JSON body, served by a search index.
+
+## 6. Idempotency in depth
+
+Networks fail **after** the server commits but **before** the client gets the response. The client retries. Without protection, you double-charge or double-book.
+
+**Idempotency keys (the Stripe-popularised pattern):**
+1. The client generates a unique `Idempotency-Key` (UUID) per **logical operation** and reuses it on retries.
+2. The server stores `(key, user, request fingerprint, status, response)`.
+3. **First request:** insert the key as `in_progress`, do the work, store the response **in the same transaction** as the business change where possible.
+4. **Repeat with the same key and the same body:** return the stored response.
+5. **Repeat while the first is still in progress:** `409` (try again shortly).
+6. **Same key, different body:** `422`. The client is reusing keys incorrectly.
+7. Expire keys after a window (e.g. 24 hours).
+
+```sql
+CREATE TABLE idempotency_keys (
+  user_id      BIGINT NOT NULL,
+  key          TEXT   NOT NULL,
+  request_hash TEXT   NOT NULL,
+  status       TEXT   NOT NULL,          -- in_progress | completed
+  response     JSONB,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, key)
+);
+```
+
+Natural idempotency is even better when you have it: `PUT /v1/users/me/avatar` is idempotent by design; "create order from cart `{cartId}`" can be unique per cart.
+
+## 7. Concurrency control: lost updates
+
+Two admins edit the same event at once; the second save silently overwrites the first. Use **optimistic concurrency** with HTTP preconditions:
+
+```http
+GET /v1/events/42            → 200, ETag: "v7"
+PATCH /v1/events/42
+If-Match: "v7"               → 200, ETag: "v8"     (if still v7)
+                             → 412 Precondition Failed (if someone else saved v8 first)
+```
+
+The ETag maps to a row `version` column; the update is `UPDATE … WHERE id = 42 AND version = 7`.
+
+## 8. Long-running operations, async APIs and webhooks
+
+### 202 + operation resource
+
+```http
+POST /v1/exports          → 202 Accepted
+                            Location: /v1/operations/op_123
+GET  /v1/operations/op_123 → 200 { "status": "running", "progress": 0.4 }
+                           → 200 { "status": "succeeded", "result": { "url": "..." } }
+```
+
+Clients poll with backoff, or subscribe via SSE or webhooks. See [managing long-running tasks](/learn/hld/long-running-tasks/).
+
+### Webhooks (server-to-server notifications)
+
+- **Sign** every payload (HMAC with a shared secret, plus a timestamp to prevent replays); receivers verify the signature.
+- **Retry** with exponential backoff for hours or days, and expose a dashboard of failures and manual replays.
+- Deliver **at least once**, so receivers must be idempotent (dedupe on the event ID).
+- **Don't promise ordering**; include a sequence number or `updatedAt`, and let receivers fetch the latest state ("thin" events that say *what changed*, followed by a GET, avoid stale payloads).
+
+### Batch endpoints
+
+For bulk operations, accept arrays and return **per-item results** (`200` with each item's status, or `207 Multi-Status`). Define clearly whether the batch is atomic (all or nothing) or best-effort.
+
+## 9. Versioning and evolution
+
+### Compatible vs. breaking changes
+
+| Safe (non-breaking) | Breaking |
+|---|---|
+| Add an endpoint | Remove or rename an endpoint or field |
+| Add an **optional** request field | Add a **required** request field |
+| Add a response field | Change a field's type or meaning |
+| Add an enum value (if clients were told to expect new values) | Change default behaviour, error codes or pagination |
+| Relax validation | Tighten validation |
+
+Clients should be **tolerant readers**: ignore unknown fields and handle unknown enum values.
+
+### Strategies
+
+| Strategy | Example | Notes |
+|---|---|---|
+| URI major version | `/v1/…`, `/v2/…` | Most visible and simplest; the default in interviews |
+| Header / media type | `Accept: application/vnd.example.v2+json` | Cleaner URLs, harder to test in a browser |
+| Date-based versions | `API-Version: 2026-11-01` | Each account pins a version; the server transforms old shapes (Stripe's approach) |
+
+**Deprecation:** announce early, add `Deprecation` and `Sunset` headers, monitor usage per client, contact heavy users, then remove.
+
+## 10. Authentication and authorization
+
+### Authentication options
+
+| Mechanism | Use for | Notes |
+|---|---|---|
+| **Session cookie** | First-party web apps | `HttpOnly`, `Secure`, `SameSite`; protect against CSRF |
+| **OAuth 2.0 + OIDC** | Mobile apps, SPAs, third-party access, SSO | Authorization Code flow with **PKCE** for public clients; Client Credentials for machine-to-machine |
+| **JWT access tokens** | Stateless verification at gateways and services | Short-lived (minutes), plus refresh tokens. Hard to revoke before expiry |
+| **Opaque tokens** | When instant revocation matters | Introspection call or cache lookup per request |
+| **API keys** | Server-to-server integrations, developer APIs | Identify the caller; scope them, rotate them, never put them in client apps |
+| **mTLS** | Service-to-service | Identity from certificates, often via a service mesh |
+
+**Never take user identity from the request body.** Derive it from the verified token or session.
+
+### Authorization
+
+- **Object-level checks on every request:** `GET /v1/orders/123` must verify that order 123 belongs to (or is shared with) the caller. Missing this is **Broken Object Level Authorization (BOLA)**, #1 in the OWASP API Security Top 10.
+- **Function-level checks:** admin endpoints require admin roles.
+- **Models:** RBAC (roles), ABAC (attribute rules), **ReBAC** (relationship-based, like Google Zanzibar, used for sharing and collaboration permissions).
+- Return `404` instead of `403` when revealing existence is itself a leak.
+
+## 11. Rate limiting and quotas
+
+- Limit per **API key / user / IP**, with tiers by plan.
+- Return `429` with `Retry-After` and headers telling clients their remaining quota (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, or the common `X-RateLimit-*` variants).
+- Separate **burst** limits (per second) from **quota** limits (per day or month).
+- Enforce at the gateway, backed by a shared store (Redis token buckets). See [the rate limiter problem](/learn/hld/rate-limiter/).
+
+## 12. REST vs. gRPC vs. GraphQL (and events)
+
+| | REST / JSON | gRPC | GraphQL |
 |---|---|---|---|
-| Best for | Public and client APIs | Internal microservices | Many clients with varied data needs |
-| Format | JSON | Protobuf (binary) | JSON |
-| Strengths | Simple, cacheable, universal | Fast, typed, streaming | Fetch exactly what you need in one call |
-| Weaknesses | Over- or under-fetching | Not browser-native | Caching is harder; expensive queries need limits |
+| Contract | OpenAPI (optional) | **Protobuf** (required, code-generated) | Schema (required, typed) |
+| Transport | HTTP/1.1 or 2 | HTTP/2 | HTTP (usually POST) |
+| Strengths | Universal, cacheable via HTTP, easy to debug | Fast binary encoding, streaming (server, client, bidirectional), **deadlines**, generated clients | Clients fetch exactly what they need in one round trip; strongly typed; great for varied UIs |
+| Weaknesses | Over- or under-fetching; versioning discipline needed | Not browser-native (needs gRPC-Web); harder to inspect | HTTP caching is harder; **N+1 resolver** problems; expensive queries need limits |
+| Best for | Public APIs, client APIs, simple services | Internal service-to-service calls, streaming | BFF layer for many clients and teams; aggregating microservices |
 
-<Callout type="interview">
-In most interviews, use REST for the client-facing API and say "internal calls could use gRPC for lower latency". Only bring up GraphQL if the problem is clearly about many clients that need very different data from the same backend.
-</Callout>
+**GraphQL production essentials:** batch resolver data loading (the DataLoader pattern) to avoid N+1 queries; **query depth and complexity limits**; **persisted queries** (only pre-registered queries allowed in production, which helps caching and security); federation to compose subgraphs across teams.
+
+**gRPC evolution rules:** never reuse or renumber Protobuf field numbers; add fields as optional; mark removed fields `reserved`.
+
+**Event-driven APIs:** for asynchronous integrations, publish domain events (via Kafka or webhooks) with versioned schemas (a schema registry with compatibility checks; AsyncAPI for documentation).
+
+## 13. Gateways, documentation and developer experience
+
+- An **API gateway** centralises TLS, authentication, rate limiting, routing, request validation, and logging and metrics. See [API gateways & load balancers](/learn/hld/api-gateway/).
+- **OpenAPI** specs generate documentation, SDKs, mock servers and contract tests. Treat the spec as the source of truth.
+- Provide **sandbox environments**, test API keys, idempotent examples, and changelogs.
+
+## 14. The interview playbook
+
+1. **One endpoint per functional requirement**, in REST, with the request and response shape sketched.
+2. **Identity from the token**, not the body.
+3. **Pagination:** cursor-based for any growing list.
+4. **Idempotency keys** on create/pay/book endpoints.
+5. **Async work:** `202` + status resource, or push/webhook.
+6. Mention **versioning (`/v1`)**, **rate limits**, and **gRPC internally** in one sentence each.
+
+```http
+POST /v1/bookings                         Idempotency-Key: ...   → 201 { bookingId, status: "reserved", expiresAt }
+POST /v1/bookings/{id}/confirm                                   → 200 { status: "confirmed" }  | 409 if expired
+GET  /v1/users/me/bookings?cursor=...                            → 200 { items, nextCursor }
+GET  /v1/events/{id}                       If-None-Match: "v3"   → 304 | 200 + ETag
+```
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Clean REST endpoints, status codes, auth from the token, pagination |
+| Senior | Idempotency design, optimistic concurrency, async patterns, versioning and evolution, BOLA awareness |
+| Staff+ | Protocol choice across an organisation (REST/gRPC/GraphQL/events), gateway and BFF architecture, deprecation and compatibility strategy, webhook reliability |
 
 <Quiz questions={[
-  { q: "Where should the server get the current user's ID when creating a booking?", options: ["The JSON body", "A query parameter", "The authenticated session or token", "The Referer header"], answer: 2, explanation: "Client-supplied user IDs can be forged; identity must come from authentication." },
-  { q: "Which pagination style fits an infinite-scroll feed where new posts keep arriving?", options: ["Offset/limit", "Cursor-based", "Page numbers", "No pagination"], answer: 1, explanation: "Cursors stay stable when new items are inserted, and stay fast at any depth." },
-  { q: "A payment POST times out, and the client retries. What prevents a double charge?", options: ["Using PUT instead of POST", "An idempotency key stored with the result", "A longer timeout", "HTTP/2"], answer: 1, explanation: "The server recognises the repeated key and returns the original result instead of charging again." },
-  { q: "Which status code fits 'that seat was just taken by someone else'?", options: ["200", "404", "409", "500"], answer: 2, explanation: "409 Conflict means the request conflicts with the current state of the resource." }
+  { q: "Why does offset pagination get slow on deep pages?", options: ["Offsets are strings", "The database must read and discard every skipped row before returning the page", "It can't use LIMIT", "It needs GraphQL"], answer: 1, explanation: "OFFSET 1,000,000 reads a million rows just to skip them; keyset pagination seeks directly." },
+  { q: "A client retries a POST /payments with the same Idempotency-Key but a different amount. Best response?", options: ["Process it as new", "Return the original response", "422: key reused with a different request", "500"], answer: 2, explanation: "Fingerprinting the request detects key misuse, which shouldn't silently succeed or replay a different operation." },
+  { q: "Two admins edit the same record. Which mechanism prevents silent overwrites?", options: ["Cursor pagination", "ETag + If-Match with a 412 on version mismatch", "Rate limiting", "HTTP/2"], answer: 1, explanation: "Optimistic concurrency rejects writes based on a stale version." },
+  { q: "What is BOLA, the top OWASP API risk?", options: ["Weak TLS", "Not checking that the caller may access the specific object ID requested", "Missing rate limits", "Using JWTs"], answer: 1, explanation: "Broken Object Level Authorization: changing an ID in the URL exposes someone else's data." },
+  { q: "Which change is breaking for existing clients?", options: ["Adding a response field", "Adding an optional request field", "Making a previously optional request field required", "Adding a new endpoint"], answer: 2, explanation: "Existing clients don't send the new required field, so their requests start failing." },
+  { q: "A GraphQL API is slow because listing 50 posts triggers 50 author queries. What's the standard fix?", options: ["Switch to REST", "Batch resolver loads (the DataLoader pattern)", "Increase timeouts", "Add more GraphQL servers"], answer: 1, explanation: "Batching collects the 50 author IDs into one query: the N+1 fix." },
+  { q: "Best way to represent $19.99 in an API?", options: ["19.99 as a float", "\"19.99\" as a string", "{ amount: 1999, currency: \"USD\" }", "1999 with no currency"], answer: 2, explanation: "Integer minor units avoid floating-point errors; currency removes ambiguity." }
 ]} />
 
 ## Related
 
-- [Networking essentials](/learn/hld/networking-essentials/) · [Data modeling](/learn/hld/data-modeling/)
+- [Networking essentials](/learn/hld/networking-essentials/) · [Data modeling](/learn/hld/data-modeling/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Dealing with contention](/learn/hld/dealing-with-contention/)
+
+## Further reading
+
+- [Google API Design Guide](https://cloud.google.com/apis/design) and [AIPs](https://google.aip.dev/)
+- [Microsoft REST API Guidelines](https://github.com/microsoft/api-guidelines)
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
+- Stripe Engineering, *Designing robust and predictable APIs with idempotency*
+- [OWASP API Security Top 10](https://owasp.org/API-Security/)
