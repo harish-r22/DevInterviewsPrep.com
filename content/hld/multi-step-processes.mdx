@@ -1,100 +1,295 @@
 ---
 title: Multi-step processes
-description: Coordinating workflows that span several services, such as orders, bookings and payments, so they finish correctly even when steps fail.
+description: An architect-level guide to workflows that span services, covering failure modes, 2PC and TCC, saga design (pivots, compensations, isolation countermeasures), orchestration vs. choreography, durable execution engines, the outbox and inbox patterns, unknown outcomes, timers and human steps, and operating workflows.
 track: hld
 type: concept
 difficulty: hard
-tags: [sagas, workflows, distributed-transactions, reliability]
+tags: [sagas, workflows, distributed-transactions, outbox, temporal, reliability]
 order: 24
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- When one business action touches several services (reserve inventory → charge card → create shipment), you can't wrap it in one database transaction.
-- **Two-phase commit** gives atomicity but blocks on failures and couples services, so it's rarely used across microservices.
-- **Sagas** run a sequence of local transactions, each with a **compensating action** (refund, release) that undoes it if a later step fails.
-- Run sagas with an **orchestrator**, ideally a **durable workflow engine** (Temporal, AWS Step Functions), and make every step **idempotent**.
-- Use the **transactional outbox** so "update the database" and "publish an event" never get out of sync.
+- When one business action spans several services or external systems, **partial failure is the default**. Design so every workflow ends in a **defined** state: completed, or cleanly compensated.
+- Prefer **co-locating** data so one local transaction suffices. Otherwise choose: **2PC** (atomic but blocking and coupled), **TCC** (reserve → confirm / cancel), or **sagas** (local steps + compensations).
+- Order saga steps around the **pivot** (the point of no return): compensatable steps before it, retriable steps after it.
+- Run anything non-trivial on a **durable execution engine** (Temporal, Step Functions) or a carefully built state machine: persisted progress, retries, timers, idempotent steps.
+- Never dual-write: use the **transactional outbox** to publish and the **inbox / idempotent consumer** to receive. Treat timeouts as **unknown outcomes** and reconcile.
 </TLDR>
 
-## When this pattern applies
+## 1. Why multi-step is hard
 
-E-commerce checkout, ride booking (match driver → confirm → charge), travel booking (flight + hotel + car), user onboarding (create account → provision resources → send email), and payment payouts: anything with several steps where **partial completion is a bug**.
+A checkout touches inventory, payments, orders, shipping and notifications, each with its own database. Failures can happen **between any two steps**:
 
-## Why not one big transaction?
+| Failure | Example | Danger |
+|---|---|---|
+| Crash mid-workflow | Payment captured, then the service crashes before creating the order | Money taken, nothing delivered |
+| **Unknown outcome** | The payment call times out: did it charge? | Retrying might double-charge; not retrying might lose the sale |
+| Duplicate execution | A retried message re-runs "ship order" | Two shipments |
+| Out-of-order events | "Order cancelled" processed before "order created" | Ghost orders |
+| Downstream outage | Shipping provider down for an hour | Workflow must wait, not fail |
+| Concurrent workflows | Two checkouts both reserve the last unit | Oversell (see [contention](/learn/hld/dealing-with-contention/)) |
 
-Each service owns its own database. A distributed transaction (**two-phase commit**) needs a coordinator to ask every participant to *prepare* and then *commit*. If the coordinator dies mid-way, participants are left holding locks, unsure what to do. It also ties the availability of every service together. For a handful of internal databases it can work; across independently deployed services it's usually avoided.
+The goal isn't "never fail"; it's **every failure leads to a known, recoverable state**.
 
-## Sagas
+## 2. Your options, from strongest to most flexible
 
-A saga is a sequence of **local transactions**. If step N fails, run the **compensations** for steps N−1 … 1 in reverse order.
+### Option 0: avoid the distributed workflow
+
+If the data touched together can live in **one database** (same service, same shard), use a local ACID transaction. Revisit service boundaries before building sagas for data that's always written together.
+
+### Two-phase commit (2PC / XA)
+
+```mermaid
+sequenceDiagram
+  participant C as Coordinator
+  participant A as Inventory DB
+  participant B as Payments DB
+  C->>A: PREPARE (lock, promise to commit)
+  C->>B: PREPARE
+  A-->>C: yes
+  B-->>C: yes
+  C->>A: COMMIT
+  C->>B: COMMIT
+```
+
+- ✅ Atomic: all commit or all abort.
+- ❌ **Blocking:** if the coordinator dies after PREPARE, participants hold locks **in doubt** until it recovers.
+- ❌ Every participant must support it, be available at the same time, and hold locks across network round trips, which couples availability and latency.
+- Where it fits: a few databases inside one trusted platform, or distributed SQL engines that run consensus-backed commits internally. It's rarely used across independently owned microservices or third-party APIs (Stripe doesn't take part in your 2PC).
+
+### TCC: Try, Confirm, Cancel
+
+Each participant exposes three operations:
+- **Try:** reserve resources (hold seats, place a payment authorisation, reserve stock).
+- **Confirm:** make the reservation permanent.
+- **Cancel:** release it.
+
+It's essentially 2PC at the **business** level with explicit reservations that **expire** on their own, so nothing blocks forever. It works well for inventory, bookings and payments, which naturally support holds.
+
+### Sagas
+
+A saga is a sequence of **local transactions**; each step has a **compensating transaction** that semantically undoes it. If step *n* fails, run the compensations for steps *n−1 … 1*.
+
+| Step | Action | Compensation | Type |
+|---|---|---|---|
+| 1 | Create order (`pending`) | Mark order `cancelled` | Compensatable |
+| 2 | Reserve inventory | Release inventory | Compensatable |
+| 3 | Authorise payment | Void authorisation | Compensatable |
+| 4 | **Capture payment** | Refund (costly, visible) | **Pivot** |
+| 5 | Create shipment | — (retry until it succeeds) | Retriable |
+| 6 | Send confirmation email | — (retry; dedupe) | Retriable |
+
+### Saga design principles
+
+- **Order steps around the pivot.** Put everything that might fail **before** the point of no return, and make everything after it **retriable until success**, so you never need to undo the pivot.
+- **Prefer reservations** (holds, authorisations) before the pivot, so compensations are cheap releases rather than visible refunds.
+- **Compensations must be idempotent and retriable**, and must always succeed eventually (a compensation that fails needs alerting and manual tooling).
+- **Compensations are semantic**, not rollbacks: a refund is a new transaction, and a sent email can only be followed by an apology.
+
+### Sagas lack isolation, so add countermeasures
+
+Other transactions can see a saga's intermediate states (stock reserved, order pending). Mitigations:
+- **Semantic locks:** explicit `pending` / `reserved` states that other operations respect (don't ship a `pending` order).
+- **Commutative updates:** design updates that can apply in any order (increments rather than overwrites).
+- **Re-read and verify** before committing a later step (is the price still valid?).
+- **Version checks** to detect concurrent modification.
+
+## 3. Orchestration vs. choreography
 
 ```mermaid
 flowchart LR
-  A[Reserve stock] --> B[Charge payment] --> C[Create shipment] --> D[Done]
-  C -. fails .-> CB[Refund payment] --> CA[Release stock]
+  subgraph Orchestration
+    O[Checkout orchestrator] --> I1[Inventory]
+    O --> P1[Payments]
+    O --> S1[Shipping]
+  end
+  subgraph Choreography
+    I2[Inventory] -- StockReserved --> P2[Payments]
+    P2 -- PaymentCaptured --> S2[Shipping]
+    S2 -- ShipmentFailed --> P2
+  end
 ```
-
-| Step | Action | Compensation |
-|---|---|---|
-| 1 | Reserve inventory | Release inventory |
-| 2 | Charge card | Refund card |
-| 3 | Create shipment | Cancel shipment |
-
-**Important properties:**
-- Compensations are **semantic undos**, not rollbacks. A refund is a new transaction; the charge still happened.
-- Between steps, the system is **temporarily inconsistent** (stock reserved, not yet paid). Make that state visible, for example `status = 'pending_payment'`.
-- Order steps so the hardest-to-undo step goes **last** (send the confirmation email after payment succeeds, not before).
-
-## Orchestration vs. choreography
 
 | | Orchestration | Choreography |
 |---|---|---|
-| How | A central coordinator tells each service what to do next | Each service reacts to events and emits its own |
-| Pros | The flow lives in one place; easy to see, change and debug | Loose coupling; no central component |
-| Cons | The orchestrator is an extra component (but can be durable) | The flow is spread across services; hard to trace; cyclic event chains |
-| Use when | More than 2–3 steps, or the flow will change often | Simple, stable flows with few steps |
+| Control | A central coordinator calls each step and decides what's next | Services react to each other's events |
+| Visibility | The whole flow is in one place; easy to see where each instance is | Spread across services; needs tracing to reconstruct |
+| Change | Edit one workflow definition | Change several services' event handlers |
+| Coupling | Orchestrator knows every participant | Loose, but implicit event dependencies |
+| Failure handling | Centralised compensation logic | Each service must know how to react to failure events |
+| Best for | Business-critical flows with more than 2–3 steps, frequent changes, timers | Simple, stable reactions ("when an order ships, send an email") |
 
-<Callout type="interview">
-For anything beyond a couple of steps, say: "I'll use an **orchestrated saga** on a durable workflow engine like **Temporal**. It persists each step's progress, retries failures with backoff, and resumes after crashes, so I don't have to build that state machine myself."
-</Callout>
+Most large systems use **orchestration for core business workflows** and **choreography for loosely related side effects** (analytics, notifications).
 
-## Durable execution (workflow engines)
+## 4. Durable execution engines
 
-A workflow engine (Temporal, AWS Step Functions, Azure Durable Functions) stores the **state of every running workflow**. If a worker crashes mid-workflow, another worker picks it up from the last completed step. You get:
+Writing a reliable orchestrator by hand means persisting state after every step, retrying with backoff, handling timers that survive restarts, and resuming after crashes. **Durable execution** platforms provide exactly that.
 
-- Automatic **retries** with backoff for each step.
-- **Timers** ("cancel if not paid within 15 minutes") that survive restarts.
-- Visibility into every in-flight workflow.
+| Platform | Model | Notes |
+|---|---|---|
+| **Temporal** (and Cadence, which it was forked from, originally built at Uber) | Workflows written as ordinary code; every step's result is recorded in an **event history**; on a crash, the workflow **replays** its history to rebuild state and continues | Workflow code must be **deterministic** (no random, no direct I/O; I/O goes in **activities**). Signals, queries, durable timers lasting days |
+| **AWS Step Functions** | State machines defined in JSON/YAML (Amazon States Language) | Standard workflows (long-running, exactly-once step transitions) vs. Express (high-volume, short) |
+| **Azure Durable Functions**, **Restate**, **DBOS**, **Inngest** | Code-first durable functions | Varying hosting models |
+| **Airflow / Dagster / Prefect** | Batch DAG schedulers | For data pipelines, **not** per-request business transactions |
 
-The catch: steps must be **idempotent**, because a step may run more than once after a crash.
+```python
+# Temporal-style workflow (pseudo-Python): reads like normal code, but survives crashes
+@workflow.defn
+class CheckoutWorkflow:
+    @workflow.run
+    async def run(self, order):
+        await activity(reserve_inventory, order, retry=Retry(max_attempts=5))
+        try:
+            auth = await activity(authorize_payment, order, retry=Retry(max_attempts=3))
+        except PaymentDeclined:
+            await activity(release_inventory, order)          # compensation
+            await activity(mark_order_failed, order)
+            return "payment_declined"
+        await activity(capture_payment, auth)                  # pivot
+        await activity(create_shipment, order, retry=Retry(forever=True))
+        await activity(send_confirmation, order, retry=Retry(forever=True))
+        return "completed"
+```
 
-## The transactional outbox
+### Building it yourself (when a platform isn't an option)
 
-A classic bug: the service commits an order to its database, then crashes before publishing the `OrderCreated` event. Downstream services never hear about it.
+A **workflow table** plus pollers:
 
-**Fix:** write the event to an **outbox table in the same transaction** as the business change. A separate relay (a poller or [change data capture](/learn/hld/change-data-capture/)) publishes outbox rows to Kafka and marks them as sent.
+```sql
+CREATE TABLE workflows (
+  id           UUID PRIMARY KEY,
+  type         TEXT NOT NULL,
+  state        TEXT NOT NULL,         -- e.g. RESERVING, AUTHORIZING, CAPTURING, SHIPPING, DONE, COMPENSATING, FAILED
+  data         JSONB NOT NULL,
+  attempts     INT  NOT NULL DEFAULT 0,
+  next_run_at  TIMESTAMPTZ NOT NULL,
+  lease_until  TIMESTAMPTZ,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Workers claim due work without blocking each other:
+-- SELECT ... WHERE next_run_at <= now() AND (lease_until IS NULL OR lease_until < now())
+-- ORDER BY next_run_at LIMIT 100 FOR UPDATE SKIP LOCKED;
+```
+
+Each worker executes **one step**, records the new state and the next run time in the same transaction, and releases the lease. Crashed workers' leases expire, and someone else resumes.
+
+## 5. Reliable messaging between steps
+
+### The dual-write problem
+
+```text
+BEGIN; INSERT order; COMMIT;     ✅
+publish("OrderCreated")          💥 crash → downstream never hears about the order
+```
+
+Or the reverse order: the event is published, then the database commit fails, and downstream acts on an order that doesn't exist.
+
+### Transactional outbox
+
+Write the event **in the same transaction** as the state change; publish it asynchronously.
+
+```mermaid
+flowchart LR
+  S[Order service] -- one transaction --> DB[(orders + outbox tables)]
+  DB -- poll or CDC --> R[Relay / Debezium]
+  R --> K[[Kafka]]
+  K --> C[Consumers]
+```
+
+- **Relay options:** a poller (`SELECT … FROM outbox WHERE sent = false ORDER BY id LIMIT 500`), or **CDC** on the outbox table (Debezium reads the WAL/binlog), which has lower latency and no polling load.
+- Delivery is **at least once** (the relay can crash after publishing but before marking the row sent).
+
+### Inbox / idempotent consumer
+
+Consumers record processed message IDs **in the same transaction** as their own state change:
 
 ```sql
 BEGIN;
-  INSERT INTO orders (...) VALUES (...);
-  INSERT INTO outbox (event_type, payload) VALUES ('OrderCreated', '{...}');
+INSERT INTO processed_messages (message_id) VALUES (:id);   -- PK violation → duplicate, skip
+UPDATE inventory SET reserved = reserved + :qty WHERE sku = :sku;
 COMMIT;
 ```
 
-Delivery is then **at least once**, so consumers must deduplicate by event ID.
+Outbox + inbox give **effectively-once** processing on top of at-least-once delivery.
 
-## Idempotency everywhere
+**Ordering:** key messages by the aggregate (order ID) so events for one order stay in one partition and arrive in order. Consumers should also tolerate stale or out-of-order events (check versions, ignore events older than the current state).
 
-Retries are unavoidable in distributed workflows. Every step should accept an **idempotency key** (for example `order_id + step`) and return the previous result if it has already run. Payment providers support this natively; build it into your own services too.
+## 6. Unknown outcomes, idempotency and reconciliation
+
+A timeout means **"I don't know"**, not "it failed".
+
+1. **Every step gets an idempotency key** (e.g. `workflow_id:step_name`), passed to downstream services and external providers (payment providers accept idempotency keys natively).
+2. **On timeout, retry with the same key.** The provider either performs the operation once or returns the original result.
+3. If retrying isn't possible, **query status** (`GET /payments?idempotency_key=…`) before deciding.
+4. **Reconcile periodically:** compare your records with the provider's (payments settled vs. orders), and with downstream services (orders vs. shipments). Alert on and repair drift. Reconciliation is the safety net that catches everything else.
+
+## 7. Timers, waiting and human steps
+
+Real workflows wait: "cancel if not paid in 15 minutes", "remind the driver after 2 minutes", "escalate to support if KYC review takes over 48 hours", "release the hold at event start".
+- **Durable timers** (workflow engines) survive restarts and deploys; in a hand-built system, store `next_run_at` and poll.
+- **Signals / external events:** the workflow waits for "payment webhook received" or "manager approved", with a timeout path.
+- **Escalation paths** for steps waiting on humans or partners: reminders, auto-cancel, manual queues.
+
+## 8. Operating workflows
+
+- **Per-instance visibility:** for any order, see which step it's on, attempts, last error, and full history.
+- **Stuck-workflow detection:** alert on instances in a non-terminal state longer than expected.
+- **Manual tools:** retry a step, skip it, force-compensate, edit data, with audit logs.
+- **Correlation IDs and tracing** across every step and message.
+- **Versioning in-flight workflows:** changing workflow logic while thousands of instances are mid-flight needs explicit versioning (Temporal's versioning/patching APIs; or "new instances use v2, old ones finish on v1").
+- **Metrics:** completion rate, compensation rate per step, duration percentiles, DLQ size.
+
+## 9. Worked example: ride booking
+
+1. **Request ride** → orchestrator creates `ride_request` (`searching`).
+2. **Match driver:** offer to the nearest driver with a 15 s durable timer; on timeout or decline, offer to the next driver (up to N attempts), else `no_drivers` and end.
+3. **Driver accepts** (signal) → conditional update assigning the driver only if still available ([contention](/learn/hld/dealing-with-contention/)).
+4. **Pre-authorise payment** for the estimated fare (idempotent). If declined → release the driver (compensation), notify the rider.
+5. **Trip in progress** → wait for a "trip completed" signal (hours, durably).
+6. **Capture final fare** (pivot) → retry until it succeeds; on persistent failure, move to a collections workflow.
+7. **Payout to driver, receipt email, rating prompt** → retriable, idempotent side effects.
+
+Every step is idempotent, the state is visible per ride, and the timers survive deploys.
+
+## 10. The interview playbook
+
+1. **List the steps** and mark which are compensatable, the pivot, and which are retriable.
+2. **Say why not 2PC** (different services and external providers; blocking).
+3. **Choose orchestration on a durable workflow engine** for the core flow; choreography for side effects.
+4. **Outbox + idempotent consumers** for every event; **idempotency keys** for every external call.
+5. **Cover timeouts, unknown outcomes and reconciliation.**
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Recognises that a single transaction isn't possible; proposes a saga with compensations |
+| Senior | Pivot ordering; orchestration vs. choreography; outbox/inbox; idempotency keys; timeouts |
+| Staff+ | Durable execution trade-offs; isolation countermeasures; unknown outcomes and reconciliation; versioning in-flight workflows; operational tooling |
+
+<Callout type="warning" title="Common mistakes">
+- Publishing events outside the database transaction (the dual-write problem).
+- Treating a timeout as a failure and retrying without an idempotency key.
+- Irreversible side effects (emails, shipping) **before** the payment that might fail.
+- Compensations that can themselves fail silently.
+- No way to see where a given order is stuck.
+</Callout>
 
 <Quiz questions={[
-  { q: "In a saga, what happens when step 3 of 4 fails?", options: ["The database rolls everything back automatically", "Compensating actions run for steps 2 and 1, in reverse order", "The saga retries forever", "Nothing: partial state is left"], answer: 1, explanation: "Sagas undo completed steps with explicit compensating transactions." },
-  { q: "What does the transactional outbox prevent?", options: ["Slow queries", "Committing a database change but failing to publish the matching event (or the reverse)", "Duplicate events entirely", "Network partitions"], answer: 1, explanation: "Writing the event in the same transaction ties the two together; a relay publishes it afterwards." },
-  { q: "Why must saga steps be idempotent?", options: ["To make them faster", "Because retries and crash recovery can run a step more than once", "Because sagas use UDP", "They don't need to be"], answer: 1, explanation: "At-least-once execution is the norm; idempotency makes repeats harmless." },
-  { q: "Which step should usually run last in a checkout saga?", options: ["Reserve inventory", "Charge payment", "Send the confirmation email", "Validate the cart"], answer: 2, explanation: "Put hard-to-undo, user-visible side effects last, after everything that might fail." }
+  { q: "Why is two-phase commit rarely used across independently owned microservices?", options: ["It's not atomic", "It blocks participants if the coordinator fails, couples their availability, and external providers don't support it", "It's too fast", "It requires NoSQL"], answer: 1, explanation: "2PC holds locks in doubt during coordinator failures and needs every participant to take part." },
+  { q: "In a saga, what is the 'pivot' step?", options: ["The first step", "The point of no return: steps before it are compensatable, steps after it must be retriable until success", "The compensation for payment", "The orchestrator"], answer: 1, explanation: "Ordering steps around the pivot avoids ever having to undo it." },
+  { q: "What problem does the transactional outbox solve?", options: ["Slow queries", "Committing a state change but failing to publish its event (or the reverse)", "Message ordering", "Consumer scaling"], answer: 1, explanation: "The event is written atomically with the state change and published by a relay." },
+  { q: "A payment API call times out. What's the right next move?", options: ["Assume it failed and charge again with a new request", "Retry with the same idempotency key (or query status), then reconcile", "Assume success", "Cancel the order immediately"], answer: 1, explanation: "A timeout is an unknown outcome; idempotent retries or a status check resolve it safely." },
+  { q: "Why must Temporal workflow code be deterministic?", options: ["For speed", "After a crash, the workflow is rebuilt by replaying its event history, which must produce the same decisions", "To avoid using activities", "Determinism is optional"], answer: 1, explanation: "Replay-based recovery requires that the same history leads to the same code path; I/O goes in activities." },
+  { q: "Which is a saga isolation countermeasure?", options: ["Global locks", "Semantic locks: explicit pending/reserved states other operations respect", "Disabling retries", "Using UDP"], answer: 1, explanation: "Since sagas expose intermediate states, explicit statuses prevent other operations from acting on them prematurely." }
 ]} />
 
 ## Related
 
-- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Managing long-running tasks](/learn/hld/long-running-tasks/)
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Kafka](/learn/hld/kafka/) · [Workflow engines (Temporal)](/learn/hld/workflow-engines/) · [Change data capture](/learn/hld/change-data-capture/)
+
+## Further reading
+
+- Garcia-Molina & Salem, *Sagas* (SIGMOD 1987)
+- Richardson, *Microservices Patterns*, chapter 4 (sagas) and [microservices.io: Saga](https://microservices.io/patterns/data/saga.html) / [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
+- [Temporal documentation](https://docs.temporal.io/) and [AWS Step Functions](https://docs.aws.amazon.com/step-functions/)
+- Kleppmann, *Designing Data-Intensive Applications*, chapters 9 and 12

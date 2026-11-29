@@ -1,30 +1,61 @@
 ---
 title: Handling large files
-description: Uploading, storing and serving images, video and large files with object storage, pre-signed URLs, chunked uploads and CDNs.
+description: An architect-level guide to uploading, storing, processing and serving large files, covering object storage fundamentals, pre-signed uploads, multipart and resumable transfers, completion and consistency, processing pipelines, video delivery, CDN and signed access, file sync with chunking and deduplication, security, and cost.
 track: hld
 type: concept
 difficulty: medium
-tags: [object-storage, s3, uploads, cdn]
+tags: [object-storage, s3, uploads, cdn, video, file-sync, deduplication]
 order: 25
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- **Never send large files through your application servers.** Clients upload directly to object storage (S3, GCS) using **pre-signed URLs**, and download through a **CDN**.
-- Store the **file** in object storage and its **metadata** (owner, size, status, storage key) in your database.
-- Use **multipart / resumable uploads** for large files: upload chunks in parallel, retry only the chunks that failed, and resume after a disconnect.
-- Process uploads **asynchronously**: an "upload complete" event triggers thumbnailing, transcoding or virus scanning.
+- **Bytes go to object storage, metadata goes to a database.** Never stream large files through your application servers.
+- Clients **upload directly** with **pre-signed URLs** (or POST policies that enforce size and type), using **multipart / resumable** uploads for large files, and download via a **CDN** with **signed URLs** for private content.
+- Drive everything after upload from **storage events** and a **metadata state machine** (`pending → uploaded → processing → ready / failed`), with idempotent processing workers.
+- File-sync systems split files into **content-addressed chunks**, which gives **deduplication and delta sync**.
+- Design for **security** (scan, validate, strip metadata, short-lived access) and **cost** (storage tiers, lifecycle rules, CDN egress).
 </TLDR>
 
-## When this pattern applies
+## 1. Requirements that shape the design
 
-Photo sharing, video platforms, file sync (Dropbox), document uploads, chat attachments, ML datasets: anything where a single object is more than a few MB.
+| Question | Why it matters |
+|---|---|
+| File sizes (median and max)? | Under 10 MB: a single upload. Over 100 MB: multipart. GB-scale video: resumable plus parallel processing |
+| Upload vs. download ratio? | Media platforms are download-heavy, so the CDN dominates cost and latency |
+| Client networks? | Mobile and flaky networks need resumable, chunked uploads |
+| Public, private or shared? | Decides CDN caching and signed access |
+| Processing? | Thumbnails, transcoding, OCR, scanning: async pipelines |
+| Retention and compliance? | Lifecycle tiers, legal holds, deletion guarantees |
 
-## Why not through your servers?
+## 2. Object storage fundamentals
 
-Proxying a 2 GB video through your API servers ties up threads and bandwidth for minutes, multiplies your network costs, and makes uploads fail whenever a server restarts. Object storage is built for exactly this: virtually unlimited capacity, very high durability (S3 is designed for eleven nines), and per-object scaling.
+Object stores (S3, GCS, Azure Blob, R2, MinIO) hold **objects** (bytes + metadata) under **keys** in **buckets**. The namespace is flat; slashes in keys are just characters.
 
-## Upload flow with pre-signed URLs
+| Property | What to know |
+|---|---|
+| **Durability** | Designed for extreme durability (S3 is designed for 99.999999999%) by storing data redundantly across devices and facilities |
+| **Consistency** | S3 provides strong read-after-write consistency for PUTs and DELETEs (since December 2020) |
+| **Size limits** (S3) | Up to 5 TB per object; a single PUT up to 5 GB; multipart parts 5 MB–5 GB, at most 10,000 parts |
+| **Throughput** | Scales per key prefix; spread hot keys across prefixes for extreme request rates |
+| **Cost dimensions** | Storage (GB-month), requests (PUT/GET per 1,000), **egress** (often the biggest), retrieval fees for cold tiers |
+| **Storage classes** | Standard → Infrequent Access → archive (Glacier-style), with lifecycle rules to move objects automatically |
+| **Versioning, object lock** | Protect against overwrites and deletes; WORM retention for compliance |
+
+**Key naming:** include a random or hashed component (`uploads/{userId}/{uuid}/original.jpg`), never trust user-supplied filenames as keys, and keep the original filename in metadata.
+
+## 3. Upload architecture
+
+### Proxying vs. direct upload
+
+| | Through your servers | Direct to storage (pre-signed) |
+|---|---|---|
+| Server load | Bandwidth, threads and memory tied up for the whole transfer | Only a tiny authorisation request |
+| Reliability | A server deploy kills in-flight uploads | Storage handles the transfer |
+| Cost | Double bandwidth (in, then out to storage) | Client → storage only |
+| Control | Full inspection inline | Validate before signing and after upload |
+
+### The pre-signed upload flow
 
 ```mermaid
 sequenceDiagram
@@ -32,65 +63,183 @@ sequenceDiagram
   participant API as Upload service
   participant DB as Metadata DB
   participant S3 as Object storage
-  participant Q as Events
-  C->>API: POST /uploads {filename, size, type}
-  API->>DB: insert file row (status=pending)
-  API-->>C: pre-signed PUT URL (expires in 15 min)
-  C->>S3: PUT file bytes directly
-  S3-->>Q: ObjectCreated event
-  Q->>API: mark status=uploaded, start processing
+  participant EV as Event queue
+  participant W as Processing workers
+  C->>API: POST /uploads {name, size, type, sha256}
+  API->>API: authz, quota, validate size/type
+  API->>DB: INSERT file (status=pending, key)
+  API-->>C: pre-signed URL(s) + uploadId (expires 15 min)
+  C->>S3: PUT bytes directly (or parts)
+  S3-->>EV: ObjectCreated(key)
+  EV->>W: process(key)
+  W->>S3: HEAD / GET: verify size, checksum, magic bytes
+  W->>DB: status=uploaded → processing → ready
+  C->>API: GET /files/{id} (or receives SSE/push when ready)
 ```
 
-- A **pre-signed URL** is a time-limited URL signed by your service that grants permission to upload (or download) **one specific object**. The bytes never touch your servers.
-- Validate size and content type **before** issuing the URL, and enforce them in the signature where the storage service supports it.
-- Don't trust the client to say "done": react to the storage service's **event notification**, or verify that the object exists.
+- **Pre-signed PUT URL:** grants a time-limited PUT to **one key**. It can bind headers like `Content-Type` (and on some providers `Content-Length`), but generally can't express a size *range*.
+- **Pre-signed POST policy** (S3 browser uploads): conditions such as `content-length-range` and an allowed `Content-Type` prefix are enforced by the storage service, which is better for untrusted browser clients.
+- Configure bucket **CORS** for browser uploads.
+- **Never trust the client's "done" message alone.** React to storage **event notifications**, and verify the object exists with the expected size and checksum.
 
-## Large files: multipart and resumable uploads
+## 4. Large files: multipart and resumable uploads
 
-For files over roughly 100 MB:
+```mermaid
+flowchart LR
+  I[Initiate multipart<br/>→ uploadId] --> P1[Part 1<br/>pre-signed PUT]
+  I --> P2[Part 2]
+  I --> P3[Part N]
+  P1 --> CM[Complete<br/>list of part ETags]
+  P2 --> CM
+  P3 --> CM
+  CM --> O[(Single object)]
+```
 
-1. The client asks the service to **start a multipart upload** and gets one pre-signed URL per chunk (5–100 MB each).
-2. The client uploads chunks **in parallel** and retries only the chunks that fail.
-3. The client (or service) calls **complete**, and storage assembles the object.
-4. If the connection drops, the client asks which parts are already uploaded and continues from there.
+1. **Initiate:** the server starts a multipart upload and returns an `uploadId`.
+2. **Upload parts:** the client gets a pre-signed URL per part (e.g. 8–64 MB each) and uploads **several in parallel**, which saturates bandwidth and spreads across connections.
+3. **Retry individually:** a failed part is retried alone; nothing else is re-sent.
+4. **Resume:** after an app restart, the client asks which parts are already uploaded (`ListParts`) and continues.
+5. **Complete:** submit the list of part numbers and ETags; storage assembles the object.
+6. **Abort and clean up:** abandoned multipart uploads keep costing storage. Add a **lifecycle rule** to abort incomplete uploads after N days.
 
-**File-sync systems** (Dropbox-style) go further: they split files into content-addressed blocks (hash → block) so that only **changed blocks** are uploaded, and identical blocks are stored once (deduplication).
+**Integrity:** send per-part checksums (`Content-MD5` or SHA-256/CRC checksums) and an overall checksum; verify after completion.
 
-## Downloads: CDN plus signed access
+**Resumable protocols:** the **tus** open protocol and GCS resumable uploads provide resume-by-offset semantics; mobile SDKs often wrap multipart uploads with background transfer support.
 
-- Serve public or semi-public content through a **CDN**: it's faster for users and much cheaper than serving from storage directly.
-- For private content, issue **short-lived signed URLs** (or signed CDN cookies) after checking permissions in your API.
-- Use **range requests** so video players and download managers can fetch byte ranges and resume.
+## 5. Completion, consistency and orphan cleanup
 
-## Processing after upload
+The metadata row and the object can disagree: a client gets a URL but never uploads; the upload succeeds but the event is delayed; processing fails halfway.
 
-Upload events trigger asynchronous jobs through a queue:
+- **State machine** on the file row: `pending → uploaded → processing → ready | failed`, plus `deleted`.
+- **Sweepers:** delete `pending` rows (and any partial objects) older than the URL expiry; retry `processing` items whose worker lease expired.
+- **Show files to other users only when `ready`.**
+- **Quotas:** reserve quota at `pending` (using the declared size), then reconcile with the actual size at `uploaded`.
+- **Idempotent processing:** events can arrive twice; outputs go to deterministic keys (`{fileId}/thumb_256.webp`), so re-processing just overwrites.
 
-- **Images:** generate thumbnails and several resolutions, strip location metadata.
-- **Video:** transcode into multiple bitrates and segment for adaptive streaming (HLS/DASH). See [managing long-running tasks](/learn/hld/long-running-tasks/).
-- **Everything:** virus and malware scanning, plus content moderation where needed.
+## 6. Processing pipelines
 
-Track the progress in the metadata row (`uploaded → processing → ready / failed`), and only show the file to other users once it's `ready`.
+| File type | Typical processing | Notes |
+|---|---|---|
+| Images | Validate, strip EXIF (GPS!), generate sizes and modern formats (WebP/AVIF) | Or use an **on-the-fly image CDN** (resize via URL parameters, cached at the edge) instead of pre-generating every size |
+| Video | Probe, transcode to an **adaptive bitrate ladder** (e.g. 240p–4K), package as HLS/DASH segments, thumbnails and previews | CPU/GPU heavy; split into segments and transcode in parallel |
+| Documents | Virus scan, convert to PDF, extract text (OCR), index for search | Sandbox converters: documents are an attack surface |
+| Any | Malware scan, content moderation, deduplication by hash | Quarantine until clean |
 
-## Metadata vs. blob
+**Validate content, not names:** check magic bytes and parse headers; never trust the extension or the client-declared MIME type.
 
-| Lives in the database | Lives in object storage |
+### Video: a parallel transcoding pipeline
+
+```mermaid
+flowchart LR
+  U[Uploaded original] --> SPL[Split into<br/>~10 s segments]
+  SPL --> T1[Transcode seg 1<br/>× each rendition]
+  SPL --> T2[Transcode seg 2]
+  SPL --> T3[Transcode seg N]
+  T1 --> PKG[Package HLS/DASH<br/>manifests]
+  T2 --> PKG
+  T3 --> PKG
+  PKG --> CDN[(Origin bucket → CDN)]
+```
+
+Splitting a 1-hour video into 360 segments transcoded in parallel turns hours into minutes. Track progress as segments complete; retry failed segments individually. See [managing long-running tasks](/learn/hld/long-running-tasks/).
+
+**Adaptive streaming:** the player downloads a manifest listing renditions, then fetches small segments and switches bitrate based on measured bandwidth. Segments are plain cacheable files, which is why video scales on CDNs.
+
+## 7. Delivery: CDN, signed access and range requests
+
+- **CDN in front of the bucket** for anything downloaded more than once; an **origin shield** collapses misses; the bucket stays private and is reachable only by the CDN (origin access control).
+- **Private content:** after a permission check, issue **short-lived signed URLs** (per object) or **signed cookies** (for many objects, e.g. all segments of a video).
+- **Range requests** (`Range: bytes=…`) let video players seek and download managers resume. Object stores and CDNs support them natively.
+- **Immutable keys** (new key per version) let you cache "forever" and avoid purges.
+- **Hotlink protection** and per-user download rate limits to prevent abuse and runaway egress costs.
+
+## 8. File sync (Dropbox-style) in depth
+
+```mermaid
+flowchart LR
+  CL[Desktop client] -- 1. chunk + hash --> CL
+  CL -- 2. which hashes are new? --> MS[Metadata service]
+  MS -- missing: h3, h7 --> CL
+  CL -- 3. upload only new chunks --> BS[(Block store<br/>content-addressed)]
+  CL -- 4. commit file version<br/>= list of hashes --> MS
+  MS -- 5. notify other devices --> D2[Other devices]
+  D2 -- 6. fetch changed chunks --> BS
+```
+
+- **Chunking:** split files into chunks of a few MB. **Content-defined chunking** (boundaries chosen by a rolling hash over the content) means inserting bytes near the start of a file shifts only one or two chunk boundaries, instead of changing every fixed-size chunk after the edit.
+- **Content addressing:** each chunk is stored under its hash (SHA-256). Identical chunks across files and users are stored **once** (deduplication), and uploads skip chunks the server already has.
+- **A file version is a list of chunk hashes.** Editing a 1 GB file uploads only the changed chunks: **delta sync**.
+- **Metadata service:** the file tree, versions, and a per-namespace **journal** with a cursor, so each device asks "what changed since cursor X?". This is the strongly consistent part; the block store is just immutable blobs.
+- **Notifications:** devices hold a long-poll or WebSocket connection and are told to sync when their namespace changes.
+- **Conflicts:** two devices edit the same file offline. Keep both, creating a "conflicted copy", rather than silently losing one.
+- **Security caveat:** cross-user dedup can leak whether a file exists ("do you already have this hash?"). Many systems dedupe only within a user or organisation, or use convergent encryption with care.
+
+## 9. Security checklist
+
+- Private buckets by default; access only via signed URLs or CDN with origin access control.
+- **Authorise before signing**, scoped to one key, with short expiry.
+- Enforce **size, type and quota** limits before and after upload.
+- **Malware scanning** and **content moderation** before exposure.
+- **Strip metadata** (EXIF location, document author info) from user-shared media.
+- **Encryption at rest** (provider-managed keys or KMS); client-side encryption for end-to-end privacy.
+- **Separate domains** for user-uploaded content, so a malicious HTML or SVG file can't run scripts with your main site's cookies.
+
+## 10. Cost and lifecycle
+
+- **Egress dominates** for media: serve through a CDN; consider providers with cheaper egress for heavy delivery.
+- **Lifecycle rules:** move originals to infrequent-access tiers after 30 days, archive after a year, delete derived files that can be regenerated.
+- **Dedupe and compress** where it pays (documents and backups; not already-compressed media).
+- **Delete properly:** user deletion must remove originals, derivatives, CDN copies (purge) and, eventually, versioned copies and backups.
+
+## 11. Metadata model
+
+```sql
+CREATE TABLE files (
+  id            UUID PRIMARY KEY,
+  owner_id      BIGINT NOT NULL,
+  storage_key   TEXT   NOT NULL UNIQUE,     -- uploads/{owner}/{uuid}/original
+  filename      TEXT   NOT NULL,            -- display only, never used as a key
+  mime_type     TEXT,
+  size_bytes    BIGINT,
+  sha256        TEXT,
+  status        TEXT   NOT NULL,            -- pending | uploaded | processing | ready | failed | deleted
+  variants      JSONB,                      -- { "thumb_256": "…", "hls_master": "…" }
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX files_by_owner ON files (owner_id, created_at DESC);
+```
+
+## 12. The interview playbook
+
+1. "**Bytes to S3, metadata to the database.** Clients upload directly via **pre-signed URLs**, multipart for large files."
+2. "**Storage events** trigger an async pipeline: verify, scan, transcode or thumbnail. The file row moves through a **state machine**."
+3. "Downloads go through a **CDN**; private files use **short-lived signed URLs**."
+4. For sync problems: **chunking + content hashes → dedup and delta sync**, a **metadata journal with cursors**, and notifications.
+5. Mention **security** (scan, validate, strip EXIF) and **cost** (lifecycle, egress).
+
+| Level | Expectation |
 |---|---|
-| file_id, owner_id, filename, size, mime type, checksum, status, storage key, created_at, sharing permissions | The bytes, plus generated variants (thumbnails, transcodes) |
-
-Never store large blobs in your relational database: it bloats backups and replication and slows everything else down.
-
-<Callout type="interview">
-The sentence interviewers listen for: "The client uploads **directly to S3 with a pre-signed URL**, using multipart upload for large files. Our servers only handle metadata. Downloads go through a **CDN** with signed URLs for private content."
-</Callout>
+| Mid-level | Object storage + metadata DB, pre-signed uploads, CDN downloads |
+| Senior | Multipart/resumable details, event-driven processing with state machines, signed access, video ABR basics |
+| Staff+ | Content-defined chunking and dedup trade-offs, sync journal design, cost and lifecycle strategy, security boundaries for user content |
 
 <Quiz questions={[
-  { q: "Why use pre-signed URLs for uploads?", options: ["They compress files", "Clients upload directly to object storage, so large payloads never pass through app servers", "They make files public", "They replace authentication"], answer: 1, explanation: "Your service authorises the upload; the storage service handles the bytes." },
-  { q: "A 4 GB upload fails at 90% on a flaky mobile connection. What avoids starting over?", options: ["A bigger timeout", "Multipart/resumable upload so only missing chunks are re-sent", "Uploading through the API server", "Gzip"], answer: 1, explanation: "Chunked uploads track completed parts and resume from where they stopped." },
-  { q: "Where should a file's owner, size and processing status be stored?", options: ["In the object's bytes", "In the metadata database", "In the CDN", "In the pre-signed URL"], answer: 1, explanation: "Metadata belongs in a queryable database; the blob lives in object storage." },
-  { q: "How do you serve private files efficiently to authorised users?", options: ["Make the bucket public", "Proxy every byte through the API", "Issue short-lived signed URLs (optionally via a CDN) after a permission check", "Email the file"], answer: 2, explanation: "Signed URLs grant time-limited access without your servers carrying the traffic." }
+  { q: "Why upload directly to object storage with pre-signed URLs?", options: ["It compresses files", "Bytes bypass your servers, saving bandwidth and threads, while your service still authorises each upload", "It makes objects public", "It's required by S3"], answer: 1, explanation: "Your API signs a narrow, short-lived permission; storage handles the heavy transfer." },
+  { q: "Which lets the storage service itself enforce a maximum upload size for browser uploads?", options: ["A pre-signed GET", "A pre-signed POST policy with content-length-range", "CORS", "A CDN rule"], answer: 1, explanation: "POST policies carry conditions such as size ranges and allowed content types." },
+  { q: "A 3 GB upload on mobile keeps failing near the end. Fix?", options: ["A single PUT with a longer timeout", "Multipart/resumable upload with parallel parts, per-part retries, and resume via ListParts", "Upload through the API server", "Gzip the video"], answer: 1, explanation: "Only failed parts are re-sent, and the upload survives app restarts." },
+  { q: "Why does Dropbox-style sync use content-defined chunking instead of fixed-size chunks?", options: ["It's simpler", "Inserting bytes early in a file shifts only nearby chunk boundaries, so most chunk hashes stay the same", "It encrypts files", "It reduces metadata"], answer: 1, explanation: "With fixed-size chunks, an insertion changes every chunk after it." },
+  { q: "Why serve user-uploaded files from a separate domain?", options: ["Better SEO", "A malicious uploaded HTML/SVG can't run scripts with your main site's cookies", "It's cheaper", "CDNs require it"], answer: 1, explanation: "Origin isolation contains script-capable content." },
+  { q: "What makes adaptive video streaming scale well on CDNs?", options: ["WebSockets", "Video is served as small, static, cacheable segments listed in a manifest", "Peer-to-peer delivery", "One huge file per user"], answer: 1, explanation: "Segments are ordinary cacheable files, and players switch renditions by bandwidth." }
 ]} />
 
 ## Related
 
-- [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Networking essentials](/learn/hld/networking-essentials/)
+- [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Networking essentials](/learn/hld/networking-essentials/) · [Caching](/learn/hld/caching/) · [File storage & sync (Dropbox)](/learn/hld/file-storage/) · [Video streaming (YouTube)](/learn/hld/video-streaming/)
+
+## Further reading
+
+- [Amazon S3: uploading objects with multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and [pre-signed URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
+- [tus: open protocol for resumable uploads](https://tus.io/)
+- Dropbox Tech Blog, posts on sync engine and block storage design
+- Netflix Tech Blog, posts on video encoding and delivery
