@@ -6,8 +6,8 @@ You can fix a typo in the GitHub web editor, or add a whole topic without touchi
 ## Local setup
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USER/devinterviewsprep.git
-cd devinterviewsprep
+git clone https://github.com/harish-r22/DevInterviewsPrep.com.git
+cd DevInterviewsPrep.com
 npm install
 npm run dev          # http://localhost:3000
 npm run lint:content # check frontmatter before opening a PR

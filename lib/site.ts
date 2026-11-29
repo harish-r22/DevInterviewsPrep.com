@@ -5,8 +5,8 @@ export const site = {
   tagline: "Free, open-source interview prep for system design and modern AI engineering.",
   description:
     "Learn high-level system design, GenAI, RAG, agentic AI, MCP and machine learning for interviews. Free, open source and community-written.",
-  repo: "https://github.com/YOUR_GITHUB_USER/devinterviewsprep",
-  editBase: "https://github.com/YOUR_GITHUB_USER/devinterviewsprep/edit/main/content",
+  repo: "https://github.com/harish-r22/DevInterviewsPrep.com",
+  editBase: "https://github.com/harish-r22/DevInterviewsPrep.com/edit/main/content",
 };
 
 export type TrackSlug = "hld" | "genai" | "rag" | "agents" | "mcp" | "ml" | "genai-design";

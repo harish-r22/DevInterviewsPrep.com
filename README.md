@@ -42,8 +42,6 @@ npx serve out          # preview the production build
 
 **Vercel / Cloudflare Pages:** import the repo, build command `npm run build`, output directory `out`.
 
-Before launch, replace `YOUR_GITHUB_USER` in `lib/site.ts` and `CONTRIBUTING.md`.
-
 ## Project structure
 
 ```
