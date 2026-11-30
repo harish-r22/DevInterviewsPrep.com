@@ -1,112 +1,225 @@
 ---
 title: Numbers to know
-description: The latency, throughput and capacity figures that let you make design decisions in seconds, updated for modern hardware.
+description: The latency, throughput, capacity, bandwidth and availability numbers behind fast design decisions, plus estimation methods, Little's law, utilisation and queueing, and worked capacity-planning examples.
 track: hld
 type: concept
 difficulty: easy
-tags: [estimation, latency, capacity]
+tags: [estimation, latency, capacity, throughput, capacity-planning]
 order: 3
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- You don't need exact figures, just the **order of magnitude**: nanoseconds for memory, microseconds for SSD, milliseconds for the network.
-- **Modern machines are big.** One server can hold hundreds of GB of RAM and tens of TB of disk, and one Postgres or Redis instance handles far more load than most candidates assume.
-- Memorise the conversions: **1M requests a day ≈ 12 a second**, **1B a day ≈ 12k a second**, and peak is usually 2–5 times the average.
-- Use numbers to **avoid over-engineering** as much as to justify scaling.
+- You need **orders of magnitude**, not exact figures: memory takes nanoseconds, SSDs microseconds, networks milliseconds, and a cross-ocean round trip about 100 ms.
+- **Modern machines are big:** hundreds of GB of RAM, tens of TB of NVMe, 25–100 Gbit/s networking. One Postgres or Redis node handles far more than most candidates assume, so use numbers to **avoid** over-engineering, not just to justify scaling.
+- Memorise the conversions: **1M/day ≈ 12/s**, **1B/day ≈ 12k/s**; peak ≈ 2–5x average.
+- **Little's law** (concurrency = throughput × latency) sizes connection pools, thread pools and gateway fleets. Keep utilisation **well below 100%**: queueing delay explodes as you approach it.
+- Always end an estimate with a **decision**: "fits on one node", "needs a CDN", "shard by user".
 </TLDR>
 
-## Time conversions
+## 1. Time and rate conversions
 
-| Per day | Per second (average) |
-|---|---|
-| 1 million | ~12 |
-| 10 million | ~120 |
-| 100 million | ~1,200 |
-| 1 billion | ~12,000 |
+| Per day | Per second (avg) | | Per month | Per second (avg) |
+|---|---|---|---|---|
+| 1 million | ~12 | | 100 million | ~40 |
+| 10 million | ~120 | | 1 billion | ~400 |
+| 100 million | ~1,200 | | 10 billion | ~4,000 |
+| 1 billion | ~12,000 | | 100 billion | ~40,000 |
 
-A day has 86,400 seconds; round it to **100,000** for quick maths. A month is about 2.5 million seconds. For peak traffic, multiply the average by 2–5, or more for spiky events such as ticket sales.
+- 1 day = 86,400 s; round to **10⁵** for quick maths. 1 month ≈ 2.6M s; 1 year ≈ 31.5M s (≈ π × 10⁷).
+- **Peak factor:** 2–3x for consumer apps with daily cycles; 10–100x for events (ticket drops, sports finals, product launches).
 
-## Latency, by order of magnitude
+## 2. Latency by order of magnitude
 
-| Operation | Rough latency |
-|---|---|
-| CPU cache (L1/L2) | ~1–10 ns |
-| Main memory read | ~100 ns |
-| Read from a Redis-style in-memory store, same data centre | ~0.2–1 ms (dominated by the network) |
-| Random read from an NVMe SSD | ~20–100 µs |
-| Round trip within a data centre | ~0.2–0.5 ms |
-| Simple indexed database query (warm) | ~1–5 ms |
-| Round trip between regions on the same continent | ~20–50 ms |
-| Round trip across an ocean | ~70–150 ms |
-| Spinning disk seek | ~5–10 ms |
+| Operation | Rough latency | Relative feel |
+|---|---|---|
+| L1 cache reference | ~1 ns | 1 second |
+| L2 cache reference | ~4 ns | 4 seconds |
+| Main memory reference | ~100 ns | 1.5 minutes |
+| Compress 1 KB (fast codec) | ~2 µs | 30 minutes |
+| Read 1 MB sequentially from memory | ~10–50 µs | hours |
+| Random read, NVMe SSD | ~20–100 µs | about a day |
+| Round trip within a data centre / availability zone | ~0.1–0.5 ms | days |
+| Round trip between availability zones (same region) | ~0.5–2 ms | about a week |
+| Read 1 MB sequentially from NVMe SSD | ~0.2–0.5 ms | days |
+| Redis GET over the network | ~0.2–1 ms | days |
+| Simple indexed SQL query (warm cache) | ~1–5 ms | weeks |
+| Spinning disk seek | ~5–10 ms | months |
+| Round trip, same continent | ~20–60 ms | a year |
+| Round trip, across an ocean | ~70–150 ms | several years |
+| TLS + TCP handshake to a distant server | 2–3 round trips | — |
+
+(The "relative feel" column scales 1 ns to 1 second, to make the gaps intuitive.)
 
 **Takeaways:**
-- Memory is about **1,000 times faster** than SSD, and SSD is about 100 times faster than a spinning disk seek. That gap is why caches exist.
-- **Network hops** dominate most request latency inside a data centre. Every extra service call costs around a millisecond.
-- Cross-region round trips cost tens of milliseconds, so **synchronous replication across regions is expensive**, and it's why CDNs and edge caches matter for global users.
+- Memory is roughly **1,000x faster than an SSD read**, and the network adds **0.1–1 ms per hop** inside a data centre. That's why caches and co-location matter.
+- **Cross-region round trips** (tens to hundreds of ms) make synchronous cross-region writes, chatty APIs and distant users expensive, which is why CDNs, edge termination and regional deployments exist.
+- Light in fibre covers about **200 km per millisecond**. No optimisation beats distance.
 
-## Throughput and capacity of common components
+## 3. Throughput of common components
 
-These are rough figures for a single well-provisioned modern node with a simple workload. Real numbers depend heavily on query shape, item size and hardware.
+Rough, single-node figures on modern hardware with simple operations. Real numbers vary 10x with payload size, query shape, durability settings and hardware, so treat these as **starting points for discussion**.
 
-| Component | Rough single-node capacity |
+| Component | Rough capacity | Notes |
+|---|---|---|
+| Stateless API server (per instance) | ~1k–10k+ req/s | Depends entirely on work per request |
+| NGINX / Envoy proxy | ~10k–100k+ req/s per instance | Mostly network-bound |
+| PostgreSQL / MySQL primary | ~10k–50k simple writes/s; ~50k–100k+ simple reads/s from memory | Writes limited by WAL/fsync and indexes; complex queries far fewer |
+| Redis (one shard) | ~100k–200k ops/s; ~1M+ with pipelining | Single-threaded command execution per shard |
+| Memcached (one node) | Hundreds of thousands to millions of ops/s | Multi-threaded |
+| Kafka broker | ~hundreds of MB/s; ~100k–1M messages/s | Batching and compression matter most |
+| Cassandra / ScyllaDB node | ~10k–100k+ writes/s | ScyllaDB is typically higher per node |
+| DynamoDB partition | ~1,000 write units and ~3,000 read units per second | Scales with partitions; hot keys hit per-partition limits |
+| Elasticsearch node | ~thousands of queries/s; indexing tens of thousands of docs/s | Highly workload dependent |
+| WebSocket gateway | ~100k–1M+ mostly idle connections per host | Memory per connection is the limit |
+| LLM inference (one modern GPU) | Tens to thousands of tokens/s depending on model size and batching | Batching raises throughput, at a latency cost |
+
+## 4. Hardware and storage
+
+| Resource | Typical modern server / cloud instance |
 |---|---|
-| App server (stateless API) | ~1k–10k+ requests/s, depending on work per request |
-| PostgreSQL / MySQL | ~10k–50k simple writes/s; reads higher, especially when the working set fits in memory |
-| Redis | ~100k+ operations/s per node (much more with pipelining) |
-| Kafka broker | Hundreds of MB/s; a cluster handles millions of messages/s |
-| Cassandra / DynamoDB | Scales horizontally; each node handles thousands to tens of thousands of writes/s |
-| Elasticsearch | Thousands of queries/s per cluster for typical search workloads |
+| CPU cores | 32–192 |
+| RAM | 128 GB – 1 TB common; up to tens of TB on the largest instances |
+| Local NVMe | Several TB to tens of TB; ~1M random IOPS; ~3–7 GB/s sequential per drive |
+| Network | 10–100 Gbit/s (25 Gbit/s is common) |
+| Object storage | Effectively unlimited; durability designed for 11 nines; per-object size up to TBs |
 
-| Hardware | Typical modern server |
-|---|---|
-| RAM | 128 GB – 1 TB common; multiple TB available |
-| Local SSD | Several TB to tens of TB |
-| Network | 10–100 Gbit/s |
-| Cores | 32–128+ |
-
-<Callout type="interview">
-Use these to push back on over-engineering: "That's about 3 TB in total, which fits on a single Postgres primary with read replicas, so I don't need to shard yet. I'd revisit that if we reach about 10 times this scale."
-</Callout>
-
-## Sizes of common things
+## 5. Sizes of common things
 
 | Item | Rough size |
 |---|---|
-| ID: integer / UUID | 8 bytes / 16 bytes |
-| Short text post or tweet with metadata | ~0.5–1 KB |
-| Typical database row | ~0.1–1 KB |
-| Thumbnail image | ~10–50 KB |
+| Integer ID / UUID | 8 B / 16 B |
+| Timestamp | 8 B |
+| Typical relational row | 100 B – 1 KB |
+| Short post with metadata | ~0.5–1 KB |
+| Chat message with metadata | ~0.2–1 KB |
+| JSON API response (list page) | ~5–50 KB |
+| Thumbnail | ~10–50 KB |
+| Web page (all assets, compressed) | ~1–3 MB |
 | Phone photo (compressed) | ~1–5 MB |
-| One minute of 1080p video (compressed) | ~50–150 MB |
-| Text embedding (1,024 float32 values) | ~4 KB |
+| 1 minute of audio (128 kbps) | ~1 MB |
+| 1 minute of 1080p video (compressed) | ~50–150 MB |
+| 1 hour of 4K video | ~5–20 GB |
+| Text embedding (1,024 × float32) | ~4 KB |
+| LLM token | ~4 characters of English text on average |
 
-## Powers of two
+## 6. Bandwidth and transfer times
 
-| Power | Exact | Approx. | Name |
+| Data | Over 100 Mbit/s | Over 1 Gbit/s | Over 10 Gbit/s |
 |---|---|---|---|
-| 2¹⁰ | 1,024 | thousand | KB |
-| 2²⁰ | 1,048,576 | million | MB |
-| 2³⁰ | ~1.07 billion | billion | GB |
-| 2⁴⁰ | ~1.1 trillion | trillion | TB |
-| 2⁵⁰ | — | quadrillion | PB |
+| 1 MB | 80 ms | 8 ms | 0.8 ms |
+| 1 GB | 80 s | 8 s | 0.8 s |
+| 1 TB | ~22 hours | ~2.2 hours | ~13 minutes |
+| 100 TB | ~3 months | ~9 days | ~22 hours |
 
-Handy facts: **1 million × 1 KB = 1 GB**, and **1 billion × 1 KB = 1 TB**.
+Rule: **bytes × 8 = bits**. Moving 100 TB over the network takes days, which is why bulk migrations sometimes ship physical drives, and why rebalancing shards must be throttled and planned.
 
-## A worked example
+## 7. Availability
 
-"100M daily users each view 20 posts a day; posts are about 1 KB."
+| Availability | Downtime per year | Per month | Per week |
+|---|---|---|---|
+| 99% ("two nines") | ~3.65 days | ~7.2 h | ~1.7 h |
+| 99.9% | ~8.8 h | ~43 min | ~10 min |
+| 99.95% | ~4.4 h | ~22 min | ~5 min |
+| 99.99% | ~53 min | ~4.3 min | ~1 min |
+| 99.999% | ~5.3 min | ~26 s | ~6 s |
 
-- Reads: 100M × 20 = 2B a day ≈ **23k reads/s** average, roughly 70k–100k at peak. That needs a cache and read replicas, or a sharded cache.
-- If 10% of users post once a day: 10M writes a day ≈ **120 writes/s**. Trivial.
-- Storage: 10M × 1 KB = 10 GB a day ≈ **3.6 TB a year**. That's manageable, but plan for sharding or archiving over several years.
+- **Serial dependencies multiply:** A (99.9%) → B (99.9%) → C (99.9%) ≈ 99.7%.
+- **Parallel redundancy adds nines:** two independent 99% replicas, either sufficient, ≈ 99.99%, but only if their failures are truly independent (different zones, different deployments).
 
-The conclusion, **"read-heavy, write-light, moderate storage"**, is what actually shapes the design.
+## 8. Little's law: sizing concurrency
+
+**L = λ × W**: the average number of items in a system (L) equals the arrival rate (λ) times the average time each spends inside (W).
+
+| Question | Calculation |
+|---|---|
+| How many concurrent requests does the API handle at 5,000 req/s with 40 ms average latency? | 5,000 × 0.04 = **200 in flight** |
+| How many database connections at 2,000 queries/s with 5 ms average query time? | 2,000 × 0.005 = **10 busy connections** (pool of ~20–30 for headroom) |
+| How many WebSocket connections at 1M concurrent users? | L is given directly: plan for 1M connections, e.g. 10 gateways × 100k each, plus headroom |
+| How many worker threads for 300 jobs/s that take 2 s each? | 300 × 2 = **600 jobs in progress** |
+
+It's also why **latency spikes cause outages**: if W doubles at the same λ, concurrency doubles, and pools, threads and memory run out.
+
+## 9. Utilisation and queueing: why 100% is a lie
+
+As a resource approaches full utilisation, waiting time grows sharply. In the classic single-server queue model, queueing delay grows roughly with **ρ / (1 − ρ)**, where ρ is utilisation:
+
+| Utilisation (ρ) | Relative queueing delay |
+|---|---|
+| 50% | 1x |
+| 70% | ~2.3x |
+| 80% | 4x |
+| 90% | 9x |
+| 95% | 19x |
+| 99% | 99x |
+
+**Implications:** plan steady-state utilisation around **50–70%** for latency-sensitive services; autoscale **before** saturation; and expect tail latency to blow up first.
+
+## 10. How to estimate (Fermi method)
+
+1. **Start from users:** DAU × actions per user per day.
+2. **Convert to per second**, then apply a **peak factor**.
+3. **Multiply by size** for storage and bandwidth; apply **retention** and **replication** (often ×3).
+4. **Round aggressively** (powers of 10, one significant figure).
+5. **Compare with single-node capacity** from the tables above.
+6. **State the decision.**
+
+### Worked example 1: a social feed
+
+- 200M DAU; each views 50 posts and creates 0.5 posts a day.
+- Reads: 200M × 50 = 10B/day ≈ **115k/s**, peak about 300k/s → cache-first read path, precomputed feeds.
+- Writes: 200M × 0.5 = 100M posts/day ≈ **1.2k/s** → a sharded store handles this easily; fan-out multiplies writes (average 200 followers → about 240k timeline inserts/s), so fan-out workers and a hybrid for celebrities are needed.
+- Storage: 100M × 1 KB = 100 GB/day ≈ **36 TB/year** of post data (×3 replication ≈ 110 TB) → sharded, with cold tiering.
+- Media: if 20% of posts include a 2 MB image → 40 TB/day of new media → object storage + CDN; egress dominates cost.
+
+### Worked example 2: video uploads
+
+- 500k uploads/day, average 10 minutes at 100 MB/min for the original = **1 GB per upload**.
+- Ingest: 500 TB/day ≈ **46 Gbit/s** sustained → direct-to-object-storage uploads in many regions.
+- Transcoding to 5 renditions at about 50% of original size in total: ~250 TB/day more.
+- Transcoding compute: if one CPU core transcodes 1 minute of video in about 1 minute per rendition, then 5M minutes × 5 renditions per day ≈ **17k cores busy continuously**, so parallel segment transcoding, autoscaled, with GPUs or dedicated encoders worth evaluating.
+
+### Worked example 3: chat connections
+
+- 50M DAU, 20% concurrently online at peak = **10M connections**.
+- At 200k connections per gateway with headroom → **50+ gateways**.
+- Messages: 50M × 40 messages/day = 2B/day ≈ 23k/s average, ~70k/s at peak; each delivered to about 2–5 devices → ~200k–300k socket writes/s across the fleet. Comfortable.
+
+## 11. Powers of two and ten
+
+| Power of 2 | Approx. | Name | Power of 10 |
+|---|---|---|---|
+| 2¹⁰ | 1 thousand | KB | 10³ |
+| 2²⁰ | 1 million | MB | 10⁶ |
+| 2³⁰ | 1 billion | GB | 10⁹ |
+| 2⁴⁰ | 1 trillion | TB | 10¹² |
+| 2⁵⁰ | 1 quadrillion | PB | 10¹⁵ |
+
+Handy: **1M × 1 KB = 1 GB**; **1B × 1 KB = 1 TB**; **2³² ≈ 4.3 billion** (the IPv4 space, or 32-bit IDs, which aren't enough for global-scale entities).
+
+## 12. Cost intuition (verify current prices)
+
+Cloud prices change and vary by region and provider, so use them only as rough intuition and check current pricing:
+- **Memory** is the most expensive storage tier; caches should earn their keep.
+- **Object storage** costs a few cents per GB-month; archive tiers are far cheaper but slow and charge for retrieval.
+- **Egress** (data leaving the cloud) is often the largest bill for media products. CDNs and caching reduce it.
+- **GPUs** dominate AI workloads; batching, caching and smaller models are the main cost levers.
 
 <Quiz questions={[
-  { q: "About how many requests per second is 500 million requests per day (average)?", options: ["~60", "~600", "~6,000", "~60,000"], answer: 2, explanation: "500M ÷ ~86,400 s ≈ 5,800/s." },
-  { q: "Roughly how much faster is a main memory read than a random NVMe SSD read?", options: ["About the same", "~10x", "~100–1,000x", "~1,000,000x"], answer: 2, explanation: "~100 ns vs ~20–100 µs is a factor of a few hundred to a thousand." },
-  { q: "How much storage do 2 billion rows of 1 KB each take?", options: ["2 GB", "200 GB", "2 TB", "200 TB"], answer: 2, explanation: "1 billion × 1 KB = 1 TB, so 2 billion is about 2 TB." },
-  { q: "Why is synchronous replication across distant regions costly?", options: ["Disks are slower in other regions", "Each write waits for a round trip of tens to hundreds of milliseconds", "It doubles storage cost", "It requires a spinning disk"], answer: 1, explanation: "Inter-region round trips are 20–150 ms, added to every synchronously replicated write." }
+  { q: "About how many requests per second is 500 million requests per day?", options: ["~60", "~600", "~6,000", "~60,000"], answer: 2, explanation: "500M ÷ ~86,400 s ≈ 5,800/s." },
+  { q: "An API serves 4,000 req/s with 50 ms average latency. Using Little's law, how many requests are in flight on average?", options: ["80", "200", "800", "4,000"], answer: 1, explanation: "L = λ × W = 4,000 × 0.05 = 200." },
+  { q: "Why plan for 50–70% utilisation on latency-sensitive services?", options: ["To waste money", "Queueing delay grows sharply as utilisation approaches 100%, roughly ρ/(1−ρ)", "Cloud providers require it", "CPUs overheat"], answer: 1, explanation: "At 90% utilisation, queueing delay is about 9x what it is at 50%." },
+  { q: "How long does it take to move 1 TB over a 1 Gbit/s link at full speed?", options: ["~8 seconds", "~2.2 hours", "~1 day", "~1 minute"], answer: 1, explanation: "1 TB = 8,000 Gbit; ÷ 1 Gbit/s = 8,000 s ≈ 2.2 hours." },
+  { q: "Three services in series, each 99.9% available. End-to-end availability?", options: ["99.99%", "99.9%", "~99.7%", "~97%"], answer: 2, explanation: "0.999³ ≈ 0.997: serial dependencies multiply." },
+  { q: "Roughly how much storage do 2 billion rows of 1 KB take, before replication?", options: ["2 GB", "200 GB", "2 TB", "200 TB"], answer: 2, explanation: "1B × 1 KB = 1 TB, so 2B ≈ 2 TB." }
 ]} />
+
+## Related
+
+- [The delivery framework](/learn/hld/delivery-framework/) · [Scaling reads](/learn/hld/scaling-reads/) · [Scaling writes](/learn/hld/scaling-writes/)
+
+## Further reading
+
+- Jeff Dean's "Latency numbers every programmer should know" (and the many updated versions online)
+- Google SRE Book, chapters *Embracing Risk* (error budgets) and *Handling Overload*
+- Little, *A Proof for the Queuing Formula L = λW* (1961)

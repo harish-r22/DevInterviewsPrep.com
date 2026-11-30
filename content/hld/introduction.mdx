@@ -1,86 +1,183 @@
 ---
 title: Introduction & how to prepare
-description: What a system design interview really tests, how it's scored at each level, and a study plan that works.
+description: What system design interviews test, how they're scored at every level, the formats you'll meet, a week-by-week study plan, how to practise effectively, communication scripts, whiteboarding technique and the failure modes to avoid.
 track: hld
 type: concept
 difficulty: easy
-tags: [interview-prep, study-plan]
+tags: [interview-prep, study-plan, communication, levels]
 order: 1
 lastReviewed: 2026-11-29
 ---
 
 <TLDR>
-- A system design interview is a **45–60 minute conversation** where you design a large system out loud. There's no single right answer; you're graded on how you reason.
-- Interviewers look for four things: **structured problem solving, technical depth, trade-off thinking, and communication**.
-- The bar rises with level: mid-level candidates need a working design, seniors need depth and trade-offs, and staff candidates need to drive the conversation.
-- Prepare in three layers: **concepts → patterns → practice problems**, and practise out loud, against a clock.
+- A system design interview is a **45–60 minute collaborative design session**. There's no single right answer; you're scored on **how you reason**: structure, technical depth, trade-offs and communication.
+- The bar rises with level: **mid-level** = a complete working design; **senior** = you find and resolve the hard parts with numbers and trade-offs; **staff+** = you drive the conversation, focus on the decisions that matter, and bring operational and organisational judgement.
+- Prepare in layers: **framework → core concepts → patterns → technologies → problem breakdowns → timed mock interviews**, and practise **out loud**.
+- Most failures come from **running out of time, staying shallow, ignoring hints, or over-engineering**, not from missing knowledge.
 </TLDR>
 
-## What the interview looks like
+## 1. What the interview is (and isn't)
 
-You're given a vague prompt such as "Design a ride-sharing app" and a whiteboard (real or virtual). Over the next 45 minutes you're expected to:
+You get a deliberately vague prompt ("Design a ride-sharing service") and a whiteboard. Over 45–60 minutes you're expected to clarify requirements, design an architecture that meets them, and go deep on the hardest parts, while the interviewer probes, adds constraints and steers.
 
-1. Pin down what the system must do, and how big and how fast it must be.
-2. Sketch an architecture that meets those requirements.
-3. Go deep on the hardest parts, usually guided by the interviewer's questions.
+**It is:**
+- A simulation of a design discussion with a senior colleague.
+- A test of judgement: what matters, what doesn't, and why.
+- Open-ended: two strong candidates can produce quite different designs.
 
-Product-focused companies tend to ask about user-facing products (feeds, chat, booking). Infrastructure teams ask about building blocks (rate limiters, caches, job schedulers). The skills are the same either way.
+**It isn't:**
+- A quiz on a famous company's actual architecture.
+- A contest to name as many technologies as possible.
+- A coding interview (though you may sketch schemas, APIs or pseudocode).
 
-## How you're evaluated
+## 2. Formats you'll meet
 
-| Signal | What it looks like in the room |
-|---|---|
-| **Problem navigation** | You clarify requirements, scope the problem, and work through it in a sensible order instead of jumping to boxes and arrows. |
-| **Solution design** | Your design actually satisfies the requirements, with no hand-waving over the critical path. |
-| **Technical depth** | When pushed on a component, you can explain how it works and how it fails, with numbers where they matter. |
-| **Trade-offs** | You name alternatives and say why you picked one: "We could use X, but Y fits better because…" |
-| **Communication** | You think out loud, check in with the interviewer, and keep the whiteboard readable. |
+| Format | What it looks like | Tips |
+|---|---|---|
+| **Product design** | "Design Instagram / Ticketmaster / Uber." User-facing features, APIs, data, scale | Lead with user flows; spend deep dives on the problem's unique challenge (fan-out, contention, geo) |
+| **Infrastructure design** | "Design a rate limiter / distributed cache / job scheduler / metrics system" | Expect more depth on algorithms, consistency, failure handling and operations |
+| **ML system design** | "Design a feed ranking / fraud detection system" | Problem framing, data, features, models, offline vs. online evaluation, serving |
+| **GenAI / agentic system design** | "Design a RAG chatbot / AI customer-support agent / LLM gateway" | Retrieval quality, evaluation, latency and cost per request, safety and guardrails |
+| **Architecture review / past project** | "Walk me through a system you built" | Know your own trade-offs, failures and what you'd change; quantify impact |
+| **Take-home / written design** | A design document within a deadline | Structure like a real design doc: context, goals, non-goals, options, decision, risks |
 
-## What changes by level
+Most are run on a virtual whiteboard (Excalidraw, Miro or a company tool). Practise on the same kind of tool.
 
-- **Mid-level (L4 / SDE II):** a complete, working design, with sensible choices for the database, caching and APIs. It's fine if the interviewer leads the deep dives.
-- **Senior (L5):** you identify the bottlenecks yourself, go deep on two or three areas, and justify choices with trade-offs and rough numbers. You handle failure cases without being prompted.
-- **Staff+ (L6+):** you drive the whole conversation, spot the one or two decisions that really matter, and bring in operational concerns such as migrations, cost, multi-region deployment and team boundaries. Breadth across alternatives is expected.
+## 3. How you're scored
 
-<Callout type="warning" title="The most common failure">
-Candidates rarely fail for not knowing a technology. They fail because they **run out of time** (spending 20 minutes on requirements), **stay too shallow** (a box labelled "database" and nothing more), or **don't respond to hints**. The [delivery framework](/learn/hld/delivery-framework/) fixes the first two. Listening fixes the third.
-</Callout>
+Interviewers usually fill in a rubric along these lines:
 
-## How to prepare
+| Dimension | Strong signal | Weak signal |
+|---|---|---|
+| **Problem navigation** | Clarifies scope, prioritises the core use cases, keeps a steady pace through a clear structure | Dives into components before knowing what's being built; gets lost in one area |
+| **Solution design** | A coherent design that satisfies every stated requirement; each component has a reason to exist | Boxes with no purpose; requirements quietly unmet |
+| **Technical depth** | Explains how components work and fail, with numbers: indexes, replication, partitioning, consistency | "We'll use Kafka for scale" with no explanation |
+| **Trade-offs** | Names alternatives and justifies choices against the requirements | One option presented as the only option |
+| **Communication** | Thinks aloud, checks in, adapts to hints, keeps the board readable | Long silences; argues with the interviewer; messy board |
+| **Operational maturity** (senior+) | Failure modes, monitoring, deployments, migrations, cost | Only the happy path |
 
-Study in three layers. Each one builds on the one before.
+## 4. What changes by level
+
+| | Mid-level (L4 / SDE II) | Senior (L5) | Staff+ (L6+) |
+|---|---|---|---|
+| **Who drives** | Interviewer guides deep dives | You propose most deep dives | You run the session; interviewer mostly observes |
+| **Breadth vs. depth** | Complete, correct design; reasonable defaults | Depth in 2–3 hard areas with numbers | Depth where it matters most, plus breadth across alternatives |
+| **Trade-offs** | Knows the main options | Justifies choices quantitatively | Frames decisions by risk, cost and reversibility |
+| **Failure handling** | Basic redundancy | Proactively covers failures, retries, consistency | Cascading failures, multi-region, recovery and migration plans |
+| **Beyond the tech** | — | Some operational awareness | Team boundaries, rollout strategy, cost, long-term evolution |
+
+**What the difference sounds like:**
+- Mid-level: "I'll add a Redis cache in front of the database to make reads faster."
+- Senior: "Reads are 100x writes and the hot set is about 40 GB, so a Redis cluster with cache-aside and a 5-minute TTL gets us about a 95% hit rate. I'll handle stampedes on viral posts with request coalescing."
+- Staff: "The real risk here isn't read latency; it's consistency between the feed and deletions, because deleted posts showing up in feeds is a trust and legal issue. Let me design invalidation first, then size the cache."
+
+## 5. The preparation layers
 
 ```mermaid
 flowchart LR
-  A[Core concepts<br/>caching, sharding, CAP…] --> B[Patterns<br/>scaling reads, contention…]
-  B --> C[Problem breakdowns<br/>URL shortener, Uber…]
-  C --> D[Mock interviews<br/>out loud, timed]
+  F[1. Delivery<br/>framework] --> C[2. Core<br/>concepts]
+  C --> P[3. Patterns]
+  P --> T[4. Key<br/>technologies]
+  T --> B[5. Problem<br/>breakdowns]
+  B --> M[6. Timed mock<br/>interviews]
+  M -. gaps found .-> C
 ```
 
-1. **Core concepts (week 1).** Learn the building blocks until you can explain each one in two minutes: networking, APIs, data modeling, indexing, caching, sharding, consistency.
-2. **Patterns and technologies (week 2).** Most problems are combinations of a few recurring patterns, such as scaling reads, handling contention, or real-time updates. Learn what Redis, Kafka, Postgres and Cassandra are each good at.
-3. **Problem breakdowns (weeks 3–4).** Work through 10–15 classic problems. For each one, **try it yourself first** using [practice mode](/problems/), then compare with the reference answer.
-4. **Mock interviews (throughout).** Explain designs out loud to a friend, a peer, or even a rubber duck. Talking through a design is a separate skill from reading about one, and it only improves with practice.
+1. **[Delivery framework](/learn/hld/delivery-framework/):** a repeatable structure, so your energy goes into the problem, not into deciding what to do next.
+2. **Core concepts:** networking, APIs, data modeling, indexing, caching, sharding, consistent hashing, consistency. Aim to explain each in two minutes **and** go 10 minutes deep.
+3. **Patterns:** scaling reads and writes, real-time updates, contention, multi-step processes, large files, long-running tasks. Most problems are combinations of these.
+4. **Key technologies:** what Postgres, Redis, Kafka, Cassandra, DynamoDB and Elasticsearch are each good and bad at, and their key internals.
+5. **Problem breakdowns:** 10–20 classic problems. **Attempt each first** in [practice mode](/problems/), then compare with the reference answer.
+6. **Mock interviews:** with peers or out loud to yourself, timed, on a whiteboard tool. Review what you missed and loop back to the concepts.
 
-<Callout type="tip" title="A realistic schedule">
-- **2 weeks, about 1 hour a day:** the delivery framework, all core concepts, the patterns, and 5 problems (URL shortener, rate limiter, news feed, chat, ticket booking).
-- **4–6 weeks:** everything on this site plus 3–5 timed mock interviews.
-</Callout>
+## 6. Study plans
 
-## Habits that separate strong candidates
+### Two weeks (about 1.5 hours a day): the essentials
 
-- **Start simple, then evolve.** Get a working design on the board first, then scale it. A sophisticated design that doesn't meet a basic requirement scores worse than a simple one that does.
-- **Use numbers to make decisions.** "4,000 reads a second fits comfortably on one Postgres instance with a cache" is a decision; "we'll need lots of servers" isn't.
-- **Name the trade-off every time** you choose between options.
-- **Don't name-drop.** Saying "Kafka" earns nothing unless you can explain why it fits this problem better than a simple queue.
-- **Treat the interviewer as a teammate.** Their questions are hints about where they want you to go deeper.
+| Days | Focus |
+|---|---|
+| 1–2 | Introduction, delivery framework, numbers to know |
+| 3–6 | Core concepts (two a day) |
+| 7–9 | Patterns (two or three a day) |
+| 10–14 | Five problems: URL shortener, rate limiter, news feed, chat, ticket booking (one a day, timed, then review) |
+
+### Four weeks: solid preparation
+
+- **Week 1:** framework, numbers, all core concepts.
+- **Week 2:** all patterns plus Redis, Kafka, Postgres, Cassandra/DynamoDB.
+- **Week 3:** eight to ten problem breakdowns across product and infrastructure types.
+- **Week 4:** three to five timed mock interviews; re-do the problems you struggled with; revise weak concepts.
+
+### Eight weeks or more: senior and staff depth
+
+Everything above, plus: the advanced topics, the remaining technologies, 20+ problems, two or three foundational papers (Dynamo, Bigtable, Spanner, Kafka, the memcache paper), selected chapters of *Designing Data-Intensive Applications*, engineering blogs on real systems, and weekly mock interviews.
+
+## 7. How to practise effectively
+
+- **Recall beats re-reading.** Close the page and design the system from scratch against a timer. Reading a solution builds recognition; interviews test recall.
+- **Talk out loud**, even alone. Explaining is a separate skill, and it's the one being graded. Record yourself once and watch it back: you'll spot filler, silences and unclear explanations immediately.
+- **Practise estimation until it's quick**: QPS, storage, bandwidth, cache size, in under two minutes.
+- **Keep an error log:** after each practice session, write down what you missed (forgot the read-your-writes issue, no plan for hot keys, ran out of time on the API) and review it before the next one.
+- **Spaced repetition** for numbers and key facts (latency table, Kafka guarantees, isolation levels).
+- **Mock with peers** and swap roles. Being the interviewer teaches you what good answers sound like.
+
+## 8. Communication scripts that work
+
+| Situation | What to say |
+|---|---|
+| Starting | "Before designing, let me make sure I understand what we're building and at what scale." |
+| Scoping | "I'll focus on posting, following and the home feed, and leave search and DMs out. Does that match what you'd like to see?" |
+| Transitions | "Requirements are settled. I'll do quick estimates, then the API." |
+| Making a choice | "Two options here: X and Y. I'll go with X because of our requirement for Z, accepting the cost of W." |
+| Deferring | "There's a scaling concern with this table; I'll note it and come back in the deep dives." |
+| Proposing deep dives (senior+) | "The two riskiest parts are fan-out for celebrities and feed consistency after deletes. Which would you like first?" |
+| Not knowing something | "I haven't used that directly, but here's how I'd reason about it…" (then reason from first principles) |
+| Receiving a hint | "Good point. If that's the bottleneck, then…" (adapt; don't defend the old design) |
+| Disagreeing | "I see the appeal of that. My concern is X. Would it be OK if I go with Y and mention X as the alternative?" |
+| Wrapping up | "To summarise: the design meets the requirements like this… With more time, I'd look at X and Y." |
+
+## 9. Whiteboarding technique
+
+- **Lay out the board in zones:** requirements and estimates in the top left, API and entities on the left, the architecture in the centre, deep-dive notes on the right.
+- **Draw left to right** in request order: client → edge → services → data stores.
+- **Label every arrow** with what flows (HTTP, events, CDC) and every store with what it holds.
+- **Keep the board current:** when a deep dive changes the design, update the diagram, don't just talk about it.
+- **Use colour or shape sparingly and consistently:** one colour for synchronous calls, another for asynchronous ones.
+
+## 10. Failure modes and how to avoid them
+
+| Failure | Symptom | Fix |
+|---|---|---|
+| **Running out of time** | Still on requirements at 15 minutes; no deep dives | Follow the time budget; keep requirements to 3–4 items |
+| **Staying shallow** | Generic boxes ("Service", "DB") and no internals | For every component, be ready to say how it works, scales and fails |
+| **Over-engineering** | Kafka, microservices and sharding for 100 QPS | Let the numbers decide; start simple, then evolve |
+| **Ignoring hints** | Interviewer asks "what if a celebrity posts?" twice | Treat every question as a pointer to what they want to assess |
+| **Pattern-matching blindly** | Reciting a memorised design that doesn't fit the stated requirements | Re-read the requirements before each major decision |
+| **Silence** | Long pauses while thinking | Think aloud: "I'm weighing X against Y…" |
+| **Name-dropping** | "Use Cassandra" with no reason | Always attach the *why* and the trade-off |
+
+## 11. On the day
+
+- Confirm the format and the whiteboard tool in advance; test your setup.
+- Have a blank template ready in your head: requirements → estimates → API → design → deep dives.
+- Keep water and a notepad nearby; glance at the clock at the planned checkpoints (about 10, 20 and 30 minutes).
+- In the last two minutes, **summarise** the design and name what you'd improve next. Ending on a clear summary leaves a strong final impression.
+
+## 12. Where to go deeper
+
+- **Books:** Kleppmann, *Designing Data-Intensive Applications*; Google's *Site Reliability Engineering* (free online); Petrov, *Database Internals*.
+- **Papers:** Dynamo, Bigtable, Spanner, Kafka, *Scaling Memcache at Facebook*, Raft.
+- **Engineering blogs:** the engineering blogs of large-scale companies (Netflix, Uber, Meta, Discord, Slack, Stripe, Cloudflare, Shopify and others) describe real trade-offs at scale.
+- **This site:** every core concept and pattern page goes to architect level; use the "In the interview" callouts and level tables as your checklist.
 
 <Quiz questions={[
-  { q: "What do system design interviews primarily evaluate?", options: ["Memorised architectures of famous companies", "How you reason: structure, depth, trade-offs and communication", "Whether you can write production code", "Knowledge of the latest cloud services"], answer: 1, explanation: "There's no single correct design. Interviewers score how you get to your answer." },
-  { q: "Which is most expected of a senior candidate but not a mid-level one?", options: ["Drawing a working high-level design", "Choosing a database", "Proactively identifying bottlenecks and going deep with trade-offs", "Defining an API"], answer: 2, explanation: "Mid-level candidates need a working design; seniors should find and resolve the hard parts themselves." },
-  { q: "What's the best way to use a problem breakdown when studying?", options: ["Read it several times until memorised", "Attempt the problem yourself under time pressure first, then compare", "Skip to the deep dives", "Only read the diagrams"], answer: 1, explanation: "Recall under pressure is what the interview tests. Reading alone builds recognition, not recall." }
+  { q: "What do system design interviews primarily evaluate?", options: ["Memorised architectures of famous companies", "How you reason: structure, depth, trade-offs and communication", "Coding speed", "Knowledge of the newest cloud services"], answer: 1, explanation: "There's no single correct design; the rubric scores the reasoning that gets you to one." },
+  { q: "What most clearly separates a senior answer from a mid-level one?", options: ["Using more technologies", "Proactively finding the hard parts and resolving them with numbers and trade-offs", "Drawing faster", "Skipping requirements"], answer: 1, explanation: "Seniors find and justify; mid-level candidates complete a working design." },
+  { q: "What's the most effective way to study a problem breakdown?", options: ["Read it several times", "Attempt it yourself, timed and out loud, then compare and log what you missed", "Memorise the diagram", "Skip to the deep dives"], answer: 1, explanation: "Active recall under pressure is what the interview tests." },
+  { q: "The interviewer asks 'what happens if a celebrity with 50M followers posts?'. What's the best response?", options: ["Say your design already handles it and move on", "Treat it as a hint: analyse fan-out cost and adapt the design (e.g. hybrid push/pull)", "Ask to skip the question", "Add more servers"], answer: 1, explanation: "Interviewer questions point at what they want to assess; adapting shows judgement." },
+  { q: "Which is an example of over-engineering?", options: ["Using Postgres with read replicas for 2k QPS", "Kafka, 20 microservices and sharding for a 100 QPS internal tool", "Adding a CDN for static assets", "Using cursor pagination"], answer: 1, explanation: "Let the numbers justify complexity; start simple." }
 ]} />
 
 ## Next
 
-Read [the delivery framework](/learn/hld/delivery-framework/): the structure you'll use for every problem on this site.
+Read [the delivery framework](/learn/hld/delivery-framework/): the structure every problem on this site follows.
