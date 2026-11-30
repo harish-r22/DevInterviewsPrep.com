@@ -1,0 +1,224 @@
+---
+title: Cassandra
+description: An architect-level guide to Apache Cassandra (and ScyllaDB), covering the data model, ring architecture, write and read paths, compaction, tunable consistency, repair and tombstones, lightweight transactions, query-first modeling, operations, use cases, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: hard
+tags: [cassandra, scylladb, wide-column, nosql, lsm, distributed-databases]
+order: 43
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Cassandra is a **leaderless, wide-column database** built for **very high write throughput, linear horizontal scale and multi-datacenter availability**, descended from Amazon's Dynamo (distribution) and Google's Bigtable (storage).
+- Data is distributed by **partition key** on a **token ring** and ordered inside a partition by **clustering columns**. **Every query must target a partition**: you design **one table per query**.
+- Writes are cheap (commit log + memtable, flushed to immutable **SSTables**); reads may merge several SSTables, helped by **Bloom filters** and **compaction**.
+- **Tunable consistency** per query (`ONE`, `QUORUM`, `LOCAL_QUORUM`, `ALL`); `R + W > RF` gives read-your-writes for acknowledged writes. **Lightweight transactions** (Paxos) exist but are expensive.
+- Watch **partition size, tombstones, repair and hot partitions**. ScyllaDB is a C++ rewrite with the same model and higher per-node throughput.
+</TLDR>
+
+## 1. When Cassandra fits
+
+| Great fit | Poor fit |
+|---|---|
+| Write-heavy workloads: events, messages, IoT, metrics, activity feeds | Ad-hoc queries, joins, analytics across partitions |
+| Known access patterns that map to partition lookups and in-partition range scans | Transactions spanning many rows or partitions |
+| Multi-datacenter, always-on availability | Strong consistency everywhere at low latency |
+| Linear scale: add nodes for more capacity | Small datasets (Postgres is simpler) |
+| Time-ordered data with TTLs | Heavy delete or update-in-place workloads (tombstones) |
+
+Real-world examples: Discord stored messages in Cassandra (and later moved to ScyllaDB), Netflix uses it extensively, and Apple runs very large Cassandra fleets.
+
+## 2. Data model
+
+```sql
+CREATE KEYSPACE chat WITH replication = {
+  'class': 'NetworkTopologyStrategy', 'us_east': 3, 'eu_west': 3
+};
+
+CREATE TABLE chat.messages_by_channel (
+  channel_id  bigint,
+  bucket      int,            -- 10-day time bucket keeps partitions bounded
+  message_id  timeuuid,       -- time-ordered, unique
+  author_id   bigint,
+  body        text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+```
+
+| Concept | Meaning |
+|---|---|
+| **Keyspace** | Namespace with a replication strategy (replicas per datacenter) |
+| **Partition key** `(channel_id, bucket)` | Hashed to a token; decides which nodes store the partition. All rows of a partition live together |
+| **Clustering columns** `message_id` | Sort order **within** the partition, enabling efficient range scans and `LIMIT` |
+| **Primary key** | Partition key + clustering columns; uniquely identifies a row |
+| **Wide partition** | Many rows under one partition key (e.g. all messages in a channel bucket) |
+
+**Writes are upserts:** `INSERT` and `UPDATE` both write cells; there's no read-before-write and no "row already exists" check (unless you use a lightweight transaction).
+
+## 3. Architecture: the ring
+
+```mermaid
+flowchart LR
+  C[Client driver<br/>token-aware] --> CO[Coordinator node]
+  CO --> R1[(Replica 1)]
+  CO --> R2[(Replica 2)]
+  CO --> R3[(Replica 3)]
+  subgraph Ring["Token ring (vnodes), gossip membership"]
+    R1
+    R2
+    R3
+    N4[(Node 4)]
+    N5[(Node 5)]
+  end
+```
+
+- **Leaderless / masterless:** every node is equal; any node can **coordinate** any request.
+- **Token ring with virtual nodes:** the partition key is hashed (Murmur3) to a token; each node owns token ranges. See [consistent hashing](/learn/hld/consistent-hashing/).
+- **Replication:** `NetworkTopologyStrategy` places RF replicas per datacenter, spread across racks (availability zones) using a **snitch** that knows the topology.
+- **Gossip** spreads membership and health state; a failure detector marks nodes down.
+- **Token-aware drivers** send requests straight to a replica, saving a hop.
+
+## 4. Write path: why writes are fast
+
+1. Append to the **commit log** (sequential, for durability).
+2. Write to the in-memory **memtable** (sorted by partition and clustering key).
+3. Acknowledge to the coordinator, which acknowledges to the client once the requested **consistency level** of replicas has responded.
+4. When full, the memtable is flushed to an immutable **SSTable** on disk.
+
+No random I/O, no reads, no locks on the write path. A node sustains tens of thousands of writes per second or more (ScyllaDB typically several times higher per node).
+
+## 5. Read path
+
+1. The coordinator sends the read to enough replicas for the consistency level.
+2. Each replica checks the **memtable**, then SSTables, using **Bloom filters** to skip SSTables that can't contain the partition, and partition indexes to find the data inside a file.
+3. Cell versions are **merged by timestamp** (last write wins per cell).
+4. If replicas disagree, the coordinator returns the newest value and **repairs** stale replicas (read repair).
+
+Reads are more expensive than writes, especially when a partition's data is spread across many SSTables. That's what compaction addresses.
+
+## 6. Compaction
+
+Compaction merges SSTables, discards overwritten cells and expired tombstones, and keeps reads efficient.
+
+| Strategy | How | Best for | Trade-off |
+|---|---|---|---|
+| **Size-tiered (STCS)** | Merge SSTables of similar size | Write-heavy, general purpose | Temporary space amplification (needs free disk); reads may touch several SSTables |
+| **Leveled (LCS)** | Non-overlapping levels; each partition in few SSTables | Read-heavy, update-heavy | More write amplification (more I/O) |
+| **Time-window (TWCS)** | SSTables grouped per time window; whole windows expire together | Time series with TTLs | Bad if data arrives far out of order or is updated later |
+| **Unified (UCS, Cassandra 5.0)** | Configurable strategy that can behave like tiered or leveled | Adapts per workload | Newer |
+
+## 7. Tunable consistency
+
+Consistency is chosen **per request**:
+
+| Level | Replicas that must respond (RF=3) | Use |
+|---|---|---|
+| `ONE` / `LOCAL_ONE` | 1 | Fastest, most available; stale reads possible |
+| `QUORUM` | 2 of 3 (across all DCs: majority of total replicas) | Balanced |
+| **`LOCAL_QUORUM`** | Majority in the **local** datacenter | The standard for multi-DC: strong-ish locally, no cross-DC latency |
+| `EACH_QUORUM` | Majority in **every** DC (writes) | Cross-DC durability at high latency |
+| `ALL` | All replicas | Rarely used; any node down fails the request |
+
+**`R + W > RF`** (e.g. `QUORUM` writes + `QUORUM` reads with RF=3) means a read overlaps the latest **acknowledged** write. It's still not linearizable under concurrent writes or failed partial writes (last-write-wins by timestamp; clock skew matters).
+
+## 8. Keeping replicas in sync: hints, repair and tombstones
+
+- **Hinted handoff:** if a replica is down during a write, the coordinator stores a hint and replays it when the node returns (for a limited window, by default about 3 hours).
+- **Read repair:** fixes inconsistencies discovered during reads.
+- **Anti-entropy repair** (`nodetool repair`, or automated tooling such as Reaper): compares replicas with Merkle trees and streams differences. Run it **regularly**, at least within `gc_grace_seconds`.
+- **Tombstones:** deletes write a marker, not an immediate removal. Tombstones are purged only after `gc_grace_seconds` (default 10 days) **and** compaction. If a replica misses a delete and repair doesn't run within that window, the deleted data can **come back to life** ("zombie data").
+- **Tombstone-heavy reads** (scanning many deleted cells) are slow and can hit failure thresholds. Avoid queue-like tables where you insert and delete constantly.
+
+## 9. Lightweight transactions, batches and counters
+
+- **Lightweight transactions (LWT):** `INSERT … IF NOT EXISTS`, `UPDATE … IF balance = 100` use Paxos among replicas: linearizable for that partition, but **several round trips**, so roughly 4x slower or worse. Use them sparingly (unique usernames, claim-once operations).
+- **Batches:** a **logged batch** guarantees that all statements eventually apply (atomicity across partitions), but it isn't isolated and costs extra work. Batches are **not** a performance optimisation across partitions; use them for keeping denormalised tables consistent. Unlogged batches to a single partition are efficient.
+- **Counters:** a special column type for distributed increments. They're not idempotent (a retried increment may double-count), so use them for approximate metrics only.
+- **Accord**, a newer transaction protocol for general multi-partition ACID transactions, is in development in the Cassandra project.
+
+## 10. Query-first modeling rules
+
+1. **List the queries first**; create **one table per query** (duplicating data is normal).
+2. **Every query must specify the full partition key.** Avoid `ALLOW FILTERING` in production: it scans.
+3. **Bound partition size:** a common guideline is to stay under about 100 MB and roughly 100k rows per partition. Use **time buckets** or other sub-keys for unbounded growth.
+4. **Spread load:** high-cardinality partition keys; split hot keys.
+5. **Use clustering columns** for sort order and range scans within a partition.
+6. **Keep denormalised tables in sync** at write time (logged batches, or application-level writes to each table).
+7. **Secondary indexes:** classic secondary indexes and materialized views have long been discouraged at scale; Cassandra 5.0's **Storage-Attached Indexes (SAI)** are much better but still scatter across nodes unless combined with the partition key. Prefer purpose-built tables for hot queries.
+
+**Example: chat.**
+
+| Query | Table | Key |
+|---|---|---|
+| Latest messages in a channel | `messages_by_channel` | `((channel_id, bucket), message_id DESC)` |
+| A user's channels by recent activity | `channels_by_user` | `((user_id), last_activity DESC, channel_id)` |
+| Message by ID (for edits) | `messages_by_id` | `((message_id))` with channel and bucket |
+
+## 11. Operations
+
+- **Adding nodes:** a new node takes token ranges and **streams** data from existing replicas; run cleanup on the old owners afterwards. Plan capacity early, because streaming large datasets takes time.
+- **Disk headroom:** compaction needs free space (STCS can temporarily need a lot more). Don't run disks near full.
+- **JVM tuning and GC pauses** (Cassandra runs on the JVM); ScyllaDB avoids this with a C++, shard-per-core design.
+- **Repairs on a schedule**; monitor pending compactions, dropped messages, tombstone warnings, read and write latency per table, and partition size outliers.
+- **Multi-DC:** `LOCAL_QUORUM` for latency; asynchronous cross-DC replication through the normal replication path; `EACH_QUORUM` only when needed.
+
+## 12. Performance intuition
+
+- Writes: low single-digit milliseconds at `LOCAL_QUORUM`; tens of thousands of writes per second per node (more on ScyllaDB).
+- Reads by partition key with a clustering range: single-digit milliseconds when partitions are well-sized and compaction is healthy.
+- Linear scaling: doubling nodes roughly doubles throughput, if the data model spreads load evenly.
+
+## 13. Pitfalls
+
+- Modeling like a relational database (entity tables, then queries that need joins or scans).
+- **Huge or unbounded partitions** (a channel with five years of messages in one partition).
+- **Hot partitions** from low-cardinality or skewed keys.
+- **Tombstone storms** from frequent deletes, TTL churn, or null writes.
+- Skipping **repair**, leading to inconsistency and zombie data.
+- Overusing **LWT** or multi-partition logged batches for performance.
+- `ALLOW FILTERING` or secondary indexes on hot paths.
+
+## 14. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **ScyllaDB** | Same model and CQL, higher throughput per node, lower tail latency, fewer nodes |
+| **DynamoDB** | Fully managed key-value / wide-column with no cluster operations |
+| **Bigtable / HBase** | Huge sparse tables with range-partitioned row keys; Hadoop / GCP ecosystems |
+| **Time-series databases** | Metrics with downsampling and time-based queries |
+| **Postgres / distributed SQL** | When you need transactions, joins or flexible queries more than raw write scale |
+
+## 15. Talking about Cassandra in an interview
+
+- Justify it with **write volume** or **multi-DC availability**: "2M messages a second globally, always-on in two regions."
+- Show the **table per query** with **partition and clustering keys**, and how you **bound partitions** (time buckets).
+- State **consistency levels**: "`LOCAL_QUORUM` for reads and writes with RF=3 per region."
+- Mention **tombstones and repair** if deletes or TTLs are involved.
+- Call out what it **can't** do (no joins, limited transactions), and where you'd use something else (search via Elasticsearch, analytics via a warehouse).
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows it's write-optimised and partition-key-based; a sensible table design |
+| Senior | Query-first modeling with bounded partitions, consistency levels, compaction choice, tombstones |
+| Staff+ | Multi-DC topology, repair and operational strategy, capacity planning, Cassandra vs. ScyllaDB vs. DynamoDB trade-offs |
+
+<Quiz questions={[
+  { q: "Why are Cassandra writes so fast?", options: ["Writes go to a single master", "Writes append to a commit log and an in-memory memtable with no read-before-write; SSTables are flushed sequentially", "Writes skip durability", "Writes use B-tree updates in place"], answer: 1, explanation: "The LSM-style write path avoids random I/O and reads." },
+  { q: "A chat channel's partition grows forever. Standard fix?", options: ["Add a secondary index", "Add a time bucket to the partition key: ((channel_id, bucket), message_id)", "Use ALLOW FILTERING", "Increase RF"], answer: 1, explanation: "Bucketing bounds partition size while keeping single-partition reads per window." },
+  { q: "RF=3 per DC. Which consistency level gives quorum guarantees locally without cross-DC latency?", options: ["ONE", "LOCAL_QUORUM", "EACH_QUORUM", "ALL"], answer: 1, explanation: "LOCAL_QUORUM waits for a majority of replicas in the local datacenter only." },
+  { q: "What causes 'zombie' data to reappear in Cassandra?", options: ["Compaction bugs", "A replica missed a delete and repair didn't run before gc_grace_seconds expired, so the tombstone was purged elsewhere", "LWT failures", "Too many vnodes"], answer: 1, explanation: "Run repair within gc_grace_seconds so every replica sees the tombstone." },
+  { q: "When should you use lightweight transactions (IF NOT EXISTS)?", options: ["For every write", "Sparingly, for claim-once operations like unique usernames, because Paxos adds several round trips", "For batch performance", "Never: they don't exist"], answer: 1, explanation: "LWTs are linearizable per partition but much slower than normal writes." },
+  { q: "Which compaction strategy suits time-series data with TTLs?", options: ["Size-tiered", "Leveled", "Time-window", "None"], answer: 2, explanation: "TWCS groups data by time window so expired windows drop together cheaply." }
+]} />
+
+## Related
+
+- [Data modeling](/learn/hld/data-modeling/) · [Database indexing](/learn/hld/database-indexing/) · [Consistent hashing](/learn/hld/consistent-hashing/) · [CAP theorem & consistency](/learn/hld/cap-theorem/) · [DynamoDB](/learn/hld/dynamodb/)
+
+## Further reading
+
+- Lakshman & Malik, *Cassandra: A Decentralized Structured Storage System* (2010)
+- DeCandia et al., *Dynamo* (SOSP 2007) and Chang et al., *Bigtable* (OSDI 2006)
+- [Apache Cassandra documentation](https://cassandra.apache.org/doc/latest/)
+- Discord Engineering, *How Discord stores billions of messages* (2017) and *How Discord stores trillions of messages* (2023)

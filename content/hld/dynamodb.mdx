@@ -1,0 +1,208 @@
+---
+title: DynamoDB
+description: An architect-level guide to Amazon DynamoDB, covering the data model, partitions and capacity, consistency, primary keys and secondary indexes, operations and limits, conditional writes and transactions, Streams and TTL, global tables, DAX, single-table design patterns, hot partitions, cost, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: medium
+tags: [dynamodb, aws, key-value, nosql, serverless, single-table-design]
+order: 44
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- DynamoDB is a **fully managed, serverless key-value and document database** with **single-digit millisecond** latency at virtually any scale, priced per request or provisioned capacity.
+- Every item has a **partition key** (and optionally a **sort key**); data is hashed across **partitions**, each with throughput limits (about **3,000 read units and 1,000 write units per second**). **Hot keys** are the main scaling risk.
+- Reads are **eventually consistent by default**; **strongly consistent** reads are available on the table and LSIs, but **not on GSIs**.
+- Powerful primitives: **conditional writes, atomic counters, ACID transactions (up to 100 items), Streams, TTL, global tables, DAX**.
+- You must **know your access patterns up front**. Design keys and indexes around them (often with **single-table design**) and push analytics elsewhere.
+</TLDR>
+
+## 1. When DynamoDB fits
+
+| Great fit | Poor fit |
+|---|---|
+| Key-value and item-collection access at large or unpredictable scale | Ad-hoc queries, joins, reporting |
+| Serverless architectures (Lambda, API Gateway) with spiky traffic | Access patterns still unknown or changing fast |
+| Session stores, carts, user profiles, metadata, idempotency keys, leaderboards (with care), IoT state | Items larger than 400 KB (store blobs in S3) |
+| Multi-region active-active apps (global tables) | Complex multi-entity transactions at high volume |
+| Teams that want zero database operations | Workloads needing full-text search or heavy aggregation |
+
+## 2. Data model
+
+- **Table** of **items** (up to **400 KB** each), each a set of attributes (strings, numbers, binary, booleans, lists, maps, sets).
+- **Primary key:**
+  - **Simple:** partition key (PK) only. Items are looked up by exact key.
+  - **Composite:** partition key + **sort key (SK)**. Items with the same PK form an **item collection**, stored together and sorted by SK, so you can query ranges (`begins_with`, `between`, `>`).
+- **Schemaless** apart from the key attributes and index keys.
+
+## 3. Partitions and capacity
+
+DynamoDB hashes the partition key to assign items to **partitions** (storage nodes replicated across three availability zones).
+
+| Per partition (approximate limits) | |
+|---|---|
+| Storage | ~10 GB |
+| Reads | ~3,000 read capacity units/s |
+| Writes | ~1,000 write capacity units/s |
+
+| Unit | Definition |
+|---|---|
+| **1 WCU** | One write per second of an item up to 1 KB |
+| **1 RCU** | One strongly consistent read per second up to 4 KB, or **two** eventually consistent reads |
+| Transactional ops | Cost 2x the normal units |
+
+**Capacity modes:**
+- **On-demand:** pay per request, scales instantly for most traffic patterns; best for unpredictable or spiky workloads.
+- **Provisioned** (with auto scaling): cheaper for steady, predictable load; requests beyond capacity are **throttled**.
+
+**Scaling behaviour:** partitions **split** as data or throughput grows. **Adaptive capacity** shifts throughput toward hot partitions, and DynamoDB can isolate very hot items into their own partitions. But a **single item or partition key** still can't exceed the per-partition limits, so design keys to spread load.
+
+## 4. Consistency
+
+| Read type | Behaviour | Available on |
+|---|---|---|
+| **Eventually consistent** (default) | May return slightly stale data (usually consistent within about a second) | Table, LSI, GSI |
+| **Strongly consistent** | Reflects all prior successful writes | Table and LSI only (not GSIs; not across regions for standard global tables) |
+| **Transactional** | ACID across up to 100 items | `TransactGetItems` / `TransactWriteItems` |
+
+## 5. Secondary indexes
+
+| | Local secondary index (LSI) | Global secondary index (GSI) |
+|---|---|---|
+| Key | Same partition key, **different sort key** | **Any** partition and sort key |
+| When created | **Only at table creation** | Any time |
+| Consistency | Strong or eventual | **Eventual only** |
+| Capacity | Shares the table's | Its own throughput |
+| Limits | Item collection (PK) capped at 10 GB | Up to 20 GSIs per table (default quota) |
+| Use | Alternative sort order within a partition | New access patterns by other attributes |
+
+**GSI gotchas:**
+- GSIs are updated **asynchronously**, so reads lag slightly.
+- If a GSI can't keep up with writes (under-provisioned or a hot GSI key), it can **throttle writes to the base table**.
+- **Sparse indexes:** only items that have the GSI key attribute appear in the index. This is a powerful pattern, e.g. `GSI1PK = "OPEN#ticket"` set only on open tickets, giving a tiny index of open items.
+- **Projections:** project only the attributes you need to keep GSIs small and cheap.
+
+## 6. Operations and limits
+
+| Operation | What it does | Notes |
+|---|---|---|
+| `GetItem` | One item by full primary key | Cheapest read |
+| `Query` | Items in **one partition key**, with optional sort-key conditions | Up to **1 MB per page**; paginate with `LastEvaluatedKey` |
+| `Scan` | Reads the **whole table** (or index) | Expensive and slow; avoid on hot paths (parallel scans exist for exports) |
+| `PutItem` / `UpdateItem` / `DeleteItem` | Single-item writes, optional **condition expressions** | `UpdateItem` supports atomic `ADD`/`SET` expressions |
+| `BatchGetItem` / `BatchWriteItem` | Up to 100 reads / 25 writes per call | Not atomic; handle unprocessed items |
+| `TransactWriteItems` / `TransactGetItems` | Up to **100** items, ACID | 2x capacity cost; conflicts cause cancellations |
+| `ExecuteStatement` (PartiQL) | SQL-like syntax | Same underlying access patterns |
+
+**Filter expressions** run **after** items are read, so they reduce what's returned, not what you pay for or the 1 MB page limit. Model keys so queries read only what you need.
+
+## 7. Correctness primitives
+
+- **Conditional writes:** `PutItem … ConditionExpression attribute_not_exists(PK)` (create-if-absent: idempotency keys, unique usernames); `UpdateItem … ConditionExpression stock > :zero` (no overselling); `version = :expected` (optimistic locking).
+- **Atomic counters:** `UpdateItem SET views = views + :one` (not idempotent on retries; fine for approximate counts).
+- **Transactions:** e.g. create an order **and** decrement stock **and** write an idempotency record atomically.
+
+```text
+TransactWriteItems:
+  Put    PK=ORDER#981  SK=META        condition: attribute_not_exists(PK)
+  Update PK=SKU#ABC    SK=STOCK       SET qty = qty - 1   condition: qty > 0
+  Put    PK=IDEMP#key  SK=IDEMP       condition: attribute_not_exists(PK)
+```
+
+## 8. Streams, TTL and integrations
+
+- **DynamoDB Streams:** an ordered change log per item (insert, modify, remove with old/new images), retained for 24 hours. Trigger **Lambda** functions or stream consumers for CDC: update search indexes, aggregates, caches, or send events. (Kinesis Data Streams integration offers longer retention.)
+- **TTL:** set an epoch-seconds attribute and DynamoDB deletes expired items automatically, typically within a few days of expiry and at no write cost. Filter out expired-but-not-yet-deleted items in reads if precision matters. Deletions appear in Streams (useful for archiving expired items to S3).
+- **Point-in-time recovery** (continuous backups for the last 35 days) and on-demand backups.
+- **Export to S3** (without consuming read capacity) for analytics with Athena, Glue or a warehouse.
+
+## 9. Global tables (multi-region)
+
+- **Active-active replication** across regions: every region accepts writes, replicated asynchronously (typically within about a second).
+- Concurrent writes to the same item in different regions resolve with **last-writer-wins**, so avoid multi-region concurrent updates for data like inventory or balances, or route writes for each item to a **home region**.
+- AWS has also introduced a **multi-region strong consistency** option for global tables, which trades write latency for strongly consistent reads across regions. Check current availability and constraints.
+
+## 10. DAX (DynamoDB Accelerator)
+
+An in-memory, write-through cache cluster in front of DynamoDB with a compatible API, giving **microsecond** reads for eventually consistent read-heavy workloads. Strongly consistent reads bypass it. Alternatively, use ElastiCache with cache-aside for more control.
+
+## 11. Design patterns
+
+| Pattern | How | Example |
+|---|---|---|
+| **Single-table design** | Several entity types share one table with generic `PK`/`SK`; related items share a PK to form item collections | `PK=USER#42`: `SK=PROFILE`, `SK=ORDER#2026-11-29#981` |
+| **Hierarchical sort keys** | Encode a hierarchy in the SK and query by prefix | `SK=COUNTRY#US#STATE#WA#CITY#Seattle` |
+| **Adjacency list** | Model many-to-many by items per edge + an inverted GSI | `PK=GROUP#7, SK=USER#42` and GSI `PK=USER#42, SK=GROUP#7` |
+| **Sparse GSI** | Only "interesting" items carry the GSI key | Open tickets, unprocessed jobs, featured products |
+| **Write sharding** | Append a random or calculated suffix to hot partition keys | `PK=VOTES#candidateA#7` (0–9), sum on read |
+| **Time-ordered sort keys** | ISO timestamps or ULIDs in the SK for range queries | `SK=EVENT#2026-11-29T18:00:00Z#…` |
+| **Optimistic locking** | `version` attribute + condition expression | Edit conflicts |
+| **Idempotency table** | Conditional put of the request key with a TTL | Payment and order APIs |
+
+Single-table design is a tool, not a rule: separate tables are fine (and simpler) when entities don't need to be fetched together.
+
+## 12. Hot partitions and throttling
+
+- **Causes:** low-cardinality keys (`status`, `date`), celebrity items, time-based keys where all writes hit "today", or a hot GSI key.
+- **Mitigations:** high-cardinality keys; **write sharding** with suffixes; caching hot reads (DAX/ElastiCache); spreading time-series writes across shards; separate tables per time period for time series (cheap retention by dropping tables).
+- **Handle throttling** with SDK retries and exponential backoff; monitor `ThrottledRequests` and consumed vs. provisioned capacity per table **and** GSI.
+
+## 13. Cost intuition
+
+- You pay for **reads and writes** (units or requests), **storage**, GSIs (each GSI write costs capacity too), Streams reads, backups, global table replication, and data transfer.
+- Big cost drivers: **many GSIs** (writes multiplied), **large items** (units scale with size), **Scans**, **transactions** (2x), and over-provisioning.
+- Levers: project fewer attributes, compress or offload large attributes to S3, use eventually consistent reads (half price), choose provisioned + auto scaling for steady load, and use TTL instead of delete jobs.
+
+## 14. Pitfalls
+
+- Designing tables before knowing access patterns, then needing Scans.
+- Expecting **strong consistency on GSIs**.
+- **Filter expressions** used as if they reduce cost.
+- Items creeping toward the **400 KB** limit (store blobs in S3, keep a pointer).
+- Hot keys and hot GSI keys **throttling the base table**.
+- Multi-region concurrent writes with last-writer-wins on data that can't tolerate it.
+- Forgetting pagination (1 MB pages) in Query loops.
+
+## 15. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **Cassandra / ScyllaDB** | Similar model, self-managed or multi-cloud, very high write throughput, cost control at scale |
+| **Postgres / Aurora** | Relational needs, flexible queries, joins, moderate scale |
+| **MongoDB / Firestore** | Document model with richer querying and secondary indexes |
+| **Bigtable** | GCP, huge sparse tables, analytics-friendly row-key scans |
+| **Redis / MemoryDB** | Sub-millisecond in-memory access |
+
+## 16. Talking about DynamoDB in an interview
+
+- Lead with **access patterns** → **PK/SK design** → **GSIs** (and say which are eventually consistent).
+- Use **conditional writes / transactions** for correctness (idempotency, no oversell, uniqueness).
+- Address **hot partitions** (write sharding, caching) and **capacity mode**.
+- Use **Streams** for CDC to search, analytics or caches, and **TTL** for expiring data.
+- For multi-region, explain **global tables** and the conflict-resolution trade-off.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | PK/SK basics, Query vs. Scan, GSIs |
+| Senior | Access-pattern-driven key design, sparse GSIs, conditional writes and transactions, hot-partition mitigation, Streams |
+| Staff+ | Single-table design trade-offs, cost modelling, global tables consistency, migration and analytics strategy |
+
+<Quiz questions={[
+  { q: "Which read consistency is NOT available on a Global Secondary Index?", options: ["Eventually consistent", "Strongly consistent", "Both are available", "Neither"], answer: 1, explanation: "GSIs are updated asynchronously and only support eventually consistent reads." },
+  { q: "Why doesn't a FilterExpression reduce the cost of a Query?", options: ["Filters are free", "Items are read (and charged) first; the filter only removes items from the response", "Filters run on the client", "Filters disable pagination"], answer: 1, explanation: "Model keys so queries only read what you need." },
+  { q: "How do you prevent overselling the last unit in DynamoDB?", options: ["Read stock, then write", "UpdateItem with SET qty = qty - 1 and ConditionExpression qty > 0", "Use a Scan", "Use eventually consistent reads"], answer: 1, explanation: "The condition and the update are evaluated atomically on the item." },
+  { q: "A voting app writes every vote to PK = candidate_id and one candidate gets 90% of votes. What happens and how do you fix it?", options: ["Nothing", "That partition hits its throughput limit and throttles; shard the key (candidate#0..9) and sum on read", "Add an LSI", "Switch to Scan"], answer: 1, explanation: "Write sharding spreads one logical key across partitions." },
+  { q: "What's a sparse index?", options: ["An index with no projection", "A GSI that only contains items that have the index key attribute, e.g. only open tickets", "An index on numbers only", "A deleted index"], answer: 1, explanation: "Setting the GSI key only on interesting items keeps the index tiny." },
+  { q: "Two regions in a global table update the same item concurrently (standard replication). What happens?", options: ["Both updates merge", "Last-writer-wins: one update is overwritten", "The write fails in both regions", "DynamoDB uses Paxos across regions"], answer: 1, explanation: "Standard global tables resolve conflicts with last-writer-wins." },
+  { q: "How large can a single DynamoDB item be?", options: ["4 KB", "64 KB", "400 KB", "16 MB"], answer: 2, explanation: "Store larger payloads in S3 and keep a pointer in the item." }
+]} />
+
+## Related
+
+- [Data modeling](/learn/hld/data-modeling/) · [Sharding](/learn/hld/sharding/) · [Cassandra](/learn/hld/cassandra/) · [Caching](/learn/hld/caching/) · [Dealing with contention](/learn/hld/dealing-with-contention/)
+
+## Further reading
+
+- [Amazon DynamoDB Developer Guide](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/): partitions, indexes, best practices
+- DeBrie, *The DynamoDB Book*
+- Elhemali et al., *Amazon DynamoDB: A Scalable, Predictably Performant, and Fully Managed NoSQL Database Service* (USENIX ATC 2022)

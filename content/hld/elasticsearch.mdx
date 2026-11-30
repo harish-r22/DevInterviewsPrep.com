@@ -1,0 +1,239 @@
+---
+title: Elasticsearch
+description: An architect-level guide to Elasticsearch and OpenSearch, covering documents and mappings, analysis and the inverted index, relevance scoring, queries and aggregations, near-real-time indexing internals, cluster architecture, shard sizing, keeping search in sync with the source of truth, autocomplete, geo and vector search, logs at scale, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: medium
+tags: [elasticsearch, opensearch, search, inverted-index, relevance, logging]
+order: 45
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Elasticsearch is a **distributed search and analytics engine** built on Apache Lucene: full-text search with relevance ranking, filters, facets and aggregations over large document sets, plus geo and vector search.
+- Text is **analysed** (tokenised, normalised, stemmed) into an **inverted index**; results are scored with **BM25** and refined with boosts and business signals.
+- An index is split into **primary shards** (fixed at creation, unless you reindex or split) with **replicas**; searches **scatter-gather** across shards.
+- Search is **near real time**: new documents become visible after a **refresh** (default 1 second).
+- Treat it as a **derived read store**: keep the source of truth in a database and sync via **CDC or an outbox**, with **zero-downtime reindexing through aliases**. OpenSearch is the open-source fork with the same core concepts.
+</TLDR>
+
+## 1. When to use it
+
+| Great fit | Poor fit |
+|---|---|
+| Full-text search with relevance (products, posts, documents, help articles) | Primary source of truth for transactional data |
+| Faceted filtering ("brand: X, price: 10–50, in stock") | Strong consistency or multi-document transactions |
+| Autocomplete, fuzzy matching, synonyms | Frequent updates to the same documents at high rates |
+| Log and metric analytics (the ELK / OpenSearch stack) | Simple key lookups (use a database or cache) |
+| Geo search, hybrid keyword + vector search | Tiny datasets where Postgres full-text search is enough |
+
+**OpenSearch** (forked from Elasticsearch 7.10 in 2021 after the license change) shares the architecture and most APIs. In interviews, "Elasticsearch" covers both.
+
+## 2. Documents, indexes and mappings
+
+- **Document:** a JSON object (a product, a post, a log line), identified by `_id`.
+- **Index:** a collection of documents with a **mapping** (schema) defining field types.
+- **Field types that matter:**
+  - `text`: analysed for full-text search (not exact matching or sorting).
+  - `keyword`: exact values for filtering, sorting and aggregations (IDs, tags, status).
+  - Numeric, `date`, `boolean`, `geo_point` / `geo_shape`, `dense_vector`, `nested` / `object`.
+- **Multi-fields:** index the same value as `text` (search) **and** `keyword` (sort, facet).
+- **Explicit mappings** in production. Dynamic mapping can create the wrong types and an explosion of fields.
+
+```json
+{
+  "mappings": {
+    "properties": {
+      "title":    { "type": "text", "analyzer": "english",
+                    "fields": { "raw": { "type": "keyword" } } },
+      "brand":    { "type": "keyword" },
+      "price":    { "type": "scaled_float", "scaling_factor": 100 },
+      "in_stock": { "type": "boolean" },
+      "location": { "type": "geo_point" },
+      "created":  { "type": "date" }
+    }
+  }
+}
+```
+
+## 3. Analysis and the inverted index
+
+**Analysis pipeline** (at index time and query time):
+1. **Character filters:** strip HTML, normalise characters.
+2. **Tokenizer:** split into terms (standard, whitespace, language-specific, n-gram).
+3. **Token filters:** lowercase, stop words, **stemming** ("running" → "run"), synonyms, ASCII folding, edge n-grams.
+
+**Inverted index:** each term maps to a **postings list** of documents (with frequencies and positions for phrase queries).
+
+```text
+"wireless"   → [doc 3, doc 9, doc 17]
+"headphones" → [doc 3, doc 17, doc 40]
+query "wireless headphones" → candidates: doc 3, doc 17 (both terms) → score with BM25
+```
+
+**Doc values** (columnar, on-disk) power sorting and aggregations on `keyword`, numeric and date fields.
+
+## 4. Relevance
+
+- **BM25** (the default similarity): rewards term frequency (with saturation), rare terms (inverse document frequency), and shorter fields (length normalisation).
+- **Tuning levers:** field boosts (`title^3`, `description`), phrase and proximity matching, `function_score` (boost by popularity, recency, rating, distance), synonyms, **learning to rank** with click data.
+- **Measure relevance** with judged query sets (nDCG, precision@k) and online metrics (click-through, conversion, zero-result rate).
+
+## 5. Queries and aggregations
+
+```json
+{
+  "query": {
+    "bool": {
+      "must":   [ { "multi_match": { "query": "wireless headphones", "fields": ["title^3", "description"] } } ],
+      "filter": [ { "term": { "in_stock": true } },
+                  { "range": { "price": { "lte": 200 } } },
+                  { "terms": { "brand": ["sony", "bose"] } } ],
+      "should": [ { "term": { "is_featured": { "value": true, "boost": 2 } } } ]
+    }
+  },
+  "aggs": {
+    "brands": { "terms": { "field": "brand", "size": 20 } },
+    "price_ranges": { "range": { "field": "price", "ranges": [ { "to": 50 }, { "from": 50, "to": 150 }, { "from": 150 } ] } }
+  },
+  "size": 20
+}
+```
+
+- **Query context** (`must`, `should`) scores documents; **filter context** (`filter`, `must_not`) is yes/no, **cached** and faster. Put exact constraints in filters.
+- **Aggregations** compute facets, histograms, percentiles and cardinality (approximate, HyperLogLog-based).
+- **Pagination:** `from + size` is capped by default at 10,000 results (`index.max_result_window`) because deep pages are expensive. Use **`search_after`** with a **point-in-time** for deep or stable pagination.
+
+## 6. Indexing internals: why it's near real time
+
+```mermaid
+flowchart LR
+  D[Index request] --> TL[(Translog<br/>durability)]
+  D --> BUF[In-memory buffer]
+  BUF -- refresh ~1s --> SEG[New Lucene segment<br/>searchable]
+  SEG -- merge --> BIG[Larger segments]
+  TL -- flush / commit --> DISK[(Segments fsynced)]
+```
+
+- Writes go to an in-memory buffer and the **translog** (a write-ahead log for durability).
+- A **refresh** (default every 1 s) turns the buffer into a new, **immutable segment** that's searchable. Hence "near real time".
+- **Merges** combine small segments in the background; deleted and updated documents are only physically removed on merge (updates are delete + reindex).
+- A **flush** commits segments to disk and trims the translog.
+- **Bulk indexing tips:** use the `_bulk` API; temporarily raise `refresh_interval` (e.g. 30 s, or `-1` during a full reindex) and reduce replicas, then restore.
+
+## 7. Cluster architecture
+
+| Node role | Job |
+|---|---|
+| **Master-eligible** | Cluster state: indexes, mappings, shard allocation. Run 3 dedicated master nodes for stability; election uses a quorum, so modern versions avoid split brain |
+| **Data** (hot / warm / cold / frozen tiers) | Store shards; execute searches and indexing |
+| **Ingest** | Pre-process documents with pipelines (parsing, enrichment) |
+| **Coordinating** | Route requests, scatter-gather and merge results |
+
+### Shards and replicas
+
+- An index has N **primary shards** (each a Lucene index), and each has R **replicas** on other nodes.
+- **Replicas** provide high availability **and** extra read (search) throughput.
+- **Shard sizing guidance:** aim for roughly **10–50 GB per shard**; avoid thousands of tiny shards (each has memory and coordination overhead). The primary shard count is fixed at index creation; change it with `_split`, `_shrink` or a reindex.
+- **Routing:** documents go to `shard = hash(_routing) % primaries` (`_routing` defaults to `_id`). Custom routing (e.g. by tenant) can keep a tenant's documents on one shard so its searches hit one shard, at the risk of skew.
+
+### Search execution (query then fetch)
+
+1. The coordinating node sends the query to **one copy of every shard**.
+2. Each shard returns the top-k document IDs and scores (**query phase**).
+3. The coordinator merges them, then fetches the full documents for the final top-k (**fetch phase**).
+
+Fan-out to many shards means [tail latency amplification](/learn/hld/sharding/), so keep shard counts sensible and use replicas and adaptive replica selection.
+
+## 8. Keeping search in sync with the source of truth
+
+Elasticsearch should be **derived** from your database:
+
+```mermaid
+flowchart LR
+  APP[Services] --> DB[(Postgres<br/>source of truth)]
+  DB -- CDC / outbox --> K[[Kafka]]
+  K --> IDX[Indexer<br/>enrich + transform]
+  IDX -- bulk upserts --> ES[(Elasticsearch<br/>alias: products)]
+```
+
+- **CDC (Debezium) or a transactional outbox** → Kafka → an indexer that builds the search document (joining related data) and bulk-upserts it. Avoid application dual-writes (DB + ES), which drift on partial failures.
+- **Idempotent, ordered updates:** use external versioning (`version_type=external` with the DB row version or timestamp) so an older event can't overwrite a newer document.
+- **Zero-downtime reindex** (mapping changes, analyser changes):
+  1. Create `products_v2` with the new mapping.
+  2. Backfill from the database (or reindex from v1) while the indexer **dual-writes** to v1 and v2.
+  3. Atomically switch the alias `products` from v1 to v2.
+  4. Delete v1 later.
+- **Freshness budget:** typically seconds (Kafka lag + refresh interval). Expose it in the product ("results may take a few seconds to update") or use read-your-writes tricks in the UI.
+
+## 9. Autocomplete, fuzzy, geo and vector search
+
+| Feature | Approach |
+|---|---|
+| **Autocomplete / search-as-you-type** | Edge n-gram analysers or the `search_as_you_type` field type; the completion suggester for very fast prefix lookups; rank suggestions by popularity |
+| **Typo tolerance** | `fuzziness: AUTO` (edit distance) on match queries; phonetic analysers |
+| **Synonyms** | Synonym token filters (search-time synonyms are easier to update) |
+| **Geo** | `geo_distance` filter, `geo_bounding_box`, distance sorting, geo aggregations (geohash grids) |
+| **Vector / semantic** | `dense_vector` fields with approximate kNN (HNSW); **hybrid search** combines BM25 and vector results (e.g. reciprocal rank fusion) |
+
+## 10. Logs and time-series data at scale
+
+- **Data streams** + **index lifecycle management (ILM):** write to a rolling series of backing indexes (rollover by size or age), move older indexes through **hot → warm → cold → frozen** tiers (cheaper hardware, searchable snapshots on object storage), then delete.
+- Shard per rollover index sized for about 10–50 GB.
+- High ingest: bulk requests, longer refresh intervals, fewer replicas on hot data if acceptable, and ingest pipelines or Logstash / Fluent Bit / Vector for parsing.
+
+## 11. Pitfalls
+
+- Using Elasticsearch as the **primary database** (no transactions; eventual visibility; recovery and mapping changes need reindexing).
+- **Dynamic mapping explosions** (thousands of fields from unstructured keys). Use explicit mappings or `flattened` fields.
+- **Too many small shards**, or a few gigantic ones.
+- **Deep pagination** with `from/size`; leading-wildcard and regex queries over large indexes.
+- Heavy **update** workloads (each update rewrites the document and creates deleted docs until merges).
+- High-cardinality `terms` aggregations without limits; scripts in hot queries.
+- Ignoring **relevance evaluation**: tuning by anecdote.
+
+## 12. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **OpenSearch** | Apache-2.0 licensed, AWS-managed option, same concepts |
+| **Apache Solr** | Mature Lucene-based search with a different operational model |
+| **Typesense / Meilisearch** | Simpler, fast, typo-tolerant search for small to medium datasets |
+| **Vespa** | Large-scale search and recommendation with advanced ranking and ML |
+| **Algolia** | Hosted search-as-a-service with great developer experience |
+| **Postgres full-text + pg_trgm** | Modest search needs without another system |
+| **Dedicated vector databases** | Vector-first workloads at large scale |
+| **ClickHouse / Loki** | Log analytics at lower cost when full-text relevance isn't the main need |
+
+## 13. Talking about Elasticsearch in an interview
+
+- "Postgres is the **source of truth**; changes flow via **CDC → Kafka → indexer → Elasticsearch**; search is **eventually consistent within seconds**."
+- Show the **mapping** choices (`text` vs. `keyword`, multi-fields) and the **query shape** (filters for exact constraints, scoring for text, boosts for popularity).
+- Size **shards** (10–50 GB) and **replicas** (HA and read throughput).
+- Cover **reindexing with aliases**, **autocomplete**, and **relevance measurement**.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Uses Elasticsearch for search, fed from the database |
+| Senior | Mappings and analysers, filter vs. query context, sync via CDC with versioning, shard sizing, pagination limits |
+| Staff+ | Relevance strategy and evaluation, zero-downtime reindexing, tiered storage and lifecycle, cost and cluster topology, alternatives |
+
+<Quiz questions={[
+  { q: "Why can a newly indexed document take about a second to appear in search results?", options: ["Replication lag only", "Documents become searchable after a refresh creates a new segment (default every 1 s)", "The translog is slow", "Caching"], answer: 1, explanation: "Elasticsearch is near real time by design." },
+  { q: "You need exact filtering and sorting on a 'brand' field and full-text search on 'title'. Which mapping?", options: ["Both as text", "brand as keyword; title as text (with a keyword sub-field if you need to sort by it)", "Both as keyword", "brand as text"], answer: 1, explanation: "keyword fields are exact and aggregatable; text fields are analysed for search." },
+  { q: "Why put 'in_stock: true' in a bool filter rather than must?", options: ["It's required syntax", "Filter context doesn't score and is cacheable, so it's faster for yes/no constraints", "Must clauses can't use booleans", "Filters run on the client"], answer: 1, explanation: "Keep scoring for relevance-bearing text and put exact constraints in filters." },
+  { q: "Best way to keep Elasticsearch in sync with Postgres?", options: ["Application dual-writes to both", "CDC/outbox → Kafka → indexer with external versioning", "Nightly full export only", "Write to Elasticsearch first"], answer: 1, explanation: "A single change stream from the source of truth avoids drift, and versioning prevents stale overwrites." },
+  { q: "How do you change an index's mapping without downtime?", options: ["Edit the mapping in place", "Create a new index, backfill and dual-write, then atomically switch an alias", "Delete and recreate the index", "Restart the cluster"], answer: 1, explanation: "Aliases let clients keep one name while the underlying index is swapped." },
+  { q: "Users need page 2,000 of results (20 per page). What's the right approach?", options: ["from=40000&size=20", "search_after with a point-in-time", "Increase max_result_window to 1M", "Scan the index"], answer: 1, explanation: "Deep from/size is expensive and capped; search_after paginates efficiently." }
+]} />
+
+## Related
+
+- [Database indexing](/learn/hld/database-indexing/) · [Change data capture](/learn/hld/change-data-capture/) · [Scaling reads](/learn/hld/scaling-reads/) · [Vector databases](/learn/hld/vector-databases/) · [Post search](/learn/hld/post-search/)
+
+## Further reading
+
+- [Elasticsearch Guide](https://www.elastic.co/guide/en/elasticsearch/reference/current/index.html): mappings, analysis, search, ILM
+- [OpenSearch documentation](https://opensearch.org/docs/latest/)
+- Turnbull & Berryman, *Relevant Search* (Manning)
+- Robertson & Zaragoza, *The Probabilistic Relevance Framework: BM25 and Beyond* (2009)
