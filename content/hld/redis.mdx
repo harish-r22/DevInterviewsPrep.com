@@ -1,0 +1,248 @@
+---
+title: Redis
+description: An architect-level guide to Redis, covering data structures and their use cases, the threading model, persistence, replication and failover, Redis Cluster, expiry and eviction, transactions and Lua, common design patterns (cache, rate limiter, leaderboard, queue, locks, geo), pitfalls, operations and alternatives.
+track: hld
+type: concept
+difficulty: medium
+tags: [redis, caching, in-memory, data-structures, rate-limiting, pub-sub]
+order: 40
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Redis is an **in-memory data structure server**: strings, hashes, lists, sets, sorted sets, streams, bitmaps, HyperLogLog and geo indexes, with sub-millisecond latency and 100k+ operations per second per shard.
+- **Command execution is single-threaded per shard**, so every command is atomic, but one slow command blocks everyone on that shard.
+- Durability is **optional and asynchronous** (RDB snapshots, AOF logs); replication is **asynchronous**, so a failover can lose recent writes. Treat Redis as a cache or a fast derived store unless you've designed for that risk.
+- **Redis Cluster** shards keys over **16,384 hash slots**; multi-key operations need keys in the same slot (**hash tags**).
+- Go-to uses in interviews: **cache, sessions, rate limiters, leaderboards, counters, distributed locks (with caveats), lightweight queues and streams, pub/sub, geo search**.
+</TLDR>
+
+## 1. When to reach for Redis
+
+| Use it for | Avoid it for |
+|---|---|
+| Caching hot data in front of a database | The only copy of data you can't afford to lose (without careful configuration, or a durable variant) |
+| Ephemeral state with TTLs: sessions, OTPs, seat holds | Datasets much larger than memory |
+| Atomic counters and rate limits | Complex queries, joins, ad-hoc analytics |
+| Ranking: leaderboards, top-K, trending | Large blobs (MB-sized values) |
+| Real-time features: pub/sub, presence, geo "nearby" | Strong consistency across shards or regions |
+| Lightweight queues and streams | Durable, replayable event logs at Kafka scale |
+
+**Licensing note:** in 2024 Redis moved away from its BSD license, and the Linux Foundation forked it as **Valkey** (protocol-compatible); Redis later added an AGPL option. In interviews, "Redis" is understood to cover Redis, Valkey and compatible services (ElastiCache, MemoryDB, Memorystore).
+
+## 2. Data structures and what they're for
+
+| Type | Key commands | Complexity | Classic uses |
+|---|---|---|---|
+| **String** | `GET`, `SET … EX NX`, `INCR`, `INCRBY`, `MGET` | O(1) | Cache values, counters, locks, rate-limit counters, feature flags |
+| **Hash** | `HSET`, `HGET`, `HINCRBY`, `HGETALL` | O(1) per field | Objects (user profile fields), per-entity counters |
+| **List** | `LPUSH`, `RPOP`, `LRANGE`, `BLMOVE` | O(1) at ends | Simple queues, recent-items lists (capped with `LTRIM`) |
+| **Set** | `SADD`, `SISMEMBER`, `SINTER`, `SCARD` | O(1) membership | Unique visitors (small), tags, deduplication, mutual friends |
+| **Sorted set** | `ZADD`, `ZINCRBY`, `ZRANGE … REV`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE` | O(log N) | **Leaderboards**, top-K, time-ordered feeds, sliding-window rate limits, delayed jobs |
+| **Stream** | `XADD`, `XREADGROUP`, `XACK`, `XPENDING`, `XAUTOCLAIM` | O(1) append | Durable-ish message queues with consumer groups, event logs |
+| **Bitmap** | `SETBIT`, `BITCOUNT`, `BITOP` | O(1) per bit | Daily active flags per user ID, feature rollouts (1 bit per user) |
+| **HyperLogLog** | `PFADD`, `PFCOUNT`, `PFMERGE` | O(1), ~12 KB per key | **Approximate unique counts** (~0.81% standard error) |
+| **Geo** | `GEOADD`, `GEOSEARCH` | O(log N + M) | "Drivers within 2 km", nearby stores |
+| **Pub/Sub** | `PUBLISH`, `SUBSCRIBE`, `SSUBSCRIBE` | O(N subscribers) | Fire-and-forget fan-out: chat routing, cache invalidation broadcasts |
+
+Modules and newer versions add JSON documents, secondary indexing and search, vector similarity, Bloom filters and time series.
+
+## 3. Architecture: why it's fast (and its sharp edges)
+
+- **In memory:** no disk on the read path.
+- **Single-threaded command execution** per instance: no locks, no context switches, and every command runs **atomically**. Since Redis 6, separate **I/O threads** can handle socket reads and writes; command execution is still serial.
+- **Efficient encodings:** small hashes, lists and sets use compact representations (listpacks), saving a lot of memory.
+- **Simple protocol (RESP)** and **pipelining**: send many commands without waiting for each reply.
+
+**The sharp edge:** one slow command (`KEYS *`, `HGETALL` on a hash with millions of fields, `SMEMBERS` on a huge set, a long Lua script, `DEL` of a giant key) **blocks every client** on that shard. Use `SCAN`, `HSCAN` and `UNLINK` (asynchronous delete), and keep values bounded.
+
+## 4. Persistence: how much can you lose?
+
+| Mode | How it works | Recovery | Data loss window |
+|---|---|---|---|
+| **None** | Pure in-memory | Empty on restart | Everything |
+| **RDB snapshots** | `fork()` and write a point-in-time snapshot every N minutes | Fast restart from a compact file | Since the last snapshot (minutes) |
+| **AOF** (append-only file) | Log every write; `appendfsync always / everysec / no` | Replay the log (slower); periodic rewrite compacts it | `everysec`: about 1 second; `always`: near zero, but much slower |
+| **RDB + AOF** | Both | AOF used for recovery | Same as AOF |
+
+**Operational gotcha:** snapshots and AOF rewrites `fork()` the process, and copy-on-write can **nearly double memory** under heavy writes. Leave memory headroom (often 30–50%), or the OS may kill Redis.
+
+**Durable variants:** AWS **MemoryDB** keeps a Redis-compatible API with writes committed to a durable, multi-AZ transaction log, so it can serve as a primary database at the cost of higher write latency.
+
+## 5. Replication and failover
+
+- **Primary–replica, asynchronous:** the primary acknowledges writes before replicas receive them. Replicas serve reads (slightly stale) and act as failover targets.
+- **`WAIT n timeout`** blocks until n replicas have acknowledged previous writes. It reduces, but doesn't eliminate, loss on failover.
+- **Redis Sentinel** (non-cluster mode) monitors primaries, elects a new one by quorum on failure, and tells clients where the primary now is.
+- **Failover loses the writes the replica hadn't received**, and a network split can briefly produce two primaries (writes to the old one are lost when it rejoins). Settings such as `min-replicas-to-write` limit how long an isolated primary accepts writes.
+
+## 6. Redis Cluster: sharding
+
+```mermaid
+flowchart LR
+  C[Cluster-aware client<br/>caches slot map] -->|slots 0–5460| A[(Primary A)]
+  C -->|slots 5461–10922| B[(Primary B)]
+  C -->|slots 10923–16383| D[(Primary C)]
+  A --> A1[(Replica A1)]
+  B --> B1[(Replica B1)]
+  D --> D1[(Replica C1)]
+```
+
+- Keys map to slots by `CRC16(key) mod 16384`; each primary owns a set of slots.
+- Clients cache the slot map. If a key moved, the node replies **`MOVED`** (update your map) or **`ASK`** (one-off redirect during migration).
+- **Resharding** moves slots between nodes online; adding nodes means migrating slots to them.
+- **Multi-key commands, transactions and Lua scripts** must touch keys in the **same slot**. Use **hash tags**: only the part inside `{…}` is hashed, so `{user:42}:profile` and `{user:42}:cart` land together.
+- Failover is built in: replicas of a failed primary are promoted by the cluster.
+- **Hot keys** still land on one shard, whatever the cluster size. See [caching](/learn/hld/caching/) for L1 caches and key replication.
+
+**Alternatives to Cluster:** client-side consistent hashing over independent instances, or a proxy layer (Twemproxy, Envoy's Redis proxy) that hides sharding from clients.
+
+## 7. Expiry and eviction
+
+- **TTLs:** `SET key value EX 300`, `EXPIRE`, `PEXPIREAT`. Expired keys are removed **lazily** (on access) and **actively** (background sampling), so memory frees gradually, not instantly.
+- **Eviction** when `maxmemory` is reached is controlled by `maxmemory-policy`: `allkeys-lru`, `allkeys-lfu`, `volatile-lru` / `volatile-lfu` / `volatile-ttl` (only keys with TTLs), `allkeys-random`, or `noeviction` (writes fail, which is correct when Redis holds primary data). LRU and LFU are **approximated** by sampling keys.
+
+## 8. Atomicity: transactions, Lua and functions
+
+- **Single commands are atomic.** Many patterns need nothing more (`INCR`, `SET NX`, `ZINCRBY`).
+- **`MULTI` / `EXEC`** queues commands and runs them in sequence without interleaving, but there's **no rollback**: if one command fails at runtime, the others still apply. **`WATCH`** adds optimistic concurrency (the transaction aborts if a watched key changed).
+- **Lua scripts** (`EVAL`) and **Redis Functions** run server-side **atomically**: read, decide and write in one step. They're the standard tool for rate limiters, conditional updates and safe lock release. Keep them short (they block the shard).
+
+## 9. Design patterns
+
+### Cache-aside with TTL and jitter
+
+```python
+value = r.get(key)
+if value is None:
+    value = db.load(id)
+    r.set(key, serialize(value), ex=300 + random.randint(0, 30))
+```
+
+See [caching](/learn/hld/caching/) for invalidation, stampedes and hot keys.
+
+### Rate limiter: sliding window with a sorted set
+
+```lua
+-- KEYS[1] = rate key, ARGV = now_ms, window_ms, limit, request_id
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, ARGV[1] - ARGV[2])
+local count = redis.call('ZCARD', KEYS[1])
+if count < tonumber(ARGV[3]) then
+  redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  return 1      -- allowed
+end
+return 0        -- rejected
+```
+
+Exact, but uses memory per request. A **token bucket** (two fields in a hash, updated in Lua) or a **fixed/sliding window counter** (`INCR` + `EXPIRE`) uses constant memory per key.
+
+### Leaderboard
+
+```text
+ZINCRBY game:42:scores 150 user:7                  # add points
+ZRANGE game:42:scores 0 9 REV WITHSCORES           # top 10
+ZREVRANK game:42:scores user:7                      # my rank (0-based)
+```
+
+O(log N) updates and rank queries over millions of members. Shard by game, region or time period for very large boards.
+
+### Distributed lock (for efficiency, with care)
+
+```text
+SET lock:job:report owner-uuid NX PX 30000         # acquire with expiry
+-- release only if still the owner (Lua):
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+```
+
+Fine for avoiding duplicate work. For correctness-critical exclusion, add **fencing tokens** checked by the resource, or use a consensus store (etcd, ZooKeeper). See [dealing with contention](/learn/hld/dealing-with-contention/).
+
+### Queues: lists vs. streams
+
+| | Lists (`LPUSH` / `BLMOVE`) | Streams (`XADD` / `XREADGROUP`) |
+|---|---|---|
+| Delivery tracking | Manual (the reliable-queue pattern moves items to a processing list) | Built-in pending entries list, `XACK`, `XAUTOCLAIM` for stuck messages |
+| Multiple consumer groups | No | Yes, each with its own position |
+| History / replay | No | Yes (trim with `MAXLEN`) |
+| Use | Simple job queues | Event streams, work queues with acks at moderate scale |
+
+For high-volume, long-retention, replayable logs, use [Kafka](/learn/hld/kafka/).
+
+### Pub/Sub
+
+Fire-and-forget: subscribers not connected at publish time **miss** the message. Use it for routing real-time events where the source of truth lives elsewhere (chat delivery, cache invalidation broadcasts). **Sharded pub/sub** (`SPUBLISH`, Redis 7+) scales channels across a cluster.
+
+### Geo search
+
+```text
+GEOADD drivers:sf -122.42 37.77 driver:17
+GEOSEARCH drivers:sf FROMLONLAT -122.41 37.78 BYRADIUS 2 km ASC COUNT 20 WITHDIST
+```
+
+Members are stored in a sorted set scored by a geohash-like encoding. Shard by city or region for large fleets, and update positions every few seconds. See [real-time updates](/learn/hld/real-time-updates/).
+
+### Approximate counting and analytics
+
+- **HyperLogLog** for unique visitors per page per day: about 12 KB per counter regardless of cardinality.
+- **Bitmaps** for daily active users by numeric user ID: 100M users ≈ 12.5 MB per day; `BITOP AND` across days for retention.
+
+## 10. Performance numbers
+
+- Latency: **about 0.1–1 ms** per command over the network, dominated by the network itself.
+- Throughput: about **100k–200k simple operations per second** per shard; **1M+** with pipelining.
+- Memory overhead: tens of bytes per key plus encoding overhead. Plan for about **1.3–1.5x** raw data size plus fork headroom.
+
+## 11. Pitfalls checklist
+
+- **Big keys** (huge hashes, lists, sets or values): latency spikes, slow migrations and failovers. Split them.
+- **Hot keys:** one shard saturates. Use L1 caches, key replication, read replicas.
+- **Blocking commands** (`KEYS`, unbounded `HGETALL`/`SMEMBERS`/`LRANGE 0 -1`, long Lua scripts).
+- **No TTLs on cache keys**, causing unbounded growth and eviction surprises.
+- **Fork memory spikes** during persistence; not enough headroom.
+- **Assuming durability:** asynchronous replication plus failover loses writes.
+- **Cross-slot operations** failing in Cluster mode without hash tags.
+- **Connection storms:** thousands of clients each opening large pools. Use pooling and keep connection counts in mind.
+
+## 12. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **Memcached** | Pure, simple object caching at huge scale; multi-threaded; no persistence or data structures needed |
+| **Dragonfly / KeyDB** | Redis-compatible, multi-threaded engines for more throughput per node |
+| **MemoryDB** | Redis API with durable, multi-AZ writes, usable as a primary store |
+| **DynamoDB (+ DAX)** | Durable key-value at any scale, with an optional managed cache |
+| **Hazelcast / Apache Ignite** | In-memory data grids with compute, mostly in JVM ecosystems |
+| **Kafka / SQS** | Durable messaging and queues beyond Redis Streams' scale |
+
+## 13. Talking about Redis in an interview
+
+- Say **which data structure** and **why**: "a sorted set per game, keyed by user, scored by points: O(log N) updates and rank queries."
+- State **durability expectations**: "it's a cache; the source of truth is Postgres," or "seat holds live in Redis with TTLs, but the final booking is a conditional write in Postgres."
+- Address **scale**: Cluster with N shards, hash tags for related keys, hot-key mitigation.
+- Address **failure**: what happens on failover or if Redis is down (fallback path, rate-limited DB access).
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Uses Redis as a cache with TTLs; knows the basic data structures |
+| Senior | Picks the right structure per use case; atomic patterns with Lua; Cluster and hash tags; durability and failover trade-offs |
+| Staff+ | Capacity and memory planning (overhead, fork headroom); hot/big key strategy; when Redis should not be the source of truth; alternatives and cost |
+
+<Quiz questions={[
+  { q: "Why is every individual Redis command atomic?", options: ["Redis uses distributed locks", "Commands execute on a single thread per shard, one at a time", "Redis uses MVCC", "Clients retry automatically"], answer: 1, explanation: "Serial execution means no interleaving within a command, but a slow command blocks everyone." },
+  { q: "Which data structure best fits a real-time game leaderboard with rank lookups?", options: ["List", "Set", "Sorted set", "HyperLogLog"], answer: 2, explanation: "Sorted sets give O(log N) score updates, ranks and top-N range queries." },
+  { q: "In Redis Cluster, how do you make a Lua script touch user:42's profile and cart keys?", options: ["It always works", "Use hash tags like {user:42}:profile and {user:42}:cart so both map to the same slot", "Disable the cluster", "Use MULTI instead"], answer: 1, explanation: "Only the part inside braces is hashed, co-locating related keys." },
+  { q: "A Redis primary acknowledges a write, then crashes before replicating it; a replica is promoted. What happens to the write?", options: ["It's preserved", "It's lost, because replication is asynchronous", "It's replayed from the client", "The cluster refuses failover"], answer: 1, explanation: "Asynchronous replication means acknowledged writes can be lost on failover." },
+  { q: "You need approximate daily unique visitors per page with tiny memory. Which structure?", options: ["Set", "HyperLogLog", "List", "Stream"], answer: 1, explanation: "HyperLogLog estimates cardinality in about 12 KB with ~0.81% standard error." },
+  { q: "What's the danger of running KEYS * in production?", options: ["It deletes keys", "It's O(N) and blocks the single-threaded shard for every client", "It disables persistence", "Nothing"], answer: 1, explanation: "Use SCAN to iterate incrementally without blocking." },
+  { q: "MULTI/EXEC: one command fails at runtime. What happens to the others?", options: ["All roll back", "The others still apply: there's no rollback", "Redis crashes", "The transaction retries"], answer: 1, explanation: "Redis transactions guarantee isolation of the batch, not rollback." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Real-time updates](/learn/hld/real-time-updates/) · [Rate limiter](/learn/hld/rate-limiter/) · [Kafka](/learn/hld/kafka/)
+
+## Further reading
+
+- [Redis documentation: data types](https://redis.io/docs/latest/develop/data-types/), [persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), [cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+- [Valkey project](https://valkey.io/)
+- Kleppmann, [*How to do distributed locking*](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)

@@ -1,0 +1,253 @@
+---
+title: PostgreSQL
+description: An architect-level guide to PostgreSQL, covering its architecture, MVCC and vacuum, isolation and locking, indexes, the planner, JSONB, full-text and extensions, partitioning, replication and logical decoding, high availability, connection pooling, scaling paths, tuning, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: medium
+tags: [postgresql, sql, relational, mvcc, replication, databases]
+order: 42
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- PostgreSQL is the **default relational database** for most system designs: ACID transactions, rich SQL, strong constraints, excellent indexing, JSONB, full-text search, and extensions (PostGIS, pgvector, TimescaleDB, Citus).
+- **MVCC** means readers never block writers: each update creates a new row version, and **vacuum** cleans up old ones. Long-running transactions and neglected vacuum cause **bloat**.
+- One well-tuned primary handles **tens of thousands of writes per second and terabytes of data**. Scale reads with **replicas**, connections with **PgBouncer**, big tables with **partitioning**, and beyond one primary with **sharding** (Citus or application-level).
+- **Streaming replication** gives replicas and HA (Patroni or managed services); **logical decoding** powers CDC into Kafka, search and caches.
+- Say "Postgres by default" in interviews, and move away from it only for a specific requirement.
+</TLDR>
+
+## 1. When Postgres is the right call (and when not)
+
+| Great fit | Consider something else |
+|---|---|
+| Transactional data with relationships: users, orders, bookings, payments | Sustained writes beyond what a sharded relational setup handles comfortably (e.g. millions/s of simple events) → Cassandra, ScyllaDB, DynamoDB, Kafka |
+| Invariants enforced by constraints (unique, foreign keys, exclusion, check) | Pure key-value access at massive scale with no relational needs → DynamoDB |
+| Flexible queries and reporting at moderate scale | Heavy analytics over billions of rows → a columnar warehouse (ClickHouse, BigQuery, Snowflake) |
+| Semi-structured data (JSONB) next to relational data | Full-text search as the primary feature at scale → Elasticsearch / OpenSearch |
+| Geospatial (PostGIS), vectors (pgvector), time series (TimescaleDB) at moderate scale | Global strong consistency across regions → Spanner, CockroachDB, YugabyteDB |
+
+## 2. Architecture in brief
+
+```mermaid
+flowchart LR
+  C[Clients] --> PB[PgBouncer<br/>connection pooler]
+  PB --> PM[Postmaster]
+  PM --> B1[Backend process<br/>per connection]
+  PM --> B2[Backend process]
+  B1 --> SB[(Shared buffers<br/>page cache)]
+  B2 --> SB
+  SB --> WAL[(WAL<br/>write-ahead log)]
+  SB --> DF[(Data files<br/>8 KB pages)]
+  BG[Background workers:<br/>checkpointer, bgwriter,<br/>autovacuum, WAL sender] --> SB
+  WAL -- streaming --> R[(Replicas)]
+```
+
+- **Process per connection:** each client connection is a separate OS process (several MB of memory each). Thousands of direct connections hurt, so use a pooler.
+- **Shared buffers** cache 8 KB pages; the OS page cache sits underneath.
+- **Write-ahead log (WAL):** every change is logged and flushed **before** data pages are written, giving crash safety and the replication stream. Commits are durable once the WAL is flushed (`synchronous_commit = on`).
+- **Checkpoints** periodically flush dirty pages so recovery only replays WAL since the last checkpoint.
+- **Background workers:** autovacuum, the WAL sender (replication), the background writer, statistics collection.
+
+## 3. MVCC and vacuum
+
+- An `UPDATE` writes a **new version** of the row; the old version stays until no transaction can see it. Each version records which transactions created and deleted it (`xmin`, `xmax`).
+- Each transaction reads from a **snapshot**, so **readers never block writers and writers never block readers**.
+- **Vacuum** reclaims dead row versions so their space can be reused; **autovacuum** runs it automatically, based on thresholds.
+- **HOT (heap-only tuple) updates:** if no indexed column changes and the page has free space, Postgres updates without touching indexes, which is much cheaper. That's one reason not to index frequently-changing columns.
+
+**Problems to know:**
+- **Bloat:** heavy updates or deletes with slow vacuum leave tables and indexes full of dead space, so queries read more pages.
+- **Long-running transactions** (including idle-in-transaction sessions and forgotten analytics queries on the primary) **prevent vacuum** from removing anything newer than their snapshot, so bloat grows everywhere.
+- **Transaction ID wraparound:** transaction IDs are 32-bit; vacuum must "freeze" old rows. A neglected database can be forced into emergency vacuum or even refuse writes. Monitor transaction ID age.
+
+## 4. Transactions, isolation and locking
+
+| Level | Postgres behaviour |
+|---|---|
+| Read committed (default) | Each statement sees data committed before it began |
+| Repeatable read | **Snapshot isolation** for the whole transaction; write conflicts raise serialization errors |
+| Serializable | **SSI (serializable snapshot isolation)**: detects dangerous patterns and aborts one transaction, so you must retry |
+
+**Row locks:** `SELECT … FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE`, with `NOWAIT` and **`SKIP LOCKED`** (the basis of reliable job queues in Postgres).
+**Advisory locks:** `pg_advisory_xact_lock(key)` for application-level mutual exclusion.
+**DDL locks:** many `ALTER TABLE` operations take an `ACCESS EXCLUSIVE` lock that blocks all reads and writes. Combined with a long query ahead of it, even a quick DDL can cause an outage (every new query queues behind the waiting lock). Set `lock_timeout` for migrations.
+
+See [dealing with contention](/learn/hld/dealing-with-contention/) for conditional updates, holds and lock ordering.
+
+### Constraints are a superpower
+
+- `UNIQUE` (including partial unique indexes, e.g. `WHERE deleted_at IS NULL`)
+- `FOREIGN KEY` (index the referencing column, or deletes on the parent scan the child table)
+- `CHECK (balance >= 0)`
+- **Exclusion constraints** for non-overlapping ranges: `EXCLUDE USING gist (room_id WITH =, during WITH &&)`, which prevents double-booking a room at the database level
+- **Deferrable** constraints checked at commit time
+
+## 5. Indexes
+
+| Type | Use |
+|---|---|
+| **B-tree** (default) | Equality, ranges, sorting, prefix matches |
+| **Hash** | Equality only (rarely better than B-tree) |
+| **GIN** | JSONB containment (`@>`), arrays, full-text search (`tsvector`), trigram matching (`pg_trgm`) |
+| **GiST / SP-GiST** | Geometric and geospatial data (PostGIS), ranges, nearest-neighbour searches |
+| **BRIN** | Very large, naturally ordered tables (append-only timestamps): tiny min/max summaries per block range |
+| **pgvector HNSW / IVFFlat** | Approximate nearest-neighbour search on embeddings |
+
+Features that matter: **composite** indexes (left-most prefix), **covering** (`INCLUDE`), **partial** (`WHERE status = 'pending'`), **expression** (`lower(email)`), and **`CREATE INDEX CONCURRENTLY`** to build without blocking writes. See [database indexing](/learn/hld/database-indexing/).
+
+## 6. The query planner
+
+- A cost-based optimiser using table statistics (`ANALYZE`; autovacuum also runs it).
+- Read plans with **`EXPLAIN (ANALYZE, BUFFERS)`**: look for sequential scans on big tables, large row-estimate errors, sorts spilling to disk, and nested loops over large inputs.
+- **`pg_stat_statements`** ranks queries by total time, which tells you what to optimise first.
+- Common fixes: the right composite index, rewriting predicates to be index-friendly, keyset pagination instead of `OFFSET`, raising statistics targets for skewed columns.
+
+## 7. Beyond relational: JSONB, search and extensions
+
+- **JSONB:** binary JSON with GIN indexing. Use it for variable attributes (product specs, settings, event payloads) next to strongly typed columns. Don't put everything in JSONB: you lose constraints, statistics and clarity.
+- **Full-text search:** `tsvector` / `tsquery` with GIN indexes, ranking and language stemming. It's good for moderate search needs without running Elasticsearch.
+- **Extensions:** **PostGIS** (geospatial), **pgvector** (embeddings / RAG at moderate scale), **TimescaleDB** (time series), **Citus** (distributed Postgres), **pg_partman** (partition management), **pg_cron** (scheduled jobs), **pg_stat_statements** (query stats).
+- **LISTEN / NOTIFY:** lightweight pub/sub inside Postgres, fine for small-scale signalling, not a message broker.
+
+## 8. Partitioning
+
+Declarative partitioning splits one logical table into many physical ones:
+
+```sql
+CREATE TABLE events (
+  id         BIGINT NOT NULL,
+  user_id    BIGINT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  payload    JSONB
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE events_2026_11 PARTITION OF events
+  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+```
+
+- **Range** (time), **list** (region, tenant group) or **hash** (spread evenly).
+- **Partition pruning:** queries filtering on the partition key touch only the relevant partitions.
+- **Retention becomes cheap:** `DROP TABLE events_2025_01` instead of a massive `DELETE` (no bloat, no long vacuum).
+- Indexes and vacuum work per partition, so they stay smaller and faster.
+- Partitioning is **within one server**. It isn't sharding, but it pairs well with it.
+
+## 9. Replication
+
+### Physical (streaming) replication
+
+- Replicas replay the primary's WAL byte for byte; they're read-only and identical.
+- **Asynchronous** by default (replicas may lag); **synchronous** with `synchronous_standby_names`, where commits wait for a standby. The levels (`remote_write`, `on`, `remote_apply`) trade latency for stronger guarantees: `remote_apply` means a read on the standby will see the commit.
+- **Replica lag** causes read-your-writes anomalies; see [scaling reads](/learn/hld/scaling-reads/).
+- **Hot standby conflicts:** long queries on a replica can be cancelled when the primary vacuums rows they need (or, with `hot_standby_feedback`, the replica delays vacuum on the primary, causing bloat there).
+
+### Logical replication and decoding
+
+- Publishes **row-level changes** (insert, update, delete) per table, decoded from the WAL.
+- Uses: **CDC** (Debezium reads logical decoding into Kafka), selective replication, zero-downtime major-version upgrades, feeding search indexes and caches.
+- **Replication slots** retain WAL until the consumer confirms it. A stalled consumer makes WAL pile up until the disk fills. Monitor slot lag.
+
+## 10. High availability and managed options
+
+- **Self-managed HA:** Patroni (uses etcd/Consul/ZooKeeper for leader election) with streaming replicas, automatic failover, and a virtual IP or proxy (HAProxy / PgBouncer) in front.
+- **Managed:** Amazon RDS / Aurora, Google Cloud SQL / AlloyDB, Azure Database for PostgreSQL, Neon, Supabase. **Aurora** separates compute from a distributed storage layer that keeps six copies of data across three availability zones, with fast failover and up to 15 low-lag read replicas.
+- **Backups:** base backups plus WAL archiving give **point-in-time recovery** (pgBackRest, WAL-G, or managed snapshots). Test restores regularly.
+- **Failover realities:** asynchronous replicas can lose the last moments of commits; clients must reconnect and retry; plan for a brief write outage (seconds to tens of seconds).
+
+## 11. Connections and pooling
+
+- Each connection is a process; memory and context switching limit you to roughly hundreds to a few thousand active connections, well below what large app fleets would open.
+- **PgBouncer** (or pgcat, RDS Proxy, Supavisor) multiplexes many client connections onto a small server pool:
+  - **Transaction pooling** gives the best multiplexing, but session state (session-level prepared statements, `SET`, advisory session locks, temp tables) doesn't carry across transactions. Configure clients accordingly.
+  - **Session pooling** is safer, with less multiplexing.
+- Size pools with Little's law (QPS × query time) plus headroom, not "100 per app instance".
+
+## 12. Scaling path
+
+```mermaid
+flowchart LR
+  A[Tune queries<br/>& indexes] --> B[Vertical scale<br/>more RAM/CPU/NVMe]
+  B --> C[PgBouncer]
+  C --> D[Read replicas<br/>+ caching]
+  D --> E[Partitioning<br/>+ archiving]
+  E --> F[Functional split<br/>DB per service]
+  F --> G[Sharding<br/>Citus / app-level]
+```
+
+1. **Indexes and queries first.** Most performance problems are here.
+2. **Vertical scaling:** large instances (hundreds of GB of RAM, fast NVMe) go a very long way.
+3. **Pooling** before connection limits bite.
+4. **Read replicas + caching** for read-heavy load.
+5. **Partitioning + archiving** for huge tables and cheap retention.
+6. **Functional split:** separate databases per domain or service.
+7. **Sharding** when one primary can't take the writes or the data: **Citus** (distributed tables by a distribution column, with co-located joins), or application-level sharding (Instagram famously ran thousands of logical shards on Postgres). Distributed SQL engines (CockroachDB, YugabyteDB) offer Postgres-compatible APIs with automatic sharding.
+
+## 13. Tuning starting points
+
+| Setting | Typical starting point |
+|---|---|
+| `shared_buffers` | ~25% of RAM |
+| `effective_cache_size` | ~50–75% of RAM (a planner hint, not an allocation) |
+| `work_mem` | Per sort or hash operation, per query node: start small (tens of MB) and raise for analytical sessions |
+| `maintenance_work_mem` | Larger (GBs) for vacuum and index builds |
+| `max_connections` | Modest (hundreds), with a pooler in front |
+| Autovacuum | More aggressive on hot tables (lower scale factors, more workers) |
+| `random_page_cost` | Lower (~1.1) on SSDs |
+
+## 14. Pitfalls checklist
+
+- **Long-running or idle-in-transaction sessions** blocking vacuum, causing bloat.
+- **Missing indexes on foreign keys** (slow deletes and joins).
+- **`OFFSET` pagination** on large tables.
+- **Too many direct connections**: no pooler.
+- **DDL taking `ACCESS EXCLUSIVE`** behind a long query, causing an outage. Use `lock_timeout` and online patterns.
+- **Table-rewriting migrations** on huge tables (e.g. changing a column type). Use expand/contract.
+- **Unmonitored replication slots** filling the disk with WAL.
+- **Transaction ID wraparound** ignored until it's an emergency.
+- **Analytics on the primary** competing with OLTP. Use a replica or a warehouse.
+
+## 15. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **MySQL** | Team expertise; ecosystems like Vitess for large-scale sharding (YouTube, Slack, others) |
+| **CockroachDB / YugabyteDB** | Postgres-compatible SQL with automatic sharding and multi-region strong consistency |
+| **Google Spanner** | Global, externally consistent transactions at massive scale |
+| **Aurora / AlloyDB** | Managed Postgres with distributed storage and faster replicas |
+| **DynamoDB / Cassandra** | Massive key-based workloads without relational needs |
+| **ClickHouse / BigQuery / Snowflake** | Analytics |
+
+## 16. Talking about Postgres in an interview
+
+- "**Postgres as the source of truth**" plus the **key tables, primary keys, the indexes for hot queries, and the constraints** that protect invariants (unique seat bookings, non-negative balances).
+- Numbers to justify it: "about 3 TB and 2k writes a second fits one primary with replicas; I'd partition the events table by month."
+- Scaling story: replicas + cache for reads; PgBouncer; partitioning; sharding by `user_id` (Citus) if writes outgrow one primary.
+- Correctness tools: transactions, conditional updates, `SKIP LOCKED` queues, the outbox + logical decoding for CDC.
+- Failure: HA with automatic failover, point-in-time recovery, what asynchronous replicas can lose.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Sensible schema, indexes, transactions, replicas |
+| Senior | MVCC and isolation implications, constraints for concurrency, partitioning, pooling, replication lag handling, CDC |
+| Staff+ | Capacity planning and the scaling path, HA and failover trade-offs, online migrations at scale, vacuum and wraparound operations, when to move to distributed SQL |
+
+<Quiz questions={[
+  { q: "Why don't readers block writers in PostgreSQL?", options: ["Postgres uses no locks", "MVCC: updates create new row versions and each transaction reads from a snapshot", "Reads go to replicas", "Writes are queued"], answer: 1, explanation: "Old versions remain visible to older snapshots until vacuum removes them." },
+  { q: "What commonly causes table bloat even when autovacuum is enabled?", options: ["Too many indexes", "Long-running or idle-in-transaction sessions holding old snapshots", "Using JSONB", "Read replicas"], answer: 1, explanation: "Vacuum can't remove row versions that any open snapshot might still see." },
+  { q: "Which Postgres feature prevents double-booking a room for overlapping time ranges at the database level?", options: ["A B-tree index", "An exclusion constraint with a GiST index on (room_id, during)", "LISTEN/NOTIFY", "A materialized view"], answer: 1, explanation: "Exclusion constraints reject rows whose ranges overlap for the same room." },
+  { q: "You need to delete 18-month-old events from a 5 TB table every month without bloat. Best approach?", options: ["DELETE ... WHERE created_at < ...", "Range-partition by month and DROP old partitions", "VACUUM FULL monthly", "Add an index"], answer: 1, explanation: "Dropping a partition is instant and leaves no dead rows." },
+  { q: "Why put PgBouncer in front of Postgres?", options: ["To cache query results", "Each connection is a process; a pooler multiplexes many client connections onto a small server pool", "To encrypt traffic", "To shard data"], answer: 1, explanation: "Thousands of direct connections waste memory and CPU; pooling keeps the server pool small." },
+  { q: "A Debezium connector stops consuming a logical replication slot for days. What's the risk?", options: ["None", "The primary retains WAL for the slot and can run out of disk", "Replicas fail over", "Indexes are dropped"], answer: 1, explanation: "Slots hold WAL until confirmed, so monitor slot lag." },
+  { q: "Which isolation level in Postgres detects write skew and aborts a transaction?", options: ["Read committed", "Repeatable read", "Serializable (SSI)", "Read uncommitted"], answer: 2, explanation: "Serializable snapshot isolation detects dangerous dependency patterns; applications retry." }
+]} />
+
+## Related
+
+- [Data modeling](/learn/hld/data-modeling/) · [Database indexing](/learn/hld/database-indexing/) · [Sharding](/learn/hld/sharding/) · [Scaling reads](/learn/hld/scaling-reads/) · [Change data capture](/learn/hld/change-data-capture/)
+
+## Further reading
+
+- [PostgreSQL documentation](https://www.postgresql.org/docs/current/): MVCC, routine vacuuming, replication, partitioning
+- Rogov, *PostgreSQL 14 Internals* (free online book)
+- [Use The Index, Luke](https://use-the-index-luke.com/)
+- Instagram Engineering, *Sharding & IDs at Instagram*

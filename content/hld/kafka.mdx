@@ -1,0 +1,216 @@
+---
+title: Kafka
+description: An architect-level guide to Apache Kafka, covering the log abstraction, topics and partitions, replication and ISR, producers (keys, batching, acks, idempotence, transactions), consumer groups and rebalancing, delivery semantics, retention and compaction, performance internals, sizing, schemas, Connect and Streams, multi-region, patterns, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: hard
+tags: [kafka, streaming, messaging, event-driven, cdc, distributed-log]
+order: 41
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Kafka is a **distributed, partitioned, replicated append-only log**. Producers append records; consumers read at their own pace by **offset**; data is retained for a configured time, independent of consumption.
+- **Partitions** are the unit of parallelism and ordering: records with the **same key** go to the **same partition** and stay **in order**. Consumers in a **group** split the partitions between them.
+- Durability comes from **replication + ISR + `acks=all` + `min.insync.replicas`**. Idempotent producers and transactions give **exactly-once within Kafka**; end-to-end exactly-once still needs **idempotent consumers**.
+- It's fast because of **sequential I/O, batching, compression, the OS page cache and zero-copy** transfers: hundreds of MB/s per broker.
+- Use it for **event streaming, decoupling, buffering, CDC, log aggregation and stream processing**. It's a poor fit for per-message task queues with individual retries (use SQS/RabbitMQ), unless you add retry topics.
+</TLDR>
+
+## 1. The log abstraction
+
+```mermaid
+flowchart LR
+  P1[Producer] -->|key=user42| T
+  P2[Producer] -->|key=user7| T
+  subgraph T["Topic: orders (3 partitions)"]
+    direction TB
+    PA["Partition 0: [0][1][2][3][4] →"]
+    PB["Partition 1: [0][1][2] →"]
+    PC["Partition 2: [0][1][2][3] →"]
+  end
+  T --> CG1["Consumer group: billing<br/>(each partition → one consumer)"]
+  T --> CG2["Consumer group: analytics<br/>(independent offsets)"]
+```
+
+| Concept | Meaning |
+|---|---|
+| **Topic** | A named stream of records (e.g. `orders`) |
+| **Partition** | An ordered, append-only sequence of records within a topic; stored as segment files on disk |
+| **Offset** | A record's position in its partition; consumers track the offset they've processed |
+| **Record** | Key (optional), value, headers, timestamp |
+| **Broker** | A Kafka server storing partitions |
+| **Replica / leader / follower** | Each partition has one leader (handles reads and writes) and followers that copy it |
+| **Consumer group** | A set of consumers sharing the work: each partition is assigned to exactly one consumer in the group |
+| **Controller** | Manages cluster metadata and leader election. Modern Kafka uses **KRaft** (built-in Raft); ZooKeeper support was removed in Kafka 4.0 |
+
+**What makes Kafka different from a queue:** consuming doesn't delete. Many independent consumer groups read the same data, each with its own offsets, and can **replay** from any retained point.
+
+## 2. Partitions: parallelism and ordering
+
+- **Ordering is guaranteed only within a partition.** If all events for an order (or user, or account) must be processed in order, use that ID as the **key**: the default partitioner hashes the key to choose the partition.
+- **Parallelism:** a consumer group can have at most one active consumer per partition, so **partitions cap consumer parallelism**.
+- **Choosing the partition count:**
+  - Throughput: target produce rate ÷ comfortable per-partition throughput (often about 5–10 MB/s per partition, depending on hardware and settings).
+  - Consumer parallelism: at least as many partitions as consumers you'll need at peak.
+  - Headroom: you can **increase** partitions later, but that changes which partition a key maps to, which breaks per-key ordering across the change. You **can't decrease** them.
+  - Don't go wild: each partition costs file handles, memory, replication traffic and leader-election time. Thousands per cluster is normal; hundreds of thousands needs care.
+- **Hot partitions:** a skewed key (one huge customer) overloads one partition. Use a composite key, or salt the hot key (`customer#0..7`) and accept ordering per sub-key.
+
+## 3. Replication and durability
+
+Each partition has a **replication factor** (typically 3). Followers fetch from the leader; replicas that are caught up form the **in-sync replica set (ISR)**.
+
+| Setting | Effect |
+|---|---|
+| `replication.factor=3` | Three copies on different brokers (ideally in different racks or zones) |
+| Producer `acks=0` | Fire and forget: fastest, may lose data |
+| Producer `acks=1` | Leader acknowledged: lost if the leader dies before followers copy it |
+| Producer **`acks=all`** | All in-sync replicas acknowledged |
+| **`min.insync.replicas=2`** | With `acks=all`, writes fail unless at least 2 replicas are in sync, so you never acknowledge a write that exists on only one broker |
+| `unclean.leader.election.enable=false` | Never elect an out-of-sync replica as leader (prevents silent data loss, at the cost of availability) |
+
+**The production durability recipe:** RF=3, `acks=all`, `min.insync.replicas=2`, unclean election disabled, replicas spread across availability zones. This tolerates one broker or zone failure without losing acknowledged data and without stopping writes.
+
+## 4. Producers
+
+- **Batching:** records are grouped per partition; `linger.ms` (wait a few ms to fill batches) and `batch.size` trade a little latency for much higher throughput.
+- **Compression** per batch (lz4, zstd, snappy, gzip): cuts network and disk use substantially for text-like payloads.
+- **Idempotent producer** (`enable.idempotence=true`, the default in modern clients): the broker deduplicates retries using producer IDs and sequence numbers, so retries don't create duplicates or reorder records within a partition.
+- **Transactions:** a producer can write to several partitions and commit consumer offsets **atomically**. Consumers with `isolation.level=read_committed` only see committed records. This enables **exactly-once read-process-write** pipelines inside Kafka (Kafka Streams uses it).
+- **Message size:** the default maximum is about 1 MB. Store large payloads in object storage and send a reference (the claim-check pattern).
+
+## 5. Consumers and consumer groups
+
+- Consumers **poll** batches of records and **commit offsets** to record progress (stored in an internal topic, `__consumer_offsets`).
+- **Rebalancing:** when consumers join, leave or crash, partitions are reassigned. Older "eager" rebalancing stopped everyone; **cooperative (incremental) rebalancing** and **static membership** reduce disruption. Frequent rebalances (from slow processing exceeding `max.poll.interval.ms`) are a classic production problem.
+- **Lag** = latest offset − committed offset per partition. It's the key health metric: growing lag means consumers can't keep up.
+
+### Delivery semantics
+
+| Semantics | How | Risk |
+|---|---|---|
+| **At most once** | Commit offset **before** processing | A crash after commit loses records |
+| **At least once** (most common) | Process, **then** commit | A crash before commit reprocesses records, so make processing idempotent |
+| **Exactly once (within Kafka)** | Transactions: consume → produce → commit offsets atomically | Only covers Kafka-to-Kafka; external side effects still need idempotency |
+
+**End-to-end exactly-once effects** = at-least-once delivery + **idempotent consumers** (dedupe by event ID, upserts, the inbox pattern; see [multi-step processes](/learn/hld/multi-step-processes/)).
+
+### Failures and retries
+
+Kafka has no per-message ack: a record that fails processing **blocks its partition** if you keep retrying it. Standard patterns:
+- **Retry topics** with increasing delays (`orders.retry.1m`, `orders.retry.10m`), then a **dead-letter topic**.
+- Skip and DLQ immediately for permanent errors (bad schema).
+- Pause the partition (or the consumer) during downstream outages instead of burning retries.
+- Newer Kafka versions are adding queue-style **share groups** (KIP-932) for per-message acknowledgement, but classic consumer groups remain the default.
+
+## 6. Retention and log compaction
+
+- **Time or size retention:** delete segments older than N days or once a partition exceeds a size. Retention is independent of consumption.
+- **Log compaction:** keep at least the **latest record per key**, discarding older ones; a record with a null value (a **tombstone**) deletes the key after a grace period. A compacted topic is a durable changelog or snapshot: user profiles, configuration, Kafka Streams state stores, CDC tables.
+- **Tiered storage:** older segments are offloaded to object storage, so retention can be long (months or years) without huge broker disks.
+
+## 7. Why Kafka is fast
+
+1. **Sequential appends** to segment files: disks (even HDDs) are fast for sequential I/O.
+2. **The OS page cache** serves recent reads from memory; Kafka barely manages its own cache.
+3. **Zero-copy** (`sendfile`) moves bytes from page cache to the network socket without copying through user space.
+4. **Batching and compression** end to end: producers batch, brokers store batches as-is, consumers fetch batches.
+5. **Partitioning** spreads load across brokers and disks.
+
+Typical numbers: **hundreds of MB/s per broker**, millions of messages per second per cluster, end-to-end latency in the low milliseconds to tens of milliseconds depending on `linger.ms`, acks and replication.
+
+## 8. Sizing a cluster (back of the envelope)
+
+Example: 500k events/s × 1 KB = **500 MB/s** of produce traffic, RF=3, 7-day retention.
+- **Disk:** 500 MB/s × 86,400 × 7 × 3 ≈ **900 TB**, before compression. With 3x compression ≈ 300 TB, which is why tiered storage and compression matter.
+- **Network:** each broker receives produce traffic plus replication traffic (×2 more for RF=3), plus consumer reads per consumer group. Network is often the real limit.
+- **Partitions:** at about 10 MB/s per partition → 50+; choose 96–192 for parallelism and headroom.
+- **Brokers:** if each broker sustains about 100–200 MB/s of combined in and out traffic comfortably, you're looking at roughly 12–24+ brokers, depending on fan-out to consumer groups.
+
+## 9. The ecosystem
+
+| Component | Purpose |
+|---|---|
+| **Schema Registry** (Avro / Protobuf / JSON Schema) | Versioned schemas with compatibility rules (backward, forward), so producers can't break consumers |
+| **Kafka Connect** | Pluggable source and sink connectors: databases (Debezium CDC), S3, Elasticsearch, warehouses |
+| **Kafka Streams / ksqlDB** | Stream processing as a library or SQL: joins, aggregations, windows, exactly-once |
+| **Flink / Spark Structured Streaming** | Heavier stream processing outside Kafka (see [Flink](/learn/hld/flink/)) |
+| **MirrorMaker 2 / cluster linking** | Replicate topics across clusters and regions |
+
+## 10. Multi-region
+
+- **Separate clusters per region** with asynchronous topic replication (MirrorMaker 2 or vendor cluster linking) for disaster recovery or regional aggregation. Offsets differ between clusters, so failover needs offset translation.
+- **Stretched clusters** across nearby zones (not distant regions) for synchronous replication.
+- Design consumers to tolerate duplicates after a regional failover.
+
+## 11. Common patterns
+
+| Pattern | How Kafka is used |
+|---|---|
+| **Event-driven microservices** | Services publish domain events (`OrderPlaced`); others react independently |
+| **Write buffer / ingestion** | Absorb spikes (clicks, telemetry) before databases; see [scaling writes](/learn/hld/scaling-writes/) |
+| **CDC pipelines** | Debezium streams DB changes → Kafka → search index, cache invalidation, warehouse |
+| **Transactional outbox** | The outbox table is published to Kafka by a relay or CDC |
+| **Event sourcing** | Events as the source of truth; compacted topics for snapshots |
+| **Stream processing** | Real-time aggregation, fraud detection, enrichment |
+| **Log and metrics aggregation** | Ship logs from thousands of services to central storage |
+
+## 12. Pitfalls
+
+- **Wrong key choice:** ordering broken (no key) or hot partitions (skewed key).
+- **Too few partitions** to scale consumers, or far too many for the cluster to manage.
+- **Increasing partitions** on a keyed topic and silently breaking per-key ordering.
+- **`acks=1`** or unclean leader election for data that can't be lost.
+- **Slow consumers** triggering rebalance storms (processing time exceeds `max.poll.interval.ms`).
+- **Assuming exactly-once end to end** without idempotent consumers.
+- **Large messages** (MB+) through Kafka instead of claim-check references.
+- **No schema governance**, so a producer change breaks consumers.
+
+## 13. Kafka vs. alternatives
+
+| System | Model | Choose it when |
+|---|---|---|
+| **Kafka** | Partitioned replicated log | High-throughput streams, replay, many consumers, ecosystem |
+| **Redpanda** | Kafka-API-compatible (C++, no JVM) | Kafka semantics with simpler operations and lower tail latency |
+| **Apache Pulsar** | Log with separate storage (BookKeeper), multi-tenancy, built-in geo-replication | Many tenants or topics, queue + stream semantics in one system |
+| **AWS Kinesis / Google Pub/Sub / Azure Event Hubs** | Managed streaming | You want no cluster operations, accepting provider limits |
+| **RabbitMQ** | Broker with queues and routing | Task queues, complex routing, per-message acks, lower volume |
+| **Amazon SQS** | Managed queue | Simple, scalable work queues with per-message retries and DLQs |
+| **NATS / JetStream** | Lightweight pub/sub with optional persistence | Low-latency messaging, edge, simple operations |
+
+## 14. Talking about Kafka in an interview
+
+- State the **topic, key and why**: "topic `ride-events`, keyed by ride ID so each ride's events are ordered."
+- State **durability**: "RF=3, `acks=all`, `min.insync.replicas=2`."
+- State **delivery semantics and idempotency**: "at-least-once; consumers dedupe on event ID."
+- State **retention and replay**: "7 days, so we can rebuild the search index after a bug."
+- Size **partitions** from throughput and consumer parallelism.
+- Explain **failure handling**: retry topics, DLQ, lag alerts.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Uses Kafka to decouple and buffer; knows topics, partitions, consumer groups |
+| Senior | Keys and ordering, durability settings, delivery semantics, idempotent consumers, retries/DLQ, partition sizing |
+| Staff+ | Capacity planning (disk, network, replication), schema governance, multi-region strategy, choosing Kafka vs. alternatives, operational failure modes |
+
+<Quiz questions={[
+  { q: "How do you guarantee all events for one order are processed in sequence?", options: ["Use one consumer for the whole topic", "Use order_id as the record key so all its events go to one partition", "Set acks=all", "Use log compaction"], answer: 1, explanation: "Kafka orders records within a partition, and the key decides the partition." },
+  { q: "A topic has 12 partitions. How many consumers in one group can actively consume?", options: ["Unlimited", "12", "24", "1"], answer: 1, explanation: "Each partition is assigned to at most one consumer in a group; extra consumers sit idle." },
+  { q: "Which settings prevent losing acknowledged writes when one broker fails?", options: ["acks=1, RF=1", "acks=all, RF=3, min.insync.replicas=2, unclean leader election disabled", "acks=0", "linger.ms=0"], answer: 1, explanation: "The write must exist on at least two in-sync replicas before acknowledgement, and only in-sync replicas can become leader." },
+  { q: "What does 'process then commit offsets' give you, and what must consumers do about it?", options: ["Exactly-once; nothing", "At-least-once; make processing idempotent because records can be reprocessed after a crash", "At-most-once; nothing", "No guarantees"], answer: 1, explanation: "A crash between processing and commit replays records, so duplicates must be harmless." },
+  { q: "What is log compaction for?", options: ["Deleting all old data", "Keeping at least the latest record per key, so the topic acts as a durable changelog/snapshot", "Compressing messages", "Speeding up producers"], answer: 1, explanation: "Compacted topics retain the newest value per key, and tombstones delete keys." },
+  { q: "Why is adding partitions to a keyed topic risky?", options: ["It deletes data", "The key-to-partition mapping changes, breaking per-key ordering across the change", "It disables replication", "Consumers stop working"], answer: 1, explanation: "New records for a key may land on a different partition than its older records." },
+  { q: "Which is a main reason Kafka achieves high throughput?", options: ["It keeps everything in heap memory", "Sequential disk I/O, batching, compression, the page cache and zero-copy transfer", "It avoids replication", "It uses UDP"], answer: 1, explanation: "Kafka is designed around sequential, batched I/O and the OS page cache." }
+]} />
+
+## Related
+
+- [Scaling writes](/learn/hld/scaling-writes/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Stream processing (Flink)](/learn/hld/flink/) · [Change data capture](/learn/hld/change-data-capture/)
+
+## Further reading
+
+- Kreps, Narkhede & Rao, *Kafka: a Distributed Messaging System for Log Processing* (2011)
+- Kreps, [*The Log: What every software engineer should know about real-time data's unifying abstraction*](https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying) (2013)
+- [Apache Kafka documentation](https://kafka.apache.org/documentation/): design, replication, semantics
+- *Kafka: The Definitive Guide* (O'Reilly, 2nd ed.)
