@@ -1,0 +1,221 @@
+---
+title: Design a Rate Limiter
+description: Design a distributed rate limiter that protects APIs from abuse and overload, covering algorithms, where to enforce limits, shared state in Redis, atomicity, failure modes, hot keys, multi-region limits and rule management.
+track: hld
+type: problem
+difficulty: medium
+tags: [rate-limiting, redis, api-gateway, distributed-systems, algorithms]
+order: 101
+prompt: |
+  Design a rate limiter for a large public API platform. Clients (identified by API key, user ID or IP address) must be limited according to configurable rules such as "100 requests per minute per user" or "10 login attempts per hour per IP". The platform serves about 1 million requests per second across many gateway servers and several regions.
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- Enforce limits **in the API gateway / middleware**, backed by a **shared, fast store (Redis Cluster)** keyed by `rule + client`.
+- Use **token bucket** (allows bursts, smooth average) or **sliding window counter** (accurate, cheap); implement the check-and-update **atomically in a Lua script**.
+- Keep added latency to about a millisecond: one Redis round trip, pipelined, with **local caching of "blocked" decisions** for abusive clients.
+- **Fail open** (with local fallback limits) when Redis is unavailable, except for security-critical limits such as login attempts.
+- Multi-region: **per-region limits** (simple, slightly generous) or **global limits with asynchronous count sharing**. Rules live in a config store and are pushed to gateways.
+</TLDR>
+
+Rate limiting is a favourite question because it's small enough to finish but has real depth: algorithms, distributed state, atomicity, failure modes and multi-region trade-offs. It's often asked of infrastructure-focused candidates at every level.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Limit requests per **client identity** (API key, user ID, IP) according to **configurable rules** (per endpoint, per plan tier).
+2. Support **multiple windows** per client (e.g. 10/second **and** 1,000/hour).
+3. Reject over-limit requests with **`429 Too Many Requests`**, plus headers telling the client its limit, remaining requests and when to retry.
+4. Rules can be **changed without redeploying** services.
+
+**Out of scope**
+- Billing and quota dashboards for customers.
+- Bot detection and fraud scoring (separate systems).
+- DDoS protection at the network layer (handled by the CDN/edge).
+
+## 2. Non-functional requirements
+
+- **Low latency:** the check adds roughly 1 ms at p99; it's on every request's path.
+- **Scale:** ~1M requests/s across ~100+ gateway instances in several regions; up to ~100M distinct clients.
+- **High availability:** a rate-limiter failure must **not** take down the API (fail open, with exceptions).
+- **Accuracy:** approximately correct. Small overage (a few percent) during races or failover is acceptable; **systematic** under- or over-limiting isn't.
+- **Fairness and isolation:** one abusive client can't degrade others.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Checks per second | One per request (sometimes 2–3 rules) | **1M–3M Redis operations/s** |
+| Redis shards | ~100k–200k ops/s per shard (pipelined Lua) | **~10–30 shards**, plus replicas |
+| Active keys | ~10M clients active per window × 2–3 rules | ~30M keys |
+| Memory | ~30M keys × ~100 bytes (key + small hash + overhead) | **~3 GB**, which fits easily; memory isn't the constraint, ops/s is |
+| Latency budget | Same-AZ Redis round trip ~0.3–0.5 ms | Fits the ~1 ms target |
+
+**Takeaway:** this is an **operations-per-second** problem, not a storage problem. Shard Redis by key for throughput, and keep the check to a single round trip.
+
+## 4. Core entities and API
+
+**Entities**
+- **Rule:** `id`, `match` (endpoint pattern, method, client tier), `key_by` (api_key / user_id / ip), `limit`, `window`, `algorithm`, `action` (reject / log-only)
+- **Counter state:** per `(rule, client)` key in Redis: tokens + last refill time, or window counts
+
+**Internal check API** (a library in the gateway, or a sidecar/service):
+
+```text
+check(rule_ids[], client_key) → { allowed: bool, limit, remaining, reset_at, retry_after }
+```
+
+**Client-facing behaviour:**
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 12
+RateLimit-Limit: 100
+RateLimit-Remaining: 0
+RateLimit-Reset: 12
+Content-Type: application/json
+
+{ "error": "rate_limited", "message": "Limit of 100 requests per minute exceeded." }
+```
+
+Successful responses also carry the `RateLimit-*` headers so well-behaved clients can slow down before they hit the limit.
+
+## 5. High-level design
+
+### Where should the limiter live?
+
+| Option | Pros | Cons |
+|---|---|---|
+| Client-side | No server cost | Can't be trusted |
+| **API gateway / middleware** ✅ | Central, before any service work; sees identity after auth | Gateway must stay fast |
+| Sidecar per service | Per-service limits | Duplicated state; more moving parts |
+| Separate rate-limit service | Reusable; central logic | Extra network hop per request |
+
+Enforce **coarse limits at the edge** (per IP, at the CDN/WAF) and **identity-aware limits at the gateway**, after authentication resolves the API key or user.
+
+```mermaid
+flowchart LR
+  C[Client] --> EDGE[CDN / WAF<br/>per-IP limits]
+  EDGE --> GW[API gateway<br/>auth + rate-limit middleware]
+  GW -- "Lua: check + update<br/>(1 round trip)" --> R[(Redis Cluster<br/>sharded by key)]
+  GW -- allowed --> S[Backend services]
+  GW -- rejected --> C
+  CFG[(Rule store<br/>DB / etcd)] -- push / watch --> GW
+```
+
+**Request flow:**
+1. The gateway authenticates the request and derives the **client key(s)** (API key, user ID, IP).
+2. It finds the **matching rules** from its in-memory rule cache.
+3. It runs **one atomic Lua script** in Redis per rule (or one script for all rules, pipelined), which checks and updates the counters and returns allowed/remaining/reset.
+4. **Allowed** → forward to the service with rate-limit headers. **Rejected** → `429` with `Retry-After`.
+
+## 6. Deep dives
+
+### Deep dive 1: Choosing the algorithm
+
+| Algorithm | How it works | Memory per key | Bursts | Accuracy |
+|---|---|---|---|---|
+| **Fixed window counter** | `INCR key:{minute}`; reject over the limit | 1 counter | **2x burst at window edges** (end of one minute + start of the next) | Coarse |
+| **Sliding window log** | Store each request timestamp (sorted set); count those in the last window | O(requests) | None | Exact |
+| **Sliding window counter** | Weighted blend of current and previous window counts | 2 counters | Smoothed | ~Very good |
+| **Token bucket** | Tokens refill at rate r up to capacity b; each request spends one | 2 fields | Allows bursts up to b | Exact average rate |
+| **Leaky bucket** | Requests drain from a queue at a fixed rate | Queue or counter | Smooths output (shapes traffic) | Exact |
+
+**Sliding window counter** estimate:
+
+```text
+estimated = current_window_count + previous_window_count × (1 − elapsed_in_current / window_size)
+```
+
+At 15 s into a minute, with 40 requests last minute and 70 so far: 70 + 40 × 0.75 = **100** → at the limit.
+
+**Recommendation:** **token bucket** for API limits (customers like bursts, and the long-run rate is exact), and **sliding window counter** where you want "N per rolling window" semantics. Both need O(1) memory per key.
+
+### Deep dive 2: Distributed state and atomicity
+
+With 100 gateway instances, counters must be shared. The naive read-then-write (`GET` count; if under the limit, `INCR`) **races**: two gateways read 99 and both allow the request. Make check-and-update **one atomic operation**, a Lua script executed in Redis:
+
+```lua
+-- Token bucket. KEYS[1] = bucket key; ARGV: capacity, refill_per_ms, now_ms, cost
+local cap, rate, now, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or cap
+local ts = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + (now - ts) * rate)          -- refill since last request
+local allowed = tokens >= cost
+if allowed then tokens = tokens - cost end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate) * 2)   -- idle keys expire
+return { allowed and 1 or 0, math.floor(tokens) }
+```
+
+- **Sharding:** Redis Cluster shards by key, so load spreads across shards. Use hash tags (`{user:42}:rl:…`) when several rules for one client must run in one script.
+- **Clock source:** pass the gateway's time, or use Redis `TIME` inside the script to avoid skew between gateways.
+- **Pipelining** multiple rule checks into one round trip.
+
+**Alternative: local counting with periodic sync.** Each gateway enforces `limit / N_gateways` locally, or keeps local buckets and pushes deltas to Redis every 100 ms. It's faster with no per-request network hop, but **less accurate** (uneven load across gateways, and over-admission between syncs). It's a good fit for very high-volume, low-precision limits, or as the **fallback** when Redis is down.
+
+### Deep dive 3: Failure handling
+
+| Failure | Behaviour |
+|---|---|
+| Redis shard slow or down | **Short timeout** (a few ms) → **fail open** with **local in-memory buckets** as a degraded limit; alert |
+| Security-sensitive limits (login, OTP, password reset) | **Fail closed** (or a stricter local fallback): letting a brute-force attack through is worse than a few rejected logins |
+| Redis failover | Some counters reset (async replication loses recent increments), so clients get a small burst. Acceptable |
+| Gateway restart | No local state lost that matters (state lives in Redis) |
+
+Wrap Redis calls in a **circuit breaker** so a struggling cluster isn't hammered by retries.
+
+### Deep dive 4: Hot keys and abusive clients
+
+A single attacker sending 200k requests/s against one key hammers one Redis shard.
+- **Local deny cache:** once a key is rejected, cache "blocked until `reset_at`" **in gateway memory** and reject locally without calling Redis.
+- **Edge limits:** per-IP limits at the CDN/WAF drop floods before the gateway.
+- **Key salting** for legitimately huge clients (an enterprise API key at 50k requests/s): split the bucket into N sub-buckets on different shards, each with limit/N, and pick one at random per request.
+
+### Deep dive 5: Multi-region
+
+| Approach | How | Trade-off |
+|---|---|---|
+| **Per-region limits** | Each region has its own Redis; each enforces the full limit (or limit / regions) | Simple, fast; a client spread across regions can exceed the global limit (or be throttled early with limit/regions) |
+| **Global with async sync** | Local counting + periodic replication of counts between regions | Close to global accuracy; brief over-admission |
+| **Global synchronous** | One central store all regions call | Accurate; adds cross-region latency to every request: usually unacceptable |
+
+Most platforms choose **per-region limits** (most clients are served by one region) or **async global sync** for paid quotas.
+
+### Deep dive 6: Rule management
+
+- Rules are stored in a database or config store (etcd), edited via an admin API, **validated**, and **pushed** to gateways (watch / pub-sub), which hold them in memory. No lookups on the request path.
+- Support **dry-run / log-only** mode for new rules, per-tier overrides (free vs. enterprise), and emergency rules (block an IP range immediately).
+- **Version** rule sets, with fast rollback; a bad rule can reject all traffic.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Where the limiter sits; at least two algorithms with trade-offs; Redis counters with TTL; 429 + Retry-After |
+| Senior | Atomic Lua check-and-update; token bucket vs. sliding window maths; sharding by key; fail-open/closed reasoning; hot keys |
+| Staff | Multi-region accuracy trade-offs; local vs. central counting economics; rule lifecycle and safe rollout; layered limits from edge to service |
+
+## Common mistakes
+
+- Read-then-increment races (non-atomic checks).
+- Fixed windows without acknowledging the 2x boundary burst.
+- Sliding window **logs** for high-volume limits (memory per request).
+- Failing **closed** for everything, so a Redis outage becomes a full API outage.
+- Synchronous cross-region calls on every request.
+- Forgetting the response headers clients need to back off.
+
+<Quiz questions={[
+  { q: "What's the main weakness of a fixed window counter?", options: ["High memory", "Up to 2x the limit can pass across a window boundary", "It can't use Redis", "It's not atomic"], answer: 1, explanation: "A client can use the full limit at the end of one window and again at the start of the next." },
+  { q: "Two gateways both read count=99 (limit 100) and both allow a request. How do you prevent this?", options: ["Longer TTL", "Make check-and-update atomic (a Lua script or atomic INCR then compare)", "Use more gateways", "Use fixed windows"], answer: 1, explanation: "Atomic server-side logic removes the read-then-write race." },
+  { q: "Sliding window counter: previous minute = 60 requests, current = 50, 30 s elapsed. Estimated count?", options: ["50", "80", "110", "60"], answer: 1, explanation: "50 + 60 × (1 − 30/60) = 80." },
+  { q: "Redis is down. What's a sensible default for general API rate limits?", options: ["Reject all traffic", "Fail open with local per-gateway fallback limits, and alert", "Retry Redis indefinitely", "Disable authentication"], answer: 1, explanation: "Availability matters more for general limits; use local fallbacks. Security limits can fail closed." },
+  { q: "One attacker hits a single key at 200k req/s. Cheapest mitigation?", options: ["More Redis shards", "Cache 'blocked until reset' locally in each gateway and reject without calling Redis (plus edge IP limits)", "Use a sliding window log", "Increase the limit"], answer: 1, explanation: "Local deny caching removes the hot-key load from Redis." },
+  { q: "Which algorithm allows short bursts while enforcing an exact long-run average rate?", options: ["Fixed window", "Token bucket", "Sliding window log", "Leaky bucket with zero capacity"], answer: 1, explanation: "The bucket capacity permits bursts; the refill rate caps the average." }
+]} />
+
+## Related
+
+- [Redis](/learn/hld/redis/) · [API gateways & load balancers](/learn/hld/api-gateway/) · [Caching](/learn/hld/caching/) · [Networking essentials](/learn/hld/networking-essentials/)

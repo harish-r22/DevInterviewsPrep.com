@@ -1,0 +1,208 @@
+---
+title: Design a News Feed (Facebook / X)
+description: Design a social news feed where users post, follow others and read a personalised home timeline, covering fan-out on write vs. read, the celebrity problem, timeline caches, feed hydration, pagination, deletes and privacy, inactive users, ranking and failure handling.
+track: hld
+type: problem
+difficulty: hard
+tags: [news-feed, fan-out, caching, redis, social, read-heavy]
+order: 102
+prompt: |
+  Design the home feed for a social network like Facebook or X. Users can create posts (text with optional media), follow other users, and see a feed of recent posts from the people they follow, newest first, with infinite scrolling. Assume 200 million daily active users; some accounts have tens of millions of followers.
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- It's **read-heavy** (feed loads vastly outnumber posts) with **skewed fan-out** (most users have a few hundred followers; celebrities have tens of millions).
+- **Fan-out on write** precomputes each follower's timeline (a capped list of post IDs in Redis), so reads are one cache lookup plus a batch hydration.
+- The **celebrity problem** breaks pure push: use a **hybrid**: push for normal accounts, **pull celebrity posts at read time** and merge.
+- **Hydrate** feeds from post and user caches with batched `MGET`s; paginate with **cursors** over post IDs; serve media via **CDN**.
+- Handle **deletes, unfollows and privacy changes** with read-time filtering, skip fan-out for **inactive users**, and make fan-out **asynchronous** through Kafka.
+</TLDR>
+
+The news feed is the classic "senior" question: the basic design is easy, and almost all of the signal is in the fan-out trade-offs, the celebrity problem, and consistency edge cases.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Users can **create posts** (text, optional images or video).
+2. Users can **follow and unfollow** other users.
+3. Users can view a **home feed**: posts from people they follow, **newest first**, with infinite scroll.
+
+**Out of scope (mention, then park)**
+- Likes, comments, shares (we'll show counts, but not design them).
+- Ranked or algorithmic feeds (discussed briefly as an extension).
+- Search, notifications, direct messages, ads.
+
+## 2. Non-functional requirements
+
+- **Scale:** 200M DAU; average ~200 followees; some accounts have **50M+ followers**.
+- **Latency:** feed loads within about 300 ms at p99.
+- **Freshness:** new posts appear in followers' feeds within a few seconds (**eventual consistency is fine**); authors see their own posts **immediately**.
+- **Availability over consistency:** the feed should always load, even if slightly stale.
+- **Durability:** posts are never lost.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Posts | 200M × 0.5 posts/day ÷ 86,400 | **~1.2k posts/s** (peak ~3–5k) |
+| Feed loads | 200M × 10 loads/day ÷ 86,400 | **~23k/s** (peak ~70k) |
+| Posts read | 23k loads × 20 posts | ~460k post reads/s → must come from cache |
+| Fan-out writes | 1.2k posts/s × ~200 followers | **~240k timeline inserts/s** (excluding celebrities) |
+| Celebrity post | 1 post × 50M followers | 50M inserts for **one** post: the problem case |
+| Post storage | 100M posts/day × 1 KB | ~100 GB/day ≈ **36 TB/year** (plus media in object storage) |
+| Timeline cache | 200M users × 800 IDs × 8 B | ~1.3 TB raw; cache **active** users only → a few hundred GB in a Redis cluster |
+
+**Takeaways:** reads dominate, so precompute; the fan-out write rate is manageable **except** for celebrities; media is huge, so object storage + CDN.
+
+## 4. Core entities and API
+
+**Entities:** `User`, `Post` (id, author_id, text, media_refs, created_at), `Follow` (follower_id, followee_id), `Timeline` (per-user list of post IDs: derived, cached).
+
+```http
+POST   /v1/posts                          { "text": "...", "mediaIds": ["m_1"] }   → 201 { "postId": "..." }
+POST   /v1/users/{userId}/follow                                                    → 204
+DELETE /v1/users/{userId}/follow                                                    → 204
+GET    /v1/feed?cursor={cursor}&limit=20                                            → 200 { "posts": [...], "nextCursor": "..." }
+POST   /v1/media/uploads                  { "contentType": "image/jpeg", "size": 2400000 } → 200 { "mediaId", "uploadUrl" }
+```
+
+The user comes from the auth token. Post IDs are **time-sortable** (Snowflake), so ordering by ID = ordering by time, and cursors are just "last seen post ID".
+
+## 5. High-level design
+
+### Step 1: Posting and following (working, simple)
+
+```mermaid
+flowchart LR
+  C[Client] --> GW[API gateway]
+  GW --> PS[Post service]
+  GW --> FS[Follow service]
+  PS --> PDB[(Posts DB<br/>sharded by author_id)]
+  FS --> FDB[(Follows DB<br/>follower→followee and<br/>followee→follower)]
+  C -- media upload --> S3[(Object storage)] --> CDN[CDN]
+```
+
+- **Posts** stored in a sharded store keyed by `author_id` (Cassandra, or sharded Postgres) with `post_id` as the sort key, so "posts by author, newest first" is one partition read.
+- **Follows** stored **in both directions** (`following(follower_id → followee_id)`, `followers(followee_id → follower_id)`) because we query both ways.
+- **Media** uploaded directly to object storage via pre-signed URLs, and served through a CDN. See [handling large files](/learn/hld/handling-large-blobs/).
+
+### Step 2: The naive feed (fan-out on read)
+
+```text
+followees = follows.get(user)                       -- ~200 IDs
+posts = for each followee: posts.latest(followee, 20)   -- 200 queries!
+merge, sort by post_id desc, take 20
+```
+
+It works, but every feed load does ~200 partition reads and a merge: **23k loads/s × 200 = 4.6M queries/s**. Too slow and too expensive. Time to precompute.
+
+### Step 3: Fan-out on write with a timeline cache
+
+```mermaid
+flowchart LR
+  PS[Post service] -- PostCreated --> K[[Kafka]]
+  K --> FW[Fan-out workers]
+  FW -- get followers --> FDB[(Followers)]
+  FW -- LPUSH + LTRIM --> TC[(Timeline cache<br/>Redis: user → post IDs)]
+  C[Client] --> FEED[Feed service]
+  FEED -- 1. get IDs --> TC
+  FEED -- 2. MGET posts/users --> PC[(Post + user cache)]
+  PC -. miss .-> PDB[(Posts DB)]
+```
+
+1. On `PostCreated`, a **fan-out worker** pages through the author's followers and pushes the post ID onto each follower's timeline list in Redis (`LPUSH timeline:{uid} post_id`, then `LTRIM` to ~800 entries).
+2. **Reading the feed** = read 20 IDs from the timeline (cursor-based), then **hydrate**: batch-fetch post objects and author profiles from caches (`MGET`), falling back to the database on misses.
+
+Feed reads are now **~2–3 cache round trips** regardless of how many people the user follows.
+
+## 6. Deep dives
+
+### Deep dive 1: The celebrity problem (hybrid fan-out)
+
+A post by an account with 50M followers means 50M Redis writes: minutes of fan-out lag and a write storm, repeated every time they post.
+
+| Strategy | Write cost | Read cost | Problem |
+|---|---|---|---|
+| Push (fan-out on write) | Followers per post | 1 lookup | Celebrities |
+| Pull (fan-out on read) | 1 write | Followees per read | Users following many accounts |
+| **Hybrid** ✅ | Push for normal authors | 1 lookup + merge a few celebrity lists | A little more read logic |
+
+**Hybrid design:**
+- Mark accounts above a follower threshold (say 100k–1M) as **celebrities**; **don't fan out** their posts.
+- At read time: get the user's precomputed timeline **plus** the latest posts from the (few) celebrities they follow (each celebrity's recent post IDs are cached and very hot, so cache them, with an L1 cache in the feed service), **merge by post ID**, and take the top 20.
+- Most users follow only a handful of celebrities, so the merge is cheap.
+
+### Deep dive 2: Feed hydration and pagination
+
+- **Cursor = last post ID seen.** The next page reads timeline entries with IDs below the cursor. Stable while new posts arrive at the top.
+- **Hydration:** `MGET post:{id}` for 20 posts, plus `MGET user:{id}` for their authors; misses go to the database and are cached. Counts (likes, comments) come from a separate counter cache.
+- **Beyond the cached ~800 entries:** fall back to fan-out on read for deep history (rarely used), or show "you're all caught up".
+- **Latency budget:** gateway ~5 ms + timeline read ~1 ms + hydration ~2–5 ms + celebrity merge ~2 ms + serialisation, which fits comfortably under 300 ms, leaving room for ranking.
+
+### Deep dive 3: Deletes, edits, unfollows and privacy
+
+Precomputed timelines contain **references**, so:
+- **Deleted posts:** mark the post deleted in the post store and cache; hydration **filters it out**. Optionally run an async cleanup job to remove the IDs from timelines.
+- **Edits:** timelines hold IDs, and hydration fetches the latest version, so edits appear automatically (after cache invalidation of `post:{id}`).
+- **Unfollow:** filter at read time by checking the author is still followed (the following set is small and cacheable); clean up asynchronously.
+- **Blocks and privacy changes** (account made private): must take effect **immediately**, so apply the visibility check during hydration, not just at fan-out time.
+
+### Deep dive 4: Inactive users and cache economics
+
+Fanning out to users who haven't opened the app in months wastes writes and memory.
+- **Fan out only to recently active users** (active within, say, 30 days).
+- When an inactive user returns, **rebuild their timeline on demand** with fan-out on read (once), then resume push.
+- Timeline lists have a **TTL**; Redis memory holds only active users' timelines.
+
+### Deep dive 5: Fan-out pipeline reliability
+
+- The post write commits to the post store and emits `PostCreated` via a **transactional outbox / CDC** into Kafka (no lost events). See [multi-step processes](/learn/hld/multi-step-processes/).
+- Kafka topic partitioned by `author_id`; fan-out workers page through followers in batches of ~1k and pipeline Redis writes.
+- **Idempotent:** a re-run may push a post ID twice, so dedupe on read (IDs are unique) or check before pushing.
+- **Back-pressure:** under a spike, fan-out lag grows (posts appear a bit later); monitor lag per partition and autoscale workers.
+- **Author's own post:** returned in the create response and inserted into their own timeline synchronously (read-your-writes).
+
+### Deep dive 6: Storage and sharding
+
+- **Posts:** shard by `author_id` (keeps an author's posts together for profile pages and celebrity pulls); `post_id` (Snowflake) as the clustering key. 36 TB/year is a sharded store with time-based archiving of old posts.
+- **Follows:** two tables (both directions), sharded by the first ID; a celebrity's followers list is huge, so page through it.
+- **Timeline cache:** Redis Cluster sharded by user ID; can be rebuilt from posts + follows if lost, so it's a cache, not a source of truth.
+
+### Deep dive 7 (extension): Ranked feeds
+
+To move from chronological to ranked:
+1. **Candidate generation:** the timeline + celebrity posts + a few recommended posts (a few hundred candidates).
+2. **Feature fetch:** author affinity, engagement, recency, media type.
+3. **Ranking model** scores the candidates (a lightweight model online, heavier models precomputed).
+4. **Re-rank** for diversity and business rules; cache the ranked page briefly per user.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Working design with post store, follow store, and either fan-out approach; cache for feed reads; CDN for media |
+| Senior | Push vs. pull trade-offs with numbers; hybrid for celebrities; hydration and cursor pagination; deletes and privacy at read time; async fan-out via Kafka |
+| Staff | Cache economics (inactive users, TTLs, rebuilds), reliability of the fan-out pipeline, ranking architecture, multi-region read paths, operational metrics (fan-out lag) |
+
+## Common mistakes
+
+- Pure fan-out on write with no plan for 50M-follower accounts.
+- Pure fan-out on read at 23k feeds/s × 200 followees.
+- Storing full post objects in every timeline (copies everywhere; edits and deletes become impossible).
+- Offset pagination on a constantly changing feed.
+- Applying privacy and blocks only at fan-out time.
+- Synchronous fan-out inside the post request.
+
+<Quiz questions={[
+  { q: "Why is pure fan-out on write problematic for a celebrity with 50M followers?", options: ["Reads get slow", "Each post triggers 50M timeline writes, causing huge lag and write load", "Followers can't see the post", "Redis can't store IDs"], answer: 1, explanation: "Write cost scales with follower count; the hybrid model pulls celebrity posts at read time." },
+  { q: "In the hybrid model, how are celebrity posts shown in a follower's feed?", options: ["They aren't", "Merged at read time from the celebrity's cached recent posts", "Pushed to all followers anyway", "Emailed"], answer: 1, explanation: "Celebrity posts are pulled and merged with the precomputed timeline when the feed is read." },
+  { q: "Why should timelines store post IDs rather than full post objects?", options: ["IDs are prettier", "Edits, deletes and privacy changes apply at hydration time without rewriting millions of timelines", "Redis can't store JSON", "It's required by Kafka"], answer: 1, explanation: "References keep a single source of truth for content." },
+  { q: "Which pagination works best for an infinite-scroll feed?", options: ["Offset/limit", "Cursor on the last seen (time-sortable) post ID", "Page numbers", "Random sampling"], answer: 1, explanation: "Cursors stay stable as new posts arrive at the top." },
+  { q: "A user who hasn't opened the app in 6 months returns. What's efficient?", options: ["They have a full precomputed timeline from 6 months of fan-out", "Skip fan-out for inactive users; rebuild their timeline on demand when they return", "Show an empty feed", "Re-fan-out every post from 6 months"], answer: 1, explanation: "Fanning out only to active users saves writes and cache memory." },
+  { q: "A user blocks someone. How do you ensure the blocked user's posts disappear from the feed immediately?", options: ["Wait for the cache TTL", "Apply block/visibility checks during feed hydration", "Re-run fan-out for all posts", "Delete the blocked user"], answer: 1, explanation: "Read-time filtering makes privacy changes take effect at once." }
+]} />
+
+## Related
+
+- [Scaling reads](/learn/hld/scaling-reads/) · [Caching](/learn/hld/caching/) · [Redis](/learn/hld/redis/) · [Kafka](/learn/hld/kafka/) · [Handling large files](/learn/hld/handling-large-blobs/)
