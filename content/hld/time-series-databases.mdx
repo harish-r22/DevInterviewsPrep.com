@@ -1,0 +1,151 @@
+---
+title: Time-series databases
+description: An architect-level guide to time-series data, covering the data model and cardinality, compression (delta-of-delta, XOR), time partitioning, downsampling and retention, query patterns and percentiles, ingestion, push vs. pull, and systems like Prometheus, InfluxDB, TimescaleDB, ClickHouse, Druid and Pinot.
+track: hld
+type: concept
+difficulty: medium
+tags: [time-series, metrics, monitoring, compression, prometheus, olap]
+order: 61
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- Time-series data is **append-mostly, timestamped, and queried by time range** with aggregations: metrics, IoT sensors, prices, telemetry, analytics events.
+- A **series** = metric name + tags/labels; **cardinality** (the number of unique series) is the main scaling constraint, so never use unbounded IDs (user ID, request ID) as labels.
+- TSDBs win through **columnar storage, specialised compression** (delta-of-delta timestamps, XOR floats: about 1–2 bytes per point), **time partitioning**, and **downsampling + retention**.
+- **Percentiles can't be averaged**: store **histograms or sketches** and merge them.
+- Pick by workload: **Prometheus** (+ Thanos / Mimir / VictoriaMetrics) for infrastructure metrics, **TimescaleDB** for SQL on Postgres, **InfluxDB** for IoT and metrics, **ClickHouse / Druid / Pinot** for high-cardinality event analytics.
+</TLDR>
+
+## 1. What makes time-series data special
+
+| Property | Implication |
+|---|---|
+| Writes are appends at "now" | Write-optimised, sequential storage; few updates or deletes |
+| Very high write volume | Batching, compression, horizontal scale |
+| Queries by time range + aggregation | Columnar, time-partitioned storage; precomputed rollups |
+| Recent data is hot, old data is cold | Tiered storage, downsampling, retention |
+| Values change slowly or regularly | Highly compressible |
+
+## 2. Data model and cardinality
+
+```text
+metric: http_requests_total
+labels: {service="checkout", region="us-east", status="500", instance="i-0abc"}
+points: (12:00:00, 1834) (12:00:15, 1851) (12:00:30, 1877) ...
+```
+
+- **Series** = a unique combination of metric name + label values. Each series stores its own points.
+- **Cardinality** = the number of series, which is roughly the product of label value counts. 50 services × 10 regions × 6 statuses × 200 instances = **600k series**: fine. Add `user_id` with 10M values and you have billions: **the classic way to take down a metrics system**.
+- **Rule:** labels for **bounded dimensions** you aggregate by (service, region, status, endpoint template). Unbounded identifiers go to logs, traces or an analytics store.
+
+**Metrics vs. events:** pre-aggregated metrics (counters, gauges, histograms) are cheap and bounded. Raw events with high-cardinality attributes ("every request with user, URL, latency") belong in a columnar **event analytics** store (ClickHouse, Druid, Pinot) or a tracing system.
+
+## 3. Storage and compression
+
+- **Columnar per series:** timestamps together, values together, compressed separately.
+- **Timestamps:** regular intervals compress to almost nothing with **delta-of-delta** encoding (15 s, 15 s, 15 s → 0, 0, 0).
+- **Floating-point values:** **XOR** with the previous value; slowly changing values produce mostly zero bits. Facebook's *Gorilla* paper (2015) reported an average of about **1.37 bytes per data point** (versus 16 bytes raw) with these techniques.
+- **Time partitioning (chunks or blocks):** data is grouped into time windows (e.g. 2-hour blocks in Prometheus, chunks in TimescaleDB), so queries skip irrelevant time ranges and retention drops whole chunks.
+- **Inverted index on labels** finds the series matching `service="checkout" AND status="500"`.
+
+## 4. Downsampling and retention
+
+| Resolution | Keep for | Use |
+|---|---|---|
+| Raw (10–15 s) | 7–15 days | Debugging recent incidents |
+| 1-minute rollups | 30–90 days | Dashboards, trends |
+| 1-hour rollups | 1–2+ years | Capacity planning, seasonality |
+
+- **Rollups store aggregates**: min, max, sum, count (from which you derive mean), and **histograms** for latency, not just averages.
+- **Retention policies** drop old raw chunks automatically; cold data can go to object storage (Thanos, Mimir and VictoriaMetrics use S3/GCS for long-term blocks).
+
+## 5. Query patterns
+
+- **Range + aggregation:** `avg by (service) over 5m`, `sum(rate(http_requests_total[1m])) by (status)`.
+- **Rates from counters:** monotonic counters plus a rate function (handle counter resets after restarts).
+- **Top-K series** by value; **comparisons** to last week; **alert rules** evaluated every 15–60 s.
+- **Percentiles:**
+  - **Wrong:** averaging the p99s of 50 servers.
+  - **Right:** each server records a **histogram** (bucket counts) or a mergeable **sketch** (t-digest, HDR histogram, DDSketch); merge them, then compute the global p99.
+
+## 6. Ingestion: push vs. pull
+
+| | Pull (Prometheus) | Push (InfluxDB, StatsD, OpenTelemetry → collector) |
+|---|---|---|
+| How | The server scrapes `/metrics` endpoints every N seconds | Clients send data to collectors or the database |
+| Pros | Knows when targets are down; simple client libraries; central control of scrape rates | Works for short-lived jobs, devices behind NAT, events |
+| Cons | Needs service discovery; awkward for ephemeral jobs (use a push gateway) | Harder to detect dead clients; risk of overload without back-pressure |
+
+At large scale, ingestion is buffered: **agents/collectors → (Kafka) → distributors → ingesters** (in-memory head blocks, write-ahead logs) → compacted blocks on object storage.
+
+## 7. Systems compared
+
+| System | Model | Strengths | Watch out |
+|---|---|---|---|
+| **Prometheus** | Pull-based metrics, PromQL, local TSDB | The de facto standard for infrastructure metrics and alerting | Single node; long-term and global views need Thanos, Cortex/Mimir or VictoriaMetrics |
+| **Thanos / Grafana Mimir / Cortex** | Horizontally scalable Prometheus-compatible storage on object storage | Global queries, long retention, multi-tenancy | Operational complexity |
+| **VictoriaMetrics** | Prometheus-compatible, high compression | Efficient single-node and clustered options | — |
+| **InfluxDB** | Purpose-built TSDB with its own query languages | IoT and metrics, push ingestion | Version differences matter (1.x, 2.x, 3.x) |
+| **TimescaleDB** | Postgres extension: hypertables, compression, continuous aggregates | Full SQL, joins with relational data | Very high cardinality ingest needs tuning |
+| **ClickHouse** | Columnar OLAP database | Extremely fast aggregations over billions of high-cardinality events | Not a classic TSDB; updates are expensive |
+| **Apache Druid / Pinot** | Real-time OLAP with streaming ingestion | Sub-second slice-and-dice for user-facing analytics (ad dashboards) | Cluster complexity |
+| **Cloud managed** (Amazon Timestream, Azure Data Explorer, Datadog, etc.) | Managed | No operations | Cost at high cardinality |
+
+## 8. Designing a metrics or monitoring system (sketch)
+
+```mermaid
+flowchart LR
+  APPS[Services + hosts<br/>OTel SDKs / exporters] --> AG[Agents / collectors]
+  AG --> K[[Kafka buffer]]
+  K --> ING[Ingesters<br/>WAL + in-memory head]
+  ING --> OBJ[(Object storage<br/>compressed blocks)]
+  Q[Query frontend<br/>caching, splitting] --> ING
+  Q --> SG[Store gateways] --> OBJ
+  RULE[Rule / alert evaluators] --> Q
+  RULE --> AM[Alert manager<br/>dedupe, routing, silence]
+  DASH[Dashboards] --> Q
+```
+
+Key decisions: cardinality limits per tenant, replication of ingesters, compaction and downsampling jobs, query splitting by time with result caching, and alert deduplication and routing.
+
+## 9. Pitfalls
+
+- **Cardinality explosions** from unbounded labels.
+- **Averaging percentiles**, or storing only averages in rollups.
+- Using a **general-purpose OLTP table** for billions of points without partitioning or compression.
+- **No retention policy**, so storage grows forever.
+- **Out-of-order or late writes** in systems that handle them poorly; check the tolerances.
+- **Dashboards querying raw data over months.** Point them at rollups.
+
+## 10. The interview playbook
+
+- Model **series = metric + bounded labels**; call out **cardinality** explicitly.
+- Choose the store for the workload (Prometheus-style metrics vs. high-cardinality event analytics in ClickHouse, Druid or Pinot).
+- Explain **compression and time partitioning**, **downsampling + retention tiers**, and **histograms for percentiles**.
+- For ingestion at scale: agents → Kafka → ingesters → object storage.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows to use a TSDB for metrics; basic retention |
+| Senior | Cardinality, rollups, percentiles via histograms, push vs. pull, choosing the store |
+| Staff+ | Full monitoring-system architecture, multi-tenancy limits, cost of retention and cardinality, long-term storage on object stores |
+
+<Quiz questions={[
+  { q: "Why is adding user_id as a metric label dangerous?", options: ["It's a privacy issue only", "It multiplies the number of series by the number of users: a cardinality explosion", "Labels can't be strings", "It slows down dashboards slightly"], answer: 1, explanation: "Each unique label combination is a separate series with its own index and storage." },
+  { q: "How should you compute a fleet-wide p99 latency?", options: ["Average each server's p99", "Merge per-server histograms or sketches, then compute the p99", "Take the max of the p50s", "Sample one server"], answer: 1, explanation: "Percentiles aren't averageable; mergeable distributions are." },
+  { q: "Why does delta-of-delta encoding compress timestamps so well?", options: ["It drops timestamps", "Regular intervals produce deltas that are constant, so delta-of-delta is mostly zero", "It uses JSON", "It stores dates as strings"], answer: 1, explanation: "Regular scrape intervals make the second difference near zero." },
+  { q: "Which store suits sub-second slice-and-dice over billions of raw ad events with many dimensions?", options: ["Prometheus", "Real-time OLAP like Druid, Pinot or ClickHouse", "Redis", "etcd"], answer: 1, explanation: "Columnar OLAP engines handle high-cardinality event analytics; Prometheus is for bounded metrics." },
+  { q: "What's the main benefit of time-partitioned chunks?", options: ["Better joins", "Queries skip irrelevant time ranges and retention drops whole chunks cheaply", "Stronger consistency", "Smaller labels"], answer: 1, explanation: "Time partitioning aligns storage with the dominant query and retention patterns." }
+]} />
+
+## Related
+
+- [Scaling writes](/learn/hld/scaling-writes/) · [Stream processing (Flink)](/learn/hld/flink/) · [Metrics & monitoring](/learn/hld/metrics-monitoring/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/)
+
+## Further reading
+
+- Pelkonen et al., *Gorilla: A Fast, Scalable, In-Memory Time Series Database* (VLDB 2015)
+- [Prometheus documentation](https://prometheus.io/docs/): data model, storage, histograms
+- [TimescaleDB documentation](https://docs.timescale.com/) and [ClickHouse documentation](https://clickhouse.com/docs)
+- Google SRE Book, chapter *Monitoring Distributed Systems*

@@ -1,0 +1,180 @@
+---
+title: Data structures for big data
+description: An architect-level guide to probabilistic and big-data structures, covering Bloom and cuckoo filters, HyperLogLog, Count-Min Sketch, heavy hitters and top-K, quantile sketches, MinHash and LSH, reservoir sampling, Merkle trees, and bitmaps, with the maths, sizing and where each appears in system design.
+track: hld
+type: concept
+difficulty: hard
+tags: [bloom-filter, hyperloglog, count-min-sketch, top-k, sketches, merkle-tree]
+order: 62
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- At scale, **exact answers can cost too much memory**. Probabilistic structures trade a **small, bounded error** for **orders-of-magnitude** less memory, and most are **mergeable** across machines.
+- **Bloom filter:** "definitely not present" or "probably present" (about **10 bits per item for a 1% false-positive rate**). **Cuckoo filters** add deletes.
+- **HyperLogLog:** count distinct items in **about 12 KB** with roughly 1% error. **Count-Min Sketch:** approximate frequencies (only overestimates). **Space-Saving / CMS + heap:** top-K heavy hitters.
+- **t-digest / HDR / KLL:** mergeable **percentiles**. **MinHash + LSH:** near-duplicate detection. **Reservoir sampling:** a uniform sample of a stream.
+- **Merkle trees** find differences between replicas efficiently; **roaring bitmaps** make set operations over IDs fast and compact.
+</TLDR>
+
+## 1. When approximate is the right answer
+
+| Question | Exact cost | Approximate structure |
+|---|---|---|
+| "Have we seen this URL / username / key?" | A set of every item | **Bloom / cuckoo filter** |
+| "How many unique visitors today?" | A set of every visitor ID | **HyperLogLog** |
+| "How often has this query or IP appeared?" | A counter per distinct item | **Count-Min Sketch** |
+| "What are the top 100 trending hashtags?" | Counts for every hashtag | **Space-Saving / CMS + heap** |
+| "What's the p99 latency across 10k servers?" | Every latency value | **t-digest / HDR / KLL** |
+| "Is this document a near-duplicate?" | Pairwise comparisons | **MinHash + LSH** |
+| "Which data differs between two replicas?" | Compare everything | **Merkle tree** |
+
+The key property for distributed systems: **mergeability**. Each server builds its own sketch, and you combine them (OR, sum, register max) without the raw data.
+
+## 2. Bloom filters
+
+A bit array of **m** bits and **k** hash functions. **Add:** set the k bit positions. **Query:** if any of the k bits is 0 → **definitely not present**; if all are 1 → **probably present**.
+
+```mermaid
+flowchart LR
+  X["add('alice')"] --> H1["h1 → bit 3"]
+  X --> H2["h2 → bit 9"]
+  X --> H3["h3 → bit 14"]
+  Q["query('bob')"] --> C{"bits 3, 7, 14<br/>all set?"}
+  C -- "any 0" --> NO[Definitely not present]
+  C -- "all 1" --> MAYBE[Probably present → check source]
+```
+
+- **False-positive rate** ≈ (1 − e^(−kn/m))^k for n items; the optimal k ≈ (m/n) · ln 2.
+- **Sizing rule of thumb:** about **9.6 bits per item for 1%** false positives and about 14.4 bits per item for 0.1%. 100M items at 1% ≈ 120 MB.
+- **No false negatives**, **no deletes** (clearing a bit could remove other items), and **no enumeration**.
+- **Variants:** *counting Bloom filters* (small counters, so deletes work, with more memory); *scalable Bloom filters* (grow as items are added); *cuckoo filters* (support deletes, often more space-efficient at low error rates).
+
+**Where they appear:**
+- **LSM-tree databases** (Cassandra, RocksDB, HBase): one per SSTable, to skip files that can't contain a key.
+- **Cache penetration protection:** reject IDs that definitely don't exist before touching the database.
+- **Web crawlers:** "have we already crawled this URL?" at billions of URLs.
+- **CDNs:** avoid caching "one-hit wonders" (only cache an object the second time it's requested).
+- **Username availability pre-checks**, malicious URL checks, deduplicating events.
+
+## 3. HyperLogLog: counting distinct items
+
+- Hash each item; use some bits to pick one of **m registers**, and record in that register the **maximum number of leading zeros** seen in the rest of the hash. Rare patterns (many leading zeros) indicate many distinct items. Combine the registers with a harmonic mean and bias corrections.
+- **Error** ≈ 1.04 / √m. Redis uses 16,384 registers (about **12 KB**) for a standard error of about **0.81%**, whether you count 1,000 or 1 billion items.
+- **Mergeable:** take the max per register, so you can union HLLs per server, per day or per page.
+- **Can't** list members, and intersections are imprecise (inclusion–exclusion amplifies the error).
+
+**Uses:** unique visitors per page per day, distinct users per feature, distinct search queries, cardinality estimates inside databases (query planners, `COUNT(DISTINCT)` approximations in BigQuery, Druid and others).
+
+## 4. Count-Min Sketch: approximate frequencies
+
+A 2D array of counters with **d** rows (hash functions) × **w** columns. **Add(x):** increment one counter per row. **Estimate(x):** take the **minimum** of x's d counters.
+
+- **Never underestimates**; overestimates due to collisions. With w = ⌈e/ε⌉ and d = ⌈ln(1/δ)⌉, the error is at most ε × (total count) with probability 1 − δ. For example, ε = 0.1% and δ = 0.1% needs about 2,700 × 7 counters, a few tens of KB.
+- **Mergeable** by adding arrays element-wise.
+- **Uses:** approximate rate limiting per IP or key, frequency of queries or URLs, network traffic monitoring, as the counting backbone of trending and top-K systems.
+
+## 5. Heavy hitters and top-K
+
+| Approach | How | Notes |
+|---|---|---|
+| **CMS + min-heap** | Count with a Count-Min Sketch; keep a heap of the K items with the highest estimates | Simple; mergeable sketches; the heap is approximate |
+| **Space-Saving** | Keep exactly K counters; a new item replaces the minimum counter and inherits its count + 1 | Deterministic error bounds, tiny memory |
+| **Misra–Gries** | K−1 counters; decrement all when full | Finds items above a frequency threshold |
+| **Exact with sharding** | Partition by item, count exactly per partition, merge the top-K | Exact, but more memory and shuffle |
+
+**Trending over time:** keep sketches per time bucket (e.g. per minute), and combine the last N buckets for a sliding window, or apply exponential decay so recent activity weighs more. See [Top-K / trending](/learn/hld/top-k/).
+
+## 6. Quantile sketches: percentiles at scale
+
+| Sketch | Strengths |
+|---|---|
+| **t-digest** | Accurate at the tails (p99, p99.9); mergeable; widely used |
+| **HDR Histogram** | Fixed relative precision over a range of values; fast; popular for latency |
+| **DDSketch** | Relative-error guarantees; mergeable; used in observability tooling |
+| **KLL** | Strong theoretical guarantees; used in data systems |
+| **Fixed-bucket histograms** (Prometheus) | Simple and mergeable; accuracy depends on bucket boundaries |
+
+**Rule:** never average percentiles; **merge sketches or histograms**, then query the quantile.
+
+## 7. Similarity at scale: MinHash and LSH
+
+- **Jaccard similarity** of two sets (e.g. shingles of two documents) = |A ∩ B| / |A ∪ B|.
+- **MinHash:** apply many hash functions and keep the minimum hash per function. The probability that two sets share a minimum equals their Jaccard similarity, so a short **signature** (e.g. 128 numbers) estimates similarity.
+- **Locality-sensitive hashing (LSH):** split signatures into bands; documents that collide in any band become **candidate pairs**. This avoids comparing every pair.
+- **Uses:** near-duplicate web pages in crawlers, duplicate listings or posts, plagiarism detection, deduplicating training data, clustering.
+
+## 8. Sampling: reservoir sampling
+
+Keep a **uniform random sample of k items** from a stream of unknown length: keep the first k; for the i-th item (i > k), replace a random element with probability k/i. It's useful for logging samples, debugging, and A/B analysis on huge streams with bounded memory.
+
+## 9. Merkle trees: finding differences efficiently
+
+A hash tree where each leaf hashes a block or key range, and each parent hashes its children.
+
+```mermaid
+flowchart TB
+  R["root = H(H12, H34)"] --> A["H12 = H(H1, H2)"]
+  R --> B["H34 = H(H3, H4)"]
+  A --> L1["H1: keys 0–999"]
+  A --> L2["H2: keys 1000–1999"]
+  B --> L3["H3: keys 2000–2999"]
+  B --> L4["H4: keys 3000–3999"]
+```
+
+Two replicas compare roots; if they differ, they descend only into subtrees that differ, so they find differing ranges with **O(log n)** hash comparisons and then sync just those ranges.
+
+**Uses:** anti-entropy repair in Cassandra and Dynamo-style stores, Git, blockchains, certificate transparency logs, file sync, verifying downloads.
+
+## 10. Bitmaps and roaring bitmaps
+
+- A **bitmap** uses one bit per integer ID: 100M users ≈ 12.5 MB. AND/OR/NOT across bitmaps compute set operations at memory speed ("active today AND active yesterday" for retention).
+- **Roaring bitmaps** compress by splitting the ID space into chunks, each stored as an array, bitmap or run-length encoding, whichever is smallest. They're used in Lucene/Elasticsearch, Druid, Pinot, ClickHouse and Spark for fast filtering.
+
+## 11. Choosing quickly
+
+| Need | Structure | Memory intuition |
+|---|---|---|
+| Membership, "definitely not" | Bloom filter | ~10 bits per item at 1% FP |
+| Membership with deletes | Cuckoo / counting Bloom | Slightly more |
+| Distinct count | HyperLogLog | ~12 KB at ~0.8% error |
+| Per-item frequency | Count-Min Sketch | Tens of KB for 0.1% error |
+| Top-K | Space-Saving / CMS + heap | O(K) |
+| Percentiles | t-digest / HDR / DDSketch | KBs |
+| Near-duplicates | MinHash + LSH | ~100s of bytes per item |
+| Replica diff | Merkle tree | O(number of ranges) |
+| Fast set algebra over IDs | (Roaring) bitmaps | ~1 bit per ID, or less compressed |
+
+## 12. The interview playbook
+
+- Reach for these when exact data structures **don't fit in memory** or must be **merged across machines**.
+- State the **error type and bound**: "a Bloom filter has no false negatives; at 10 bits per URL we get about 1% false positives, which only cause an extra lookup."
+- Show **mergeability**: "each aggregator keeps an HLL per page per minute; we union them for daily uniques."
+- Name **real usage**: Bloom filters in LSM stores, HLL in Redis, Count-Min for trending, Merkle trees for repair.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows Bloom filters and HyperLogLog exist and what they answer |
+| Senior | Error characteristics, sizing, mergeability, top-K design, percentile sketches |
+| Staff+ | Picks structures from memory/error budgets, combines with time windows and decay, explains trade-offs against exact sharded computation |
+
+<Quiz questions={[
+  { q: "A Bloom filter says an item is NOT present. How reliable is that?", options: ["Probably true", "Definitely true: Bloom filters have no false negatives", "50/50", "Depends on k"], answer: 1, explanation: "Only 'present' answers can be wrong (false positives)." },
+  { q: "Roughly how many bits per item does a Bloom filter need for a 1% false-positive rate?", options: ["1", "~10", "~100", "~1,000"], answer: 1, explanation: "About 9.6 bits per item with the optimal number of hash functions." },
+  { q: "How do you get daily unique visitors across 50 servers, each with its own HyperLogLog?", options: ["Add the counts", "Merge the HLLs (register-wise max) and estimate the union", "Average the counts", "It's impossible"], answer: 1, explanation: "HLLs are mergeable; summing counts double-counts users seen on several servers." },
+  { q: "A Count-Min Sketch estimate for an item is 1,050. The true count could be…", options: ["Higher than 1,050", "At most 1,050 (CMS only overestimates)", "Exactly 1,050", "Negative"], answer: 1, explanation: "Collisions only add, so the minimum across rows is an upper bound." },
+  { q: "Which structure lets two replicas find differing key ranges with few comparisons?", options: ["Bloom filter", "Merkle tree", "HyperLogLog", "Skip list"], answer: 1, explanation: "Comparing hashes top-down narrows to differing subtrees in O(log n) steps." },
+  { q: "Which helps detect near-duplicate web pages among billions without comparing every pair?", options: ["Count-Min Sketch", "MinHash signatures with LSH banding", "HyperLogLog", "Reservoir sampling"], answer: 1, explanation: "LSH turns similarity search into hash collisions on signature bands." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/) · [Database indexing](/learn/hld/database-indexing/) · [Redis](/learn/hld/redis/) · [Top-K / trending](/learn/hld/top-k/) · [Web crawler](/learn/hld/web-crawler/)
+
+## Further reading
+
+- Bloom, *Space/Time Trade-offs in Hash Coding with Allowable Errors* (1970)
+- Flajolet et al., *HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm* (2007), and Heule et al., *HyperLogLog in Practice* (2013)
+- Cormode & Muthukrishnan, *An Improved Data Stream Summary: The Count-Min Sketch and its Applications* (2005)
+- Metwally et al., *Efficient Computation of Frequent and Top-k Elements in Data Streams* (Space-Saving, 2005)
+- Dunning, *Computing Extremely Accurate Quantiles Using t-Digests*

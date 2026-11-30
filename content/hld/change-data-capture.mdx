@@ -1,0 +1,191 @@
+---
+title: Change data capture
+description: An architect-level guide to CDC, covering the dual-write problem, query-based vs. trigger-based vs. log-based capture, Postgres logical decoding and MySQL binlogs, Debezium and Kafka Connect, event structure, ordering and delivery guarantees, snapshots, schema evolution, the outbox pattern, use cases, pitfalls and managed options.
+track: hld
+type: concept
+difficulty: hard
+tags: [cdc, debezium, kafka, replication, outbox, data-pipelines]
+order: 63
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- **Change data capture (CDC)** streams every committed insert, update and delete from a database as events, so other systems (caches, search, warehouses, services) stay in sync **without fragile dual writes**.
+- Prefer **log-based CDC** (Postgres WAL via logical decoding, MySQL binlog, MongoDB change streams, DynamoDB Streams): it captures **every** writer, in **commit order**, with low overhead.
+- **Debezium + Kafka Connect** is the common open-source stack: initial **snapshot**, then streaming changes into Kafka topics keyed by primary key, with a before/after **envelope**.
+- Delivery is **at least once**, so consumers must be **idempotent**, using source positions or row versions to ignore stale events.
+- Watch **replication slots and WAL retention**, **schema changes**, **large transactions**, **deletes/tombstones** and **PII propagation**.
+</TLDR>
+
+## 1. The problem CDC solves
+
+When one change must reach several systems, the naive approach is **dual writes**:
+
+```text
+db.update(product)              ✅
+search.index(product)           💥 fails → search shows the old price forever
+cache.delete(product)           (never runs)
+```
+
+Dual writes drift on partial failures, race under concurrency (two writers' updates reach the search index in the opposite order), and miss changes made by other services, scripts, migrations or admin tools.
+
+**CDC flips it around:** the database's own commit log is the single source of change events. Every committed change, from any writer, flows out in commit order.
+
+```mermaid
+flowchart LR
+  W1[Service A] --> DB[(Postgres<br/>source of truth)]
+  W2[Admin tool] --> DB
+  W3[Migration] --> DB
+  DB -- WAL / logical decoding --> DZ[Debezium<br/>Kafka Connect]
+  DZ --> K[[Kafka topics<br/>per table, keyed by PK]]
+  K --> ES[Search indexer]
+  K --> C[Cache invalidator]
+  K --> WH[Warehouse / lakehouse]
+  K --> SVC[Other services]
+```
+
+## 2. Capture approaches
+
+| Approach | How | Pros | Cons |
+|---|---|---|---|
+| **Query-based (polling)** | `SELECT … WHERE updated_at > :last_seen` on a schedule | Simple; works anywhere | Misses **deletes**; misses intermediate updates; needs a reliable `updated_at`; polling load and latency; clock and transaction-visibility edge cases |
+| **Trigger-based** | DB triggers write changes into a change table | Captures deletes; works without log access | Adds write overhead to every transaction; triggers are easy to break |
+| **Log-based** | Read the database's replication or transaction log | **All changes, including deletes, in commit order, low overhead, no schema changes** | Needs log access and configuration; tied to database internals |
+
+**Log-based sources:**
+
+| Database | Mechanism |
+|---|---|
+| PostgreSQL | WAL + **logical decoding** (`pgoutput` plugin) through a **replication slot**; publications choose tables |
+| MySQL / MariaDB | **Row-based binlog** (`binlog_format=ROW`), ideally with GTIDs |
+| MongoDB | **Change streams** (built on the oplog) |
+| SQL Server / Oracle | Built-in CDC tables / LogMiner / XStream |
+| DynamoDB | **DynamoDB Streams** (24 h) or Kinesis integration |
+| Cassandra | CDC commit-log directories (less commonly used) |
+
+## 3. Debezium and Kafka Connect
+
+- **Kafka Connect** runs **source connectors** (database → Kafka) and **sink connectors** (Kafka → Elasticsearch, S3, warehouses, other databases) in a scalable worker cluster with offset tracking.
+- **Debezium** connectors read database logs and publish one topic per table (e.g. `dbserver.public.orders`), **keyed by the row's primary key**.
+
+**Event envelope (simplified):**
+
+```json
+{
+  "before": { "id": 981, "status": "pending", "total": 4999 },
+  "after":  { "id": 981, "status": "paid",    "total": 4999 },
+  "source": { "db": "shop", "table": "orders", "lsn": 2398123, "txId": 771233, "ts_ms": 1764525600000 },
+  "op": "u",
+  "ts_ms": 1764525600123
+}
+```
+
+- `op`: `c` (create), `u` (update), `d` (delete), `r` (snapshot read).
+- `before` / `after` row images (full before images need `REPLICA IDENTITY FULL` in Postgres).
+- `source` metadata: the log position (LSN / binlog offset) and transaction ID, useful for ordering and idempotency.
+- Deletes are followed by a **tombstone** (null value) so compacted topics drop the key.
+
+**Single message transforms** can flatten the envelope, route events, or apply the **outbox event router**.
+
+## 4. Ordering and delivery guarantees
+
+- **Per-row ordering:** events for one primary key go to one Kafka partition (keyed by PK), so they stay in commit order.
+- **No global order across rows or tables** in the consuming systems unless you use one partition (which doesn't scale). Design consumers to work per entity.
+- **Transactions:** a multi-row transaction emits several events. Debezium can emit transaction metadata (begin/end markers with event counts) if consumers need transactional grouping.
+- **At least once:** after connector restarts, some events may be redelivered. Consumers must be **idempotent**:
+  - **Upsert** by primary key (search documents, cache entries, warehouse merges).
+  - Ignore events whose **source position or row version** is older than what's already applied (e.g. Elasticsearch external versioning with the LSN or an `updated_at` / version column).
+
+## 5. Snapshots and backfills
+
+- **Initial snapshot:** when a connector starts, it reads the existing table contents (as `op: r` events), then switches to streaming from the log position captured at snapshot time, with no gaps.
+- **Incremental snapshots** (Debezium's watermark-based approach) re-snapshot tables or chunks **while streaming continues**: useful for adding tables, backfilling a new consumer, or recovering a corrupted downstream store.
+- **New consumers** can also replay from Kafka if retention (or compacted topics) still holds the history.
+
+## 6. Schema evolution
+
+- `ALTER TABLE` changes the event shape. Use a **schema registry** (Avro or Protobuf with compatibility rules) so consumers can handle new optional fields.
+- Follow **expand → migrate → contract** on the source schema; avoid renames and type changes that break consumers.
+- Treat CDC topics as **internal contracts**, or publish curated **domain events** (via the outbox) for other teams, so you don't leak the table schema as a public API.
+
+## 7. The outbox pattern with CDC
+
+Raw table CDC exposes internal schemas and row-level noise. For **domain events**, combine CDC with a **transactional outbox**:
+
+```sql
+BEGIN;
+  UPDATE orders SET status = 'paid' WHERE id = 981;
+  INSERT INTO outbox (aggregate_type, aggregate_id, type, payload)
+  VALUES ('order', '981', 'OrderPaid', '{"orderId":981,"amount":4999}');
+COMMIT;
+```
+
+Debezium captures the `outbox` table and the **outbox event router** publishes `OrderPaid` to an `order` topic keyed by `aggregate_id`. You get atomic state change + event, a clean public contract, and no polling. See [multi-step processes](/learn/hld/multi-step-processes/).
+
+## 8. Use cases
+
+| Use case | Pattern |
+|---|---|
+| **Cache invalidation** | Consume changes → delete or refresh cache keys (catches every writer). See [caching](/learn/hld/caching/) |
+| **Search indexing** | Changes → indexer joins related data → bulk upserts into Elasticsearch with versioning |
+| **Analytics / lakehouse** | Stream changes into Kafka → S3 as Iceberg / Hudi / Delta tables, or straight into a warehouse, replacing nightly batch dumps |
+| **Microservice data sync** | Other services keep local read models of data they don't own |
+| **Materialised views / CQRS** | Stream processors build query-optimised projections |
+| **Audit and history** | Every change with before/after images, kept in an immutable log |
+| **Zero-downtime migrations** | Snapshot + CDC catch-up into a new database or shard, verify, then cut over. See [sharding](/learn/hld/sharding/) |
+| **Cross-region / cross-cloud replication** | Logical replication of selected tables |
+
+## 9. Operating CDC: pitfalls
+
+- **Replication slots hold WAL** (Postgres) until the connector confirms it. If the connector is down for days, the WAL piles up and **fills the primary's disk**. Monitor slot lag and set retention safeguards (e.g. `max_slot_wal_keep_size`).
+- **Failover:** logical replication slots must exist on the new primary after a failover (newer Postgres versions and managed services support slot synchronisation). Otherwise the connector may need a re-snapshot.
+- **Large transactions** (a bulk update of 50M rows) produce huge bursts. Throttle backfills; size Kafka and consumers for spikes.
+- **Deletes:** downstream systems must handle `d` events and tombstones; soft deletes appear as updates.
+- **DDL changes** can break connectors or consumers; coordinate schema changes.
+- **TOASTed / unchanged large columns** in Postgres may be omitted from update events unless `REPLICA IDENTITY FULL` is set; consumers must handle "unchanged" markers.
+- **PII propagation:** CDC copies personal data to every downstream system. Filter columns, mask, and include those systems in deletion and retention processes.
+- **Ordering assumptions** across tables (e.g. order row before its line items) don't hold. Join and buffer in a stream processor, or use the outbox for coarse-grained events.
+
+## 10. Managed and alternative options
+
+| Option | Notes |
+|---|---|
+| **Debezium (self-managed or via vendors)** | The open-source standard for log-based CDC into Kafka |
+| **AWS DMS, Google Datastream, Azure Data Factory** | Managed CDC into cloud storage, warehouses and databases |
+| **Fivetran, Airbyte, Estuary and similar** | ELT platforms with CDC connectors into warehouses |
+| **Native logical replication** | Postgres → Postgres replication of selected tables, with no Kafka needed |
+| **DynamoDB Streams + Lambda** | Serverless CDC for DynamoDB |
+| **MongoDB change streams** | Built-in change subscription API |
+
+## 11. The interview playbook
+
+- When you have a database **and** a cache, search index, warehouse or downstream service: "**CDC from the source of truth**, not dual writes."
+- Name the mechanism: "Debezium reads the Postgres WAL through a replication slot and publishes to Kafka, keyed by primary key."
+- Guarantees: **per-key ordering, at-least-once → idempotent upserts with version checks**.
+- Mention **snapshots for backfill**, **schema registry**, and **slot monitoring**.
+- For domain events between services, use **outbox + CDC**.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows CDC keeps search or caches in sync from the database |
+| Senior | Log-based vs. polling, Debezium/Kafka flow, per-key ordering, idempotent consumers, outbox |
+| Staff+ | Snapshots and backfills, failover and slot management, schema governance, PII and compliance, CDC-driven migrations |
+
+<Quiz questions={[
+  { q: "Why is log-based CDC preferred over polling with updated_at?", options: ["It's simpler", "It captures every committed change including deletes, in commit order, from any writer, with low overhead", "It doesn't need Kafka", "Polling is not allowed in Postgres"], answer: 1, explanation: "Polling misses deletes and intermediate updates and depends on application-maintained timestamps." },
+  { q: "How does Debezium preserve the order of changes to the same row?", options: ["Global sequencing across all topics", "Events are keyed by primary key, so all changes for a row go to the same Kafka partition", "Consumers sort by timestamp", "It doesn't"], answer: 1, explanation: "Kafka guarantees order within a partition; keying by PK keeps per-row order." },
+  { q: "A CDC connector is down for three days. What's the risk on the Postgres primary?", options: ["None", "The replication slot retains WAL and can fill the disk", "Tables get locked", "Indexes are dropped"], answer: 1, explanation: "Slots prevent WAL removal until the consumer confirms it; monitor and cap it." },
+  { q: "CDC delivers some events twice after a connector restart. How should the search indexer cope?", options: ["Ignore it", "Idempotent upserts keyed by PK, with version/LSN checks so older events can't overwrite newer documents", "Delete the index", "Switch to dual writes"], answer: 1, explanation: "At-least-once delivery needs idempotent, version-aware consumers." },
+  { q: "Why combine CDC with a transactional outbox for inter-service events?", options: ["To reduce disk usage", "To publish clean domain events atomically with the state change, without exposing internal table schemas", "Outbox replaces Kafka", "CDC can't read normal tables"], answer: 1, explanation: "The outbox row is committed with the business change, and CDC publishes it as a curated event." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/) · [Kafka](/learn/hld/kafka/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Elasticsearch](/learn/hld/elasticsearch/) · [PostgreSQL](/learn/hld/postgresql/)
+
+## Further reading
+
+- [Debezium documentation](https://debezium.io/documentation/): connectors, outbox event router, incremental snapshots
+- [PostgreSQL: logical decoding](https://www.postgresql.org/docs/current/logicaldecoding.html)
+- Kleppmann, *Designing Data-Intensive Applications*, chapter 11 (Change Data Capture and Event Sourcing)
+- Andreakis et al., *DBLog: A Watermark Based Change-Data-Capture Framework* (Netflix, 2020)

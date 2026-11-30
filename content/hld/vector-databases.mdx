@@ -1,0 +1,207 @@
+---
+title: Vector databases
+description: An architect-level guide to vector search, covering embeddings and similarity metrics, exact vs. approximate nearest neighbour, HNSW, IVF, product quantization and DiskANN, the recall/latency/memory trade-off, filtering, hybrid search, sizing, sharding, updates, multi-tenancy, choosing pgvector vs. a dedicated vector database, evaluation and pitfalls.
+track: hld
+type: concept
+difficulty: hard
+tags: [vector-database, embeddings, ann, hnsw, rag, semantic-search]
+order: 64
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- **Embeddings** turn text, images or users into vectors where **similar things are close**; vector search finds the **nearest neighbours** of a query vector.
+- Exact search is O(N × d) per query, too slow at millions of vectors, so systems use **approximate nearest neighbour (ANN)** indexes: **HNSW** (graph, high recall, memory-hungry), **IVF** (clustering, tunable), **PQ / quantization** (compression), **DiskANN** (SSD-resident).
+- Every index trades **recall vs. latency vs. memory vs. build/update cost**; tune parameters (e.g. HNSW `M`, `efSearch`; IVF `nprobe`) against a measured recall target.
+- Real systems need **metadata filtering, hybrid (keyword + vector) search, multi-tenancy, updates/deletes and sharding**, not just ANN.
+- **pgvector** or Elasticsearch/OpenSearch is enough for many workloads (up to tens of millions of vectors, with existing infrastructure); **dedicated vector databases** win at larger scale, heavy filtering, or low-latency serving.
+</TLDR>
+
+## 1. Embeddings and similarity
+
+- An **embedding model** maps input to a fixed-length vector (e.g. 384, 768, 1,024 or 3,072 dimensions). Semantically similar inputs map to nearby vectors.
+- **Similarity metrics:**
+
+| Metric | Formula intuition | Notes |
+|---|---|---|
+| **Cosine similarity** | Angle between vectors | Most common for text; normalise vectors and it equals dot product |
+| **Dot product (inner product)** | Magnitude-sensitive similarity | Used by some models and recommender systems |
+| **Euclidean (L2) distance** | Straight-line distance | Common for image and some other embeddings |
+
+**Use the metric the embedding model was trained for**, and use the **same model** for documents and queries.
+
+**Uses:** semantic search, RAG retrieval for LLMs, recommendations ("users like you"), image and audio similarity, deduplication, anomaly detection, clustering.
+
+## 2. Why approximate search
+
+Exact (brute-force) kNN compares the query with **every** vector: 10M vectors × 768 dimensions ≈ 7.7 billion multiply-adds per query. GPUs and SIMD help, but at high QPS and larger N you need **sub-linear** search, accepting that you sometimes miss a true neighbour.
+
+**Recall@k** = the fraction of the true top-k neighbours that the ANN search returns. Targets of 0.9–0.99 are typical; measure against exact search on a sample.
+
+## 3. ANN index families
+
+### HNSW (Hierarchical Navigable Small World graphs)
+
+```mermaid
+flowchart TB
+  subgraph L2["Layer 2 (few nodes, long links)"]
+    A2((a)) --- B2((f))
+  end
+  subgraph L1["Layer 1"]
+    A1((a)) --- C1((c)) --- B1((f)) --- D1((k))
+  end
+  subgraph L0["Layer 0 (all vectors, short links)"]
+    A0((a)) --- X0((b)) --- C0((c)) --- Y0((d)) --- B0((f)) --- Z0((h)) --- D0((k))
+  end
+  A2 -.-> A1 -.-> A0
+```
+
+- A multi-layer proximity graph: search starts at the sparse top layer, greedily moves toward the query, and descends, refining at each layer.
+- **Parameters:** `M` (links per node: more = better recall and more memory), `efConstruction` (build quality), **`efSearch`** (query-time breadth: the main recall/latency knob).
+- ✅ Excellent recall and latency; supports incremental inserts.
+- ❌ **Memory-heavy** (vectors + graph links in RAM); deletes leave tombstones; builds are CPU-intensive.
+
+### IVF (inverted file / clustering)
+
+- Cluster vectors into `nlist` centroids (k-means); each vector belongs to its nearest centroid's list.
+- At query time, search only the **`nprobe`** nearest clusters.
+- ✅ Less memory than HNSW; fast builds; pairs naturally with compression.
+- ❌ Recall depends on `nprobe` and cluster quality; data drift degrades clusters (retrain periodically).
+
+### Quantization (compression)
+
+| Technique | Idea | Compression (e.g. 1,024-d float32 = 4 KB) |
+|---|---|---|
+| **Scalar (int8)** | 8 bits per dimension | ~4x (1 KB) |
+| **Product quantization (PQ)** | Split the vector into sub-vectors; store each as a code from a small codebook | ~32–64x (e.g. 64–128 bytes) |
+| **Binary quantization** | 1 bit per dimension | ~32x; works well for some high-dimensional models, usually with re-scoring |
+
+Quantized search is typically followed by **re-ranking** the top candidates with full-precision vectors to recover accuracy.
+
+### Disk-based indexes (DiskANN and similar)
+
+Graph indexes designed to live mostly on **NVMe SSDs** with compressed vectors in RAM, serving billions of vectors per machine at a much lower memory cost, with slightly higher latency.
+
+### Comparison
+
+| Index | Recall | Latency | Memory | Build / update | Best for |
+|---|---|---|---|---|---|
+| Flat (exact) | 100% | High at scale | Raw vectors | Trivial | Small N, ground truth, re-ranking |
+| HNSW | Very high | Very low | High | Slow build; incremental inserts OK | Low-latency serving that fits in RAM |
+| IVF-Flat | High (tunable) | Low | Medium | Fast build; retrain for drift | Large datasets, batch-oriented |
+| IVF-PQ | Medium–high (+ re-rank) | Low | **Low** | Fast | Very large datasets, memory-constrained |
+| DiskANN-style | High | Low–medium | Low RAM, SSD | Slow build | Billion-scale on few machines |
+
+## 4. Sizing
+
+**Raw vector memory** = N × dimensions × 4 bytes (float32):
+
+| Vectors | 768-d float32 | 1,536-d float32 |
+|---|---|---|
+| 1M | ~3 GB | ~6 GB |
+| 10M | ~31 GB | ~61 GB |
+| 100M | ~307 GB | ~614 GB |
+| 1B | ~3 TB | ~6 TB |
+
+Add HNSW graph overhead (roughly `M × 2 × 4–8` bytes per vector, so tens to hundreds of bytes), metadata, and replicas. At 100M+ vectors, **quantization, disk-based indexes and sharding** become necessary.
+
+## 5. Filtering: the hard part in practice
+
+Real queries look like "similar documents **where tenant = 42 AND language = 'en' AND updated after 2026-01-01**".
+
+| Strategy | How | Problem |
+|---|---|---|
+| **Post-filtering** | ANN top-k, then drop non-matching results | Restrictive filters leave too few results (ask for 10, get 2) |
+| **Pre-filtering** | Filter first, then exact search over the matches | Fine for small filtered sets; slow if the set is large |
+| **Filtered / in-graph search** | The ANN traversal skips non-matching nodes while searching | Best general approach; implementation quality varies; recall can drop with very selective filters |
+| **Partitioning by filter** | Separate indexes or namespaces per tenant or category | Great isolation and speed; many small indexes to manage |
+
+**Multi-tenancy:** per-tenant namespaces or collections (strong isolation, easy deletion) vs. a shared index with a tenant filter (efficient for many small tenants). Enforce tenant filters server-side; never trust the client to add them.
+
+## 6. Hybrid search
+
+Pure vector search misses **exact terms** (error codes, SKUs, names); pure keyword search misses **paraphrases**. Production retrieval usually combines them:
+
+1. Run **BM25 keyword search** and **vector search** in parallel.
+2. Merge with **reciprocal rank fusion (RRF)** or weighted score blending.
+3. **Re-rank** the top 50–200 with a **cross-encoder** (more accurate, slower), then return the top k.
+
+This is the standard retrieval pipeline for RAG; see the RAG track for the full picture.
+
+## 7. Updates, deletes and freshness
+
+- **Inserts:** HNSW supports incremental inserts; IVF assigns new vectors to existing clusters (retrain occasionally).
+- **Deletes:** usually tombstones plus periodic compaction or rebuilds; heavy churn degrades graph quality.
+- **Re-embedding:** changing the embedding model means **re-embedding everything**: plan for a dual index (old and new) and an alias swap, like a search reindex.
+- **Sync from the source of truth:** CDC or an outbox → embedding workers → upserts into the vector store, keyed by document ID and version. See [change data capture](/learn/hld/change-data-capture/).
+
+## 8. Scaling and serving
+
+- **Sharding:** split vectors across shards (by ID hash, or by tenant); each query fans out to all relevant shards and merges top-k (watch [tail latency](/learn/hld/sharding/)).
+- **Replication** for availability and read throughput.
+- **Memory tiering:** hot indexes in RAM, cold tenants on disk-based indexes or object storage, loaded on demand.
+- **Batching and GPUs** for very high QPS or brute-force re-ranking.
+- **Caching:** cache embeddings of frequent queries and results of popular queries.
+
+## 9. Choosing a system
+
+| Option | Good when |
+|---|---|
+| **pgvector (Postgres)** | Up to tens of millions of vectors, you already run Postgres, you want transactions, joins and filters with SQL; HNSW and IVFFlat available |
+| **Elasticsearch / OpenSearch** | You already have search infrastructure and want **hybrid** keyword + vector search with rich filters |
+| **Dedicated vector databases** (Pinecone, Weaviate, Qdrant, Milvus, Vespa and others) | Large scale (hundreds of millions to billions), heavy filtering, multi-tenancy, low-latency serving, managed operations |
+| **Libraries** (FAISS, hnswlib, ScaNN) | Embedding search inside your own service, offline batch similarity, or building a custom system |
+| **Redis / MongoDB / cloud databases with vector support** | Convenience when the rest of the data already lives there |
+
+**Decision factors:** scale (N and QPS), filter complexity, update rate, latency target, multi-tenancy needs, operational capacity, cost (memory dominates), and whether you need hybrid search.
+
+## 10. Evaluating retrieval quality
+
+- **Index quality:** recall@k against exact search on a held-out query sample; latency p50/p99 at target QPS.
+- **End-to-end relevance:** labelled query → relevant document sets; precision@k, recall@k, nDCG, MRR.
+- **For RAG:** whether retrieved chunks actually contain the answer, and downstream answer faithfulness.
+- Re-evaluate after **any** change to the embedding model, chunking, index parameters or filters.
+
+## 11. Pitfalls
+
+- **Metric or model mismatch** (cosine model searched with L2 on unnormalised vectors; different models for queries and documents).
+- **Post-filtering with selective filters**, returning too few results.
+- **Ignoring keyword search**, missing exact matches.
+- **Under-sizing memory** for HNSW at scale.
+- **No plan for re-embedding** when the model changes.
+- **Treating ANN recall as perfect**; never measuring it.
+- **Tenant isolation done client-side.**
+
+## 12. The interview playbook
+
+- Explain **embeddings + ANN** briefly, then the **index choice with parameters** ("HNSW with M=16, efSearch tuned for 0.95 recall at a p99 under 50 ms").
+- Do the **memory math** and decide on **quantization or sharding**.
+- Address **filtering and multi-tenancy**, **hybrid search + re-ranking**, and **freshness via CDC**.
+- Justify **pgvector vs. a dedicated store** from scale and requirements.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows vector search finds similar embeddings and that ANN indexes exist |
+| Senior | HNSW vs. IVF vs. PQ trade-offs, filtering strategies, hybrid search, sizing |
+| Staff+ | End-to-end retrieval architecture, evaluation methodology, re-embedding migrations, multi-tenant and cost strategy |
+
+<Quiz questions={[
+  { q: "Why do vector databases use approximate nearest neighbour indexes?", options: ["Exact search is impossible", "Exact search compares the query with every vector, too slow at large N and high QPS", "ANN is more accurate", "Embeddings can't be compared exactly"], answer: 1, explanation: "ANN trades a little recall for sub-linear search time." },
+  { q: "In HNSW, which parameter is the main query-time recall/latency knob?", options: ["nlist", "efSearch", "nprobe", "Dimensions"], answer: 1, explanation: "Higher efSearch explores more candidates: better recall, higher latency." },
+  { q: "Roughly how much memory do 100M 768-dimensional float32 vectors need before index overhead?", options: ["~3 GB", "~30 GB", "~300 GB", "~3 TB"], answer: 2, explanation: "100M × 768 × 4 bytes ≈ 307 GB." },
+  { q: "Query: top 10 similar docs where tenant = 42 (0.1% of data), using post-filtering. What goes wrong?", options: ["Nothing", "The global top-k contains few or no tenant-42 docs, so you return too few results", "It's too slow", "Recall becomes 100%"], answer: 1, explanation: "Selective filters need pre-filtering, in-graph filtering, or per-tenant partitions." },
+  { q: "Why combine BM25 with vector search?", options: ["Vectors can't be ranked", "Keyword search catches exact terms (codes, names) that embeddings may miss; vectors catch paraphrases", "BM25 is faster for everything", "It reduces memory"], answer: 1, explanation: "Hybrid retrieval with fusion and re-ranking beats either alone in most domains." },
+  { q: "You switch to a new embedding model. What must happen?", options: ["Nothing", "Re-embed all documents (ideally into a new index) and switch over, since old and new vectors aren't comparable", "Only re-embed new documents", "Change the distance metric"], answer: 1, explanation: "Vectors from different models live in different spaces." }
+]} />
+
+## Related
+
+- [Database indexing](/learn/hld/database-indexing/) · [Elasticsearch](/learn/hld/elasticsearch/) · [PostgreSQL](/learn/hld/postgresql/) · [Change data capture](/learn/hld/change-data-capture/)
+
+## Further reading
+
+- Malkov & Yashunin, *Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs* (2016)
+- Jégou, Douze & Schmid, *Product Quantization for Nearest Neighbor Search* (2011)
+- Subramanya et al., *DiskANN: Fast Accurate Billion-point Nearest Neighbor Search on a Single Node* (NeurIPS 2019)
+- [FAISS wiki](https://github.com/facebookresearch/faiss/wiki) and [pgvector](https://github.com/pgvector/pgvector)
+- [ANN-Benchmarks](https://ann-benchmarks.com/)

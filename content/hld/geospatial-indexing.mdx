@@ -1,0 +1,186 @@
+---
+title: Proximity search & geospatial indexes
+description: An architect-level guide to "find things near me", covering why plain indexes fail, geohash, quadtrees, R-trees, S2 and H3, radius and k-nearest queries, static vs. moving objects, storage options, sharding by geography, hot cells, geofencing and ranking.
+track: hld
+type: concept
+difficulty: hard
+tags: [geospatial, geohash, quadtree, h3, s2, proximity, location]
+order: 60
+lastReviewed: 2026-11-30
+---
+
+<TLDR>
+- "Nearby" queries need a **2D index**: a B-tree on `(lat, lng)` can range-scan only one dimension efficiently.
+- The standard trick: map 2D space to **cells** (geohash, S2, H3) that can be indexed in 1D, query the **cells covering the search area**, then **filter by exact distance**.
+- **Geohash** is simple and works in any key-value store (prefix = area) but needs **neighbour cells** at edges. **Quadtrees** adapt to density. **R-trees** handle shapes. **S2 / H3** give hierarchical cells on a sphere (H3 hexagons have uniform neighbour distances).
+- **Static places** (restaurants) suit precomputed indexes (PostGIS, Elasticsearch, DB + geohash). **Moving objects** (drivers) need an **in-memory index of latest positions**, updated every few seconds and **sharded by region**.
+- Watch for **dense hot cells** (Manhattan at rush hour), and rank results by **distance plus relevance**, not distance alone.
+</TLDR>
+
+## 1. Why ordinary indexes fail
+
+```sql
+SELECT * FROM places
+WHERE lat BETWEEN 37.76 AND 37.79 AND lng BETWEEN -122.43 AND -122.40;
+```
+
+A B-tree on `(lat, lng)` can seek on `lat`, but then must scan **every place in that latitude band around the globe** to check `lng`. Two separate indexes need an expensive intersection. We need an index where **nearby in space ≈ nearby in the index**.
+
+## 2. The common pattern: cover, fetch, filter, rank
+
+```mermaid
+flowchart LR
+  Q["Query: within 2 km<br/>of (lat, lng)"] --> COV[Compute covering cells<br/>at a suitable resolution]
+  COV --> FETCH[Fetch candidates<br/>from those cells]
+  FETCH --> FIL[Exact distance filter<br/>haversine]
+  FIL --> RANK[Rank: distance +<br/>rating, open now, ...]
+  RANK --> TOPK[Top K results]
+```
+
+1. Choose a cell resolution about the size of the search radius.
+2. Compute the set of cells that **cover** the search circle (center cell + neighbours, or a region coverer).
+3. Fetch candidates in those cells (an index lookup per cell, or a prefix scan).
+4. Compute the exact great-circle (haversine) distance; drop candidates outside the radius.
+5. Rank and return the top K.
+
+## 3. Geohash
+
+Interleave the bits of latitude and longitude, then encode them in base-32. Longer strings mean smaller cells; **a shared prefix means the same larger cell**.
+
+| Length | Approx. cell size (near the equator) | Typical use |
+|---|---|---|
+| 4 | ~39 km × 20 km | Region / city |
+| 5 | ~4.9 km × 4.9 km | City district |
+| 6 | ~1.2 km × 0.6 km | Neighbourhood ("nearby restaurants") |
+| 7 | ~153 m × 153 m | Block |
+| 8 | ~38 m × 19 m | Building |
+
+**Strengths:** works in **any** store with string or prefix indexes (Postgres, DynamoDB, Redis, Cassandra); cheap to compute; prefix queries are range scans.
+
+**The edge problem:** two points a metre apart on either side of a cell border can have completely different prefixes. Always query the **cell plus its 8 neighbours**.
+
+**Other caveats:** cells shrink in width toward the poles; prefix length is a coarse step (each extra character is roughly 4–8x smaller); the Z-order curve has jumps where adjacent cells are far apart in key order.
+
+## 4. Quadtrees
+
+Recursively split a region into four quadrants until each leaf holds at most **K** points (say 100).
+
+- **Adapts to density:** dense downtown areas get deep, small cells; oceans stay as huge single cells. Each leaf has roughly the same number of candidates, regardless of population density.
+- **Query:** descend to the leaf containing the point, then expand to neighbouring leaves until you have enough candidates.
+- **Typically in memory:** for 200M places × ~100 bytes ≈ 20 GB, which fits on one large machine or a few shards; rebuilt or updated incrementally.
+- **Updates:** inserting or moving points may split or merge nodes. Fine for mostly-static data; awkward for millions of moving objects updating every few seconds.
+
+## 5. R-trees
+
+A balanced tree of **bounding rectangles**; each node's rectangle contains its children's.
+- Great for **shapes** (polygons, lines) as well as points: "which delivery zone contains this address?", "which roads intersect this box?".
+- Used by **PostGIS** (via GiST indexes), SpatiaLite and many GIS tools.
+
+## 6. S2 and H3: hierarchical cells on a sphere
+
+| | **S2** (Google) | **H3** (Uber) |
+|---|---|---|
+| Cell shape | Quadrilaterals on a cube projected to the sphere | Hexagons (plus 12 pentagons) on an icosahedron |
+| Hierarchy | 31 levels; each cell has 4 children | 16 resolutions; each cell has about 7 children (approximate containment) |
+| Ordering | Hilbert curve: good locality for range scans of 64-bit cell IDs | IDs aren't range-ordered by locality like S2 |
+| Strengths | Region coverings ("cells covering this polygon"), compact range queries | **Uniform neighbour distances** (all 6 neighbours are equidistant), good for aggregation, zones, surge pricing, k-ring searches |
+| Used for | Map data, spatial indexing in Google systems, many databases | Ride-sharing and delivery analytics, marketplace zones, heatmaps |
+
+**H3 resolution intuition:** resolution 7 cells average about 5 km²; resolution 9 about 0.1 km² (roughly a city block). A "k-ring" of a cell returns all cells within k steps, a natural "nearby" query.
+
+## 7. Choosing an approach
+
+| Situation | Good choice |
+|---|---|
+| Static places, moderate scale, already on Postgres | **PostGIS** (GiST) with `ST_DWithin` |
+| Search with text + filters + geo ("open sushi within 2 km, 4★+") | **Elasticsearch / OpenSearch** `geo_point` with `geo_distance` filters |
+| Key-value store at scale (DynamoDB, Cassandra) | **Geohash or S2 cell IDs** as keys or sort keys, plus neighbour queries |
+| Millions of moving objects updated every few seconds (drivers, couriers) | **In-memory index**: Redis GEO, or custom geohash/H3 buckets per region in memory |
+| Very uneven density, in-memory service | **Quadtree** |
+| Zones, polygons, geofences | **R-tree / PostGIS**, or H3/S2 polygon coverings precomputed |
+| Analytics, surge pricing, heatmaps | **H3** aggregation |
+
+## 8. Static vs. moving objects
+
+### Static or slow-changing (restaurants, hotels, stores)
+
+- Write rate is tiny; read rate can be huge.
+- Precompute the index (PostGIS / Elasticsearch / geohash table), **cache popular queries** by rounding the location to a cell plus the filters, and serve from replicas.
+- Example scale: 200M places, 100k searches per second → read replicas or a search cluster + caching by `(cell, filters)`.
+
+### Moving objects (drivers, couriers, scooters)
+
+- **Write-heavy:** 1M active drivers reporting every 4 s = **250k updates/s**.
+- Keep **only the latest position** per driver (coalesce, don't append) in an in-memory index:
+  - Redis `GEOADD drivers:{city} lng lat driver_id`, then `GEOSEARCH … BYRADIUS 3 km ASC COUNT 20`; or
+  - A custom service holding `cell_id → set of drivers` per city in memory (H3 res ~8–9), updating cell membership when a driver crosses a boundary.
+- **Expire stale drivers** (no update in 30 s = offline) with TTLs or periodic sweeps.
+- **Persist the full trail asynchronously** (Kafka → object storage or time-series DB) for analytics, ETA models and disputes.
+- **Shard by geography** (city or region): queries rarely cross cities; each shard holds one city's live drivers.
+
+```mermaid
+flowchart LR
+  D[Driver apps<br/>every 4 s] --> GW[Location gateway]
+  GW --> K[[Kafka<br/>keyed by driver]]
+  K --> IDX[Location service<br/>in-memory H3/geohash index<br/>sharded by city]
+  K --> ARC[(Trip trails<br/>S3 / TSDB)]
+  R[Rider request] --> M[Matching service]
+  M -- nearest available drivers --> IDX
+```
+
+## 9. Hot cells and skew
+
+Dense areas (Times Square, airports, stadiums after events) put enormous numbers of objects and queries into a few cells.
+- **Adaptive resolution:** quadtrees naturally split dense areas; with fixed grids, use finer resolution in dense cities.
+- **Split hot shards** (sub-shard a city by cell ranges).
+- **Cap candidates:** stop expanding once you have enough (K × some factor); sample if needed.
+- **Cache** identical queries from the same cell for a few seconds.
+
+## 10. Geofencing and point-in-polygon
+
+"Is this courier inside the delivery zone?" or "notify users entering the stadium":
+- Precompute each polygon's **covering cells** (S2/H3). For a point, look up its cell → candidate polygons → exact point-in-polygon test.
+- For entry and exit events, keep each object's **last known zone** and emit events on change, with hysteresis to avoid flapping at the borders.
+
+## 11. Ranking and relevance
+
+Distance alone is a poor ranking. Typical scoring blends:
+- Distance (or estimated travel time, which matters more than straight-line distance),
+- Rating and popularity,
+- Open now, price level, user preferences,
+- Business rules (sponsored results, diversity).
+
+Retrieve **more candidates than you return** (e.g. 200 within the radius), then score and return the top 20.
+
+## 12. The interview playbook
+
+1. Explain **why a plain index fails** (two dimensions).
+2. Pick the structure for the workload: **static → PostGIS/Elasticsearch or geohash; moving → in-memory geo index sharded by city**.
+3. Describe **cover cells → fetch → exact filter → rank**, including the **neighbour cells** edge case.
+4. Do the **numbers**: update rate for moving objects; data size for static places.
+5. Handle **hot cells**, **stale positions** and **cross-region** queries.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows geohash or quadtree exists and roughly how it works |
+| Senior | Edge problem and neighbours; static vs. moving data; in-memory index sharded by region; update rates |
+| Staff+ | S2/H3 trade-offs, adaptive density handling, geofencing, ranking beyond distance, capacity and failure planning |
+
+<Quiz questions={[
+  { q: "Why can't a B-tree on (lat, lng) efficiently answer 'within 2 km'?", options: ["B-trees can't store floats", "It can range-scan one dimension, then must check the other across a whole band", "Latitude isn't indexable", "It works fine"], answer: 1, explanation: "A 2D range needs a spatial index or a 2D→1D cell mapping." },
+  { q: "Why query a geohash cell plus its 8 neighbours?", options: ["For redundancy", "Nearby points across a cell boundary can have different prefixes and would be missed", "Geohash requires 9 lookups", "To sort results"], answer: 1, explanation: "This is the geohash edge problem." },
+  { q: "1M drivers send locations every 5 s. What's the right storage approach for matching?", options: ["Append every ping to Postgres and query it", "Keep only the latest position per driver in an in-memory geo index sharded by city; archive trails asynchronously", "Elasticsearch reindex per ping", "A static quadtree rebuilt daily"], answer: 1, explanation: "200k updates/s of 'latest position' suits an in-memory index; history goes to cheap storage." },
+  { q: "What advantage do H3 hexagons have for neighbourhood queries?", options: ["They're smaller", "All neighbours are at (approximately) equal distance, making k-ring searches and aggregations uniform", "They're sorted by Hilbert curve", "They work only in the US"], answer: 1, explanation: "Hexagons avoid the corner-vs-edge neighbour asymmetry of square grids." },
+  { q: "Why does a quadtree handle uneven population density well?", options: ["It uses hashing", "It splits dense areas into smaller cells until each holds at most K points", "It ignores empty areas", "It's stored on disk"], answer: 1, explanation: "Leaf sizes adapt so each leaf has a similar number of candidates." }
+]} />
+
+## Related
+
+- [Database indexing](/learn/hld/database-indexing/) · [Redis](/learn/hld/redis/) · [Elasticsearch](/learn/hld/elasticsearch/) · [Ride sharing (Uber)](/learn/hld/ride-sharing/) · [Proximity service (Yelp)](/learn/hld/proximity-service/)
+
+## Further reading
+
+- [H3 documentation](https://h3geo.org/) and Uber Engineering, *H3: Uber's Hexagonal Hierarchical Spatial Index* (2018)
+- [S2 Geometry](https://s2geometry.io/)
+- [PostGIS documentation](https://postgis.net/documentation/)
+- Samet, *Foundations of Multidimensional and Metric Data Structures*
