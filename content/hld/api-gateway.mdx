@@ -1,0 +1,180 @@
+---
+title: API gateways & load balancers
+description: An architect-level guide to the edge and traffic layer, covering reverse proxies, load balancers, API gateways, service meshes and BFFs, gateway responsibilities (auth, rate limiting, routing, transformation, resilience, observability), deployment topologies, scaling and HA, products, pitfalls and interview usage.
+track: hld
+type: concept
+difficulty: medium
+tags: [api-gateway, load-balancing, reverse-proxy, service-mesh, rate-limiting, edge]
+order: 46
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- **Load balancers** spread traffic across healthy instances (L4 per connection, L7 per request). **API gateways** are L7 proxies that also handle **cross-cutting API concerns**: authentication, rate limiting, routing, transformation, quotas and observability.
+- A **service mesh** applies similar policies to **east-west** (service-to-service) traffic via sidecars; a **BFF** shapes APIs for a specific client.
+- Keep gateways **thin and stateless**: no business logic. Shared state such as rate-limit counters lives in Redis or similar.
+- The gateway is on every request's path, so it must be **highly available, horizontally scaled, low latency, and safe to change** (config as code, canaries).
+- In interviews, draw: **DNS/CDN → global LB → regional L4/L7 LB → API gateway → services**, and say what each layer does.
+</TLDR>
+
+## 1. The traffic layer, end to end
+
+```mermaid
+flowchart LR
+  U[Clients] --> DNS[DNS / anycast]
+  DNS --> CDN[CDN + WAF<br/>edge]
+  CDN --> GLB[Global LB]
+  GLB --> LB[Regional LB<br/>L4 / L7]
+  LB --> GW[API gateway<br/>auth, limits, routing]
+  GW --> BFF[BFFs<br/>web / mobile]
+  GW --> S1[Service A]
+  BFF --> S2[Service B]
+  S1 -. mesh sidecars .- S2
+```
+
+| Component | Traffic direction | Main job |
+|---|---|---|
+| **CDN / edge** | North-south | Cache, TLS close to users, DDoS absorption, WAF |
+| **Load balancer** | North-south (and internal) | Distribute connections or requests; health checks; TLS termination |
+| **Reverse proxy** | North-south | Forward requests, terminate TLS, compress, cache (NGINX, Envoy, HAProxy) |
+| **API gateway** | North-south | API-level policy: auth, quotas, routing, transformation, analytics |
+| **BFF (backend for frontend)** | North-south | Aggregate and shape responses per client type |
+| **Service mesh** | **East-west** | mTLS, retries, timeouts, load balancing, telemetry between services |
+
+These overlap: Envoy can be a load balancer, a gateway and a mesh sidecar. What matters is **which responsibilities live where**.
+
+## 2. Load balancers (recap)
+
+- **L4** (NLB, Maglev, IPVS): routes TCP/UDP connections by IP and port. Very fast, preserves end-to-end TLS, good for WebSockets, gRPC passthrough and non-HTTP protocols.
+- **L7** (ALB, Envoy, NGINX, HAProxy HTTP mode): understands HTTP and gRPC. Routes by host, path or header, terminates TLS, retries, and balances **per request** (essential for HTTP/2 and gRPC).
+- **Algorithms:** round robin, least connections / least request, **power of two choices**, consistent hashing for stickiness, Maglev. See [networking essentials](/learn/hld/networking-essentials/).
+- **Health checks** (active probes + passive outlier ejection), **connection draining**, **slow start** for new instances.
+
+## 3. What an API gateway does
+
+| Responsibility | Details |
+|---|---|
+| **Routing** | Path, host, header or method → upstream service; versioned routes (`/v1`, `/v2`); traffic splitting for canaries and blue/green |
+| **Authentication** | Validate JWTs (signature, expiry, audience) locally; or OAuth token introspection; API keys; mTLS for partners |
+| **Coarse authorization** | Scopes and roles per route (fine-grained object-level checks stay in services) |
+| **Rate limiting and quotas** | Per API key, user, IP or tenant; burst vs. sustained limits; plan tiers; `429` + `Retry-After` |
+| **Request validation** | Schema validation (OpenAPI), size limits, header sanitisation |
+| **Transformation** | Header injection (user ID, tenant, trace IDs), protocol translation (REST ↔ gRPC), response shaping |
+| **Resilience** | Timeouts, retries (idempotent only), circuit breaking, load shedding |
+| **Caching** | Cache idempotent GET responses where safe |
+| **Observability** | Access logs, metrics per route and consumer, distributed tracing headers, API analytics |
+| **Security** | WAF integration, bot protection, CORS, IP allow/deny lists |
+| **Developer experience** | API keys, developer portal, usage plans and billing (for public APIs) |
+
+### Authentication at the gateway
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant G as Gateway
+  participant IdP as Identity provider
+  participant S as Service
+  C->>IdP: login (OAuth / OIDC)
+  IdP-->>C: access token (JWT, short-lived)
+  C->>G: GET /v1/orders (Authorization: Bearer JWT)
+  G->>G: verify signature with cached JWKS, check exp/aud/scope
+  G->>S: forward + X-User-Id, X-Tenant-Id, traceparent
+  S->>S: object-level authorization (does order belong to user?)
+  S-->>C: 200 via gateway
+```
+
+- Validate tokens **at the gateway** (cheap, with cached signing keys), and pass verified identity to services in trusted headers. Services must **strip or ignore** these headers on traffic that didn't come through the gateway (mTLS or network policy ensures that).
+- **Object-level authorization stays in the service**, which knows who owns the data.
+
+### Rate limiting at the gateway
+
+- **Algorithms:** token bucket (bursty but bounded), sliding window counter (smooth), fixed window (simple).
+- **Distributed state:** counters in **Redis** (atomic Lua scripts), or **local limits per gateway instance** (the limit divided by the instance count) for speed, with some inaccuracy, or a hybrid (local buckets periodically synced).
+- **Layered limits:** per IP at the edge (abuse), per API key or tenant at the gateway (fairness and plans), per service internally (protection).
+- See the [rate limiter problem](/learn/hld/rate-limiter/) for a full design.
+
+## 4. Gateway topologies
+
+| Topology | Description | Trade-off |
+|---|---|---|
+| **Single edge gateway** | One gateway layer for all external traffic | Simple, consistent policy; risk of becoming a bottleneck and change hotspot |
+| **Gateway per domain / team** | Separate gateways (or route groups) owned by domains | Team autonomy; some duplication |
+| **BFF per client** | A gateway or service per client type (web, iOS, partner) that aggregates | Tailored APIs, fewer round trips; more services to maintain |
+| **GraphQL gateway / federation** | One graph composed from domain subgraphs | Flexible clients; complexity limits and caching need care |
+| **Edge + internal** | Edge gateway for external concerns; mesh for service-to-service | Clear separation of north-south and east-west |
+
+## 5. Service mesh vs. gateway
+
+| | API gateway | Service mesh |
+|---|---|---|
+| Traffic | Client → services (north-south) | Service → service (east-west) |
+| Deployment | Centralised proxy fleet | A sidecar (or per-node proxy) next to each service |
+| Typical features | Auth for external clients, API keys, quotas, developer portal, transformation | mTLS identity, retries and timeouts, load balancing, traffic shifting, telemetry |
+| Examples | Kong, Apigee, AWS API Gateway, Envoy Gateway, NGINX, Traefik | Istio, Linkerd, Consul, Cilium (sidecarless options exist) |
+
+Many organisations use both: a gateway at the edge, a mesh inside.
+
+## 6. Scaling and high availability
+
+- **Stateless gateway nodes** behind L4 load balancers (or anycast), autoscaled on CPU, connections and request rate.
+- **Externalise state:** rate-limit counters in Redis, config in a control plane (database, etcd, Git), signing keys cached from the IdP.
+- **Fail-open vs. fail-closed decisions:** if Redis (for rate limits) is down, do you allow traffic (fail open: availability) or reject it (fail closed: protection)? Decide per policy. Auth should fail closed; rate limiting often fails open with local fallback limits.
+- **Latency budget:** a well-tuned proxy adds roughly sub-millisecond to a few milliseconds per hop. Avoid stacking many proxy layers.
+- **Multi-region:** gateways in each region; global LB or GeoDNS steers users; configuration is replicated to all regions.
+- **Safe changes:** config as code, validation, canary rollouts of gateway config, quick rollback. A bad route or auth config is a global outage.
+
+## 7. Products at a glance
+
+| Product | Notes |
+|---|---|
+| **Envoy** (and Envoy Gateway, Gloo, Emissary) | High-performance L4/L7 proxy, dynamic config (xDS), the basis of many gateways and meshes |
+| **NGINX / NGINX Plus** | Ubiquitous reverse proxy and load balancer |
+| **HAProxy** | Very fast L4/L7 load balancer |
+| **Kong** | Gateway built on NGINX/OpenResty with a plugin ecosystem |
+| **AWS API Gateway / ALB / NLB** | Managed; API Gateway adds throttling, usage plans, Lambda integration |
+| **Google Apigee / Azure API Management** | Full API management for enterprises: portals, monetisation, analytics |
+| **Traefik** | Kubernetes-native ingress and gateway |
+| **Cloudflare / Fastly / Akamai** | Edge networks with WAF, rate limiting, edge compute |
+| **Kubernetes Ingress / Gateway API** | Standard Kubernetes resources implemented by many of the above |
+
+## 8. Pitfalls
+
+- **Business logic in the gateway:** it becomes a distributed monolith that every team must change. Keep it to cross-cutting concerns.
+- **A single shared gateway config** edited by many teams with no ownership or safe deployment.
+- **Retries at the gateway and in services**, which multiply load during incidents ([retry storms](/learn/hld/networking-essentials/)).
+- **Trusting identity headers** from the network without guaranteeing they came from the gateway.
+- **Stateful features** (rate limits, sessions) kept in gateway memory without considering multiple instances.
+- **L4-only balancing for gRPC/HTTP/2**, leaving backends badly unbalanced.
+
+## 9. Talking about gateways in an interview
+
+- Draw the edge path and name the responsibilities: "CDN for static content and WAF; a regional L7 load balancer; an API gateway that validates JWTs, applies per-user rate limits from Redis, and routes to services."
+- Keep **object-level authorization in services**.
+- Mention **rate limiting** with numbers and **fail-open/closed** choices.
+- For real time: "WebSocket traffic goes through an L4 balancer straight to the gateway fleet that holds connections."
+- For internal traffic: "mTLS and retries via the mesh, with retries at one layer only."
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Load balancer + gateway in the diagram; knows the gateway handles auth and rate limiting |
+| Senior | L4 vs. L7, auth flow with JWT validation, distributed rate limiting, retries and timeouts placement, HA |
+| Staff+ | Topology choices (BFF, domain gateways, mesh), fail-open/closed policies, safe config rollout, multi-region edge design, cost and latency budget |
+
+<Quiz questions={[
+  { q: "Which concern should NOT live in the API gateway?", options: ["JWT validation", "Rate limiting per API key", "Checking whether order 123 belongs to the requesting user", "Routing /v1/orders to the orders service"], answer: 2, explanation: "Object-level authorization needs domain data and belongs in the service." },
+  { q: "Why validate JWTs at the gateway?", options: ["Services can't parse JWTs", "It's cheap with cached signing keys, rejects bad requests early, and passes verified identity downstream", "JWTs must be decrypted by a gateway", "It removes the need for HTTPS"], answer: 1, explanation: "Centralised token validation reduces duplicated work and blocks unauthenticated traffic at the edge." },
+  { q: "Gateway nodes are scaled to 20 instances. How do you enforce a global 1,000 req/min limit per API key?", options: ["Each node allows 1,000/min", "Shared counters in Redis (atomic scripts), or local limits of ~1,000/20 per node with some inaccuracy", "Sticky sessions only", "No way to do it"], answer: 1, explanation: "Either share state or divide the limit across instances." },
+  { q: "What's the main difference between an API gateway and a service mesh?", options: ["There's none", "Gateways handle north-south client traffic; meshes handle east-west service-to-service traffic via sidecars", "Meshes only do logging", "Gateways only do L4"], answer: 1, explanation: "They apply similar policies to different traffic directions." },
+  { q: "Redis backing the rate limiter is down. A sensible default for rate limiting?", options: ["Fail closed and reject all traffic", "Fail open with local per-instance fallback limits, while auth still fails closed", "Disable the gateway", "Retry Redis forever"], answer: 1, explanation: "Rate limiting is protective; failing open with local limits preserves availability, but authentication must never fail open." }
+]} />
+
+## Related
+
+- [Networking essentials](/learn/hld/networking-essentials/) · [API design](/learn/hld/api-design/) · [Rate limiter](/learn/hld/rate-limiter/) · [Redis](/learn/hld/redis/)
+
+## Further reading
+
+- [Envoy documentation](https://www.envoyproxy.io/docs/envoy/latest/)
+- [Kubernetes Gateway API](https://gateway-api.sigs.k8s.io/)
+- Richardson, [microservices.io: API gateway / BFF pattern](https://microservices.io/patterns/apigateway.html)
+- Google SRE Book, *Load Balancing at the Frontend* and *Load Balancing in the Datacenter*

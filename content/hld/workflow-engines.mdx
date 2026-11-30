@@ -1,0 +1,212 @@
+---
+title: Workflow engines (Temporal)
+description: An architect-level guide to durable workflow engines, covering durable execution, Temporal's model (workflows, activities, workers, task queues, event history and replay), determinism, timeouts and retries, signals, queries and timers, versioning, architecture and scaling, patterns, comparisons with Step Functions, Airflow and others, and pitfalls.
+track: hld
+type: concept
+difficulty: hard
+tags: [temporal, workflows, durable-execution, sagas, orchestration, step-functions]
+order: 49
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- A **durable workflow engine** runs multi-step business processes that **survive crashes, deploys and long waits**: it persists every step's outcome and resumes exactly where it left off.
+- **Temporal** (a fork of Uber's Cadence) lets you write workflows as **ordinary code**. Workflow state is rebuilt by **replaying an event history**, so workflow code must be **deterministic**; side effects run in **activities** with retries and timeouts.
+- You get **retries, durable timers (minutes to months), signals and queries, sagas with compensation, child workflows and cron-like schedules** without building your own state machines and pollers.
+- Activities run **at least once**, so make them **idempotent**. Keep payloads small, and use **continue-as-new** for long-running workflows.
+- Choose a workflow engine for **business-critical, multi-step, long-running** flows (orders, payments, onboarding, provisioning, AI agents). Use queues for simple independent jobs and Airflow-style schedulers for data pipelines.
+</TLDR>
+
+## 1. The problem durable execution solves
+
+Without a workflow engine, a checkout orchestrator needs: a state table, pollers, retry logic with backoff, timers that survive restarts, compensation logic, idempotency, visibility into stuck instances, and versioning for in-flight instances. That's what [multi-step processes](/learn/hld/multi-step-processes/) describes building by hand.
+
+**Durable execution** moves that machinery into a platform. You write the business logic; the platform guarantees the workflow **runs to completion** despite process crashes, machine failures, deploys and outages of the services it calls.
+
+## 2. Temporal's core concepts
+
+| Concept | Meaning |
+|---|---|
+| **Workflow** | Deterministic code describing the process (`CheckoutWorkflow`). A **workflow execution** is one running instance with a unique ID |
+| **Activity** | A function that does real work with side effects (call the payment API, send an email, write to a DB). Retried according to policy |
+| **Worker** | Your process hosting workflow and activity code; it polls **task queues** for work |
+| **Task queue** | A named queue linking the Temporal service to the workers that can run particular workflows or activities |
+| **Event history** | The durable, append-only log of everything that happened in an execution (activity scheduled, completed, timer fired, signal received…) |
+| **Signal** | An asynchronous message into a running workflow ("payment webhook received", "user cancelled") |
+| **Query** | A synchronous read of a workflow's current state |
+| **Update** | A synchronous, validated request that can change workflow state and return a result |
+| **Timer** | A durable sleep (`await sleep(days=7)`) that survives restarts |
+| **Child workflow** | A workflow started by another, for decomposition and fan-out |
+| **Schedule** | Cron-like recurring workflow starts |
+
+## 3. How replay works (and why determinism matters)
+
+```mermaid
+sequenceDiagram
+  participant W as Worker (workflow code)
+  participant T as Temporal service
+  participant A as Activity worker
+  W->>T: command: schedule activity "reserve_inventory"
+  T->>A: activity task
+  A-->>T: completed (result recorded in history)
+  T->>W: workflow task with new history
+  Note over W: Worker crashes here
+  T->>W: (new worker) workflow task + full history
+  W->>W: replay code from start: reserve_inventory → result taken from history, not re-executed
+  W->>T: command: schedule activity "authorize_payment"
+```
+
+- The workflow code doesn't keep state in a database. Its state **is** the result of running the code against the event history.
+- When a worker crashes, another worker **replays** the workflow function from the beginning, using recorded results for completed steps, until it reaches the point where new work is needed.
+- Therefore workflow code must make the **same decisions** on every replay: **no** direct I/O, random numbers, system clock reads or threads in workflow code. Use the SDK's deterministic APIs (`workflow.now()`, `workflow.random()`, side-effect helpers), and put all I/O in activities.
+- Breaking determinism (for example, changing the order of activity calls in a deploy while instances are in flight) causes **non-determinism errors** on replay. That's what versioning is for (section 6).
+
+## 4. Activities: timeouts, retries and heartbeats
+
+| Timeout | Meaning |
+|---|---|
+| **Start-to-close** | Maximum time for one activity attempt |
+| **Schedule-to-start** | Maximum time waiting in the task queue (detects missing or overloaded workers) |
+| **Schedule-to-close** | Overall limit across all retries |
+| **Heartbeat** | Long activities report progress periodically; a missed heartbeat means the worker died, so retry (resuming from the heartbeat details) |
+
+- **Retry policy:** initial interval, backoff coefficient, maximum interval, maximum attempts, and **non-retryable error types** (e.g. `CardDeclined` shouldn't be retried).
+- **At-least-once:** an activity can run again after a timeout even if the first attempt actually succeeded, so activities must be **idempotent** (pass `workflowId + activityId` as an idempotency key to external APIs).
+
+## 5. An example: order fulfilment with compensation and timers
+
+```python
+@workflow.defn
+class OrderWorkflow:
+    def __init__(self):
+        self.cancelled = False
+
+    @workflow.signal
+    def cancel(self):
+        self.cancelled = True
+
+    @workflow.query
+    def status(self) -> str:
+        return self._status
+
+    @workflow.run
+    async def run(self, order: Order) -> str:
+        self._status = "reserving"
+        await workflow.execute_activity(reserve_stock, order, start_to_close_timeout=timedelta(seconds=10))
+        try:
+            self._status = "awaiting_payment"
+            # Wait up to 15 minutes for payment or cancellation (durable timer + signal)
+            paid = await workflow.wait_condition(lambda: self.cancelled or order.paid, timeout=timedelta(minutes=15))
+            if self.cancelled or not paid:
+                raise ApplicationError("not paid")
+            await workflow.execute_activity(capture_payment, order,
+                                            retry_policy=RetryPolicy(non_retryable_error_types=["CardDeclined"]))
+        except Exception:
+            await workflow.execute_activity(release_stock, order)          # compensation
+            self._status = "cancelled"
+            return "cancelled"
+        self._status = "shipping"
+        await workflow.execute_activity(create_shipment, order, retry_policy=RetryPolicy(maximum_attempts=0))  # retry until success
+        self._status = "completed"
+        return "completed"
+```
+
+(Simplified pseudo-SDK code to illustrate the model.)
+
+## 6. Versioning in-flight workflows
+
+Workflows can run for days or months while you deploy new code. Options:
+- **Patching / version markers:** branch inside the workflow code based on a recorded version (`if workflow.patched("v2-shipping"): …`), so old executions replay the old path and new ones take the new path.
+- **Worker versioning:** route executions to workers running the build they started on.
+- **New workflow type** for big changes, letting old executions finish on the old code.
+- **Continue-as-new** to start a fresh execution (with a fresh history) on new code for long-lived "entity" workflows.
+
+## 7. Architecture and scaling
+
+```mermaid
+flowchart LR
+  SDK[Your workers<br/>workflow + activity code] <--> FE[Frontend service]
+  FE --> HIS[History service<br/>sharded by workflow ID]
+  FE --> MAT[Matching service<br/>task queues]
+  HIS --> DB[(Persistence<br/>Cassandra / Postgres / MySQL)]
+  HIS --> VIS[(Visibility<br/>Elasticsearch / SQL)]
+  MAT --> DB
+```
+
+- **Frontend:** API gateway for clients and workers.
+- **History service:** owns workflow executions, **sharded by workflow ID**; appends events and drives state transitions.
+- **Matching service:** hosts task queues and dispatches tasks to polling workers.
+- **Persistence:** Cassandra, PostgreSQL or MySQL; **visibility** (searching executions by attributes) via Elasticsearch or SQL.
+- **Scaling:** add history shards and service instances; scale your **workers** independently per task queue. Temporal Cloud offers it managed.
+- **Your workers are the compute.** The Temporal service orchestrates; the business code runs in your processes, in your network.
+
+## 8. Patterns
+
+| Pattern | How |
+|---|---|
+| **Saga** | Activities with compensations on failure (as above) |
+| **Human in the loop** | Wait on a signal (approval) with a timeout and escalation |
+| **Polling an external system** | An activity that polls with backoff, or a workflow loop with durable sleeps |
+| **Fan-out / fan-in** | Start N activities or child workflows in parallel, await all (batch processing, parallel transcoding) |
+| **Entity workflow** | One long-lived workflow per entity (a subscription, a customer account) handling signals over months; use continue-as-new periodically |
+| **Scheduled jobs** | Schedules replace cron with retries, visibility and exactly-one-run semantics per schedule |
+| **Durable AI agents** | Each LLM call and tool call as an activity; the agent loop survives crashes and waits for human approval durably |
+
+## 9. Comparisons
+
+| Engine | Model | Strengths | Choose it when |
+|---|---|---|---|
+| **Temporal / Cadence** | Code-first durable execution with replay | General-purpose, expressive, any language with an SDK, long-running, self-host or cloud | Complex business workflows in code |
+| **AWS Step Functions** | JSON/YAML state machines (Amazon States Language) calling AWS services and Lambdas | Fully managed, visual, deep AWS integration; Standard (long, exactly-once transitions) vs. Express (high-volume, short) | AWS-centric teams, simpler flows, serverless |
+| **Azure Durable Functions** | Code-first orchestrations on Azure Functions | Serverless on Azure | Azure ecosystems |
+| **Netflix Conductor / Orkes** | JSON-defined workflows with workers | Language-agnostic microservice orchestration | Teams preferring declarative definitions |
+| **Restate, DBOS, Inngest** | Newer durable-execution platforms | Lightweight, developer-friendly models | Smaller footprints, specific stacks |
+| **Apache Airflow / Dagster / Prefect** | Batch DAG schedulers | Data pipelines, scheduling, backfills | ETL and ML pipelines (not per-request business transactions) |
+| **Argo Workflows** | Kubernetes-native container DAGs | Container batch jobs and ML pipelines on Kubernetes | Compute-heavy DAGs |
+
+## 10. When not to use a workflow engine
+
+- **Simple, independent background jobs** (send this email, resize this image): a queue + workers is simpler. See [managing long-running tasks](/learn/hld/long-running-tasks/).
+- **Very high-throughput, tiny event processing** (millions of events per second): use stream processing ([Flink](/learn/hld/flink/), Kafka consumers).
+- **Strict sub-millisecond latency paths:** each workflow step involves persistence round trips.
+
+## 11. Pitfalls
+
+- **Non-deterministic workflow code** (direct API calls, `datetime.now()`, random, iterating unordered maps) causing replay failures.
+- **Large payloads** in activity inputs and outputs bloating the event history. Store big data in S3 and pass references.
+- **Unbounded histories** in long-running loops. Use **continue-as-new**.
+- **Non-idempotent activities**, causing double charges or duplicate emails on retry.
+- **Missing timeouts** (especially schedule-to-start), so a workflow waits forever when workers are down.
+- **Treating the engine as a database** for querying business data. Keep business state in your own stores; use queries and visibility for workflow status.
+
+## 12. Talking about workflow engines in an interview
+
+- "The checkout is an **orchestrated saga** on **Temporal**: reserve stock → authorise → capture (pivot) → ship → notify; compensations release stock and void authorisations; a **durable 15-minute timer** cancels unpaid orders."
+- "Activities are **idempotent** with keys derived from workflow and activity IDs; retries use backoff, with non-retryable errors for declines."
+- "Workflow status is visible per order; stuck executions alert; we version in-flight workflows with patches."
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows workflow engines handle multi-step processes with retries |
+| Senior | Activities vs. workflows, idempotency, timeouts and retries, signals and timers, sagas |
+| Staff+ | Replay and determinism, versioning in-flight executions, scaling (history shards, worker pools), choosing between Temporal, Step Functions, queues and stream processors |
+
+<Quiz questions={[
+  { q: "Why must Temporal workflow code be deterministic?", options: ["For speed", "After a crash, state is rebuilt by replaying the code against the event history, which must lead to the same decisions", "To avoid activities", "Determinism is optional"], answer: 1, explanation: "Replay-based recovery requires identical decisions; I/O and randomness belong in activities or deterministic SDK APIs." },
+  { q: "Where should a call to a payment API go?", options: ["Directly in workflow code", "In an activity, with an idempotency key and a retry policy", "In a query handler", "In a signal handler"], answer: 1, explanation: "Activities run side effects with retries; workflow code only orchestrates." },
+  { q: "An activity timed out but actually charged the card. What prevents a double charge on retry?", options: ["Nothing", "An idempotency key (e.g. workflowId + activityId) passed to the payment provider", "Shorter timeouts", "A longer history"], answer: 1, explanation: "Activities run at least once; idempotency makes repeats harmless." },
+  { q: "A subscription workflow runs for years and its history keeps growing. Fix?", options: ["Increase the database size", "Use continue-as-new periodically to start a fresh execution with a fresh history", "Disable history", "Use a cron job"], answer: 1, explanation: "Continue-as-new carries state forward while resetting the event history." },
+  { q: "Which tool fits a nightly ETL DAG with backfills better than Temporal?", options: ["Step Functions Express", "Airflow / Dagster", "A Kafka consumer", "Redis"], answer: 1, explanation: "Batch DAG schedulers are built for data pipelines, scheduling and backfills." },
+  { q: "Which timeout detects that no worker is picking up an activity task?", options: ["Start-to-close", "Schedule-to-start", "Heartbeat", "Workflow run timeout"], answer: 1, explanation: "Schedule-to-start limits time spent waiting in the task queue." }
+]} />
+
+## Related
+
+- [Multi-step processes](/learn/hld/multi-step-processes/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Payment system](/learn/hld/payment-system/)
+
+## Further reading
+
+- [Temporal documentation](https://docs.temporal.io/): workflows, activities, versioning
+- [AWS Step Functions Developer Guide](https://docs.aws.amazon.com/step-functions/latest/dg/welcome.html)
+- Uber Engineering, posts introducing Cadence
+- Garcia-Molina & Salem, *Sagas* (SIGMOD 1987)

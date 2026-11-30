@@ -1,0 +1,195 @@
+---
+title: Stream processing (Flink)
+description: An architect-level guide to stream processing with Apache Flink, covering event time and watermarks, windows and late data, keyed state and RocksDB, checkpoints and exactly-once, parallelism and back-pressure, joins, the Table/SQL and CEP APIs, deployment, use cases, pitfalls, and comparisons with Kafka Streams, Spark and Beam.
+track: hld
+type: concept
+difficulty: hard
+tags: [flink, stream-processing, real-time, windowing, exactly-once, kafka]
+order: 47
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Stream processors compute over **unbounded streams** continuously: aggregations, joins, enrichment, pattern detection, and materialised views updated in real time.
+- **Event time + watermarks** let you get correct results even when events arrive late or out of order; **windows** (tumbling, sliding, session) group events in time.
+- Flink keeps large **keyed state** (in memory or RocksDB) and makes it fault-tolerant with **distributed checkpoints**, giving **exactly-once state** and, with transactional sinks, **exactly-once output**.
+- Scale comes from **keyBy partitioning** and parallel operators; **back-pressure** slows sources when sinks lag.
+- Use Flink for **complex, stateful, low-latency** pipelines; Kafka Streams for library-style processing inside services; Spark Structured Streaming when you live in the Spark ecosystem.
+</TLDR>
+
+## 1. Why stream processing
+
+Batch jobs answer "what happened yesterday?". Stream processors answer "what's happening now?" continuously:
+
+| Use case | Example |
+|---|---|
+| Real-time aggregation | Ad clicks per campaign per minute; live dashboards |
+| Fraud and anomaly detection | Flag a card used in two countries within 5 minutes |
+| Enrichment / ETL | Join click events with user profiles, write to a warehouse |
+| Materialised views | Continuously updated leaderboards, counters, search documents |
+| Complex event processing (CEP) | "Added to cart, then no purchase within 30 minutes" → send a reminder |
+| Alerting and monitoring | Error rate over threshold in a sliding window |
+
+## 2. Event time, processing time and watermarks
+
+| Time notion | Meaning | Trade-off |
+|---|---|---|
+| **Processing time** | When the operator sees the event | Simple and fast, but results depend on delays and replays |
+| **Event time** | When the event actually happened (a timestamp in the event) | Correct and reproducible results, but needs watermarks to know when a window is "done" |
+| **Ingestion time** | When the event entered the system | A middle ground |
+
+**Watermarks** are markers flowing with the stream saying "no more events with timestamps earlier than T are expected". When the watermark passes a window's end, the window fires.
+
+```text
+events (event time):   12:00:01  12:00:04  12:00:02  12:00:09  12:00:03 (late)
+watermark (5 s delay):           ...  W=12:00:04 ...  W=12:00:05 → window [12:00:00, 12:00:05) fires
+```
+
+- **Watermark strategy:** bounded out-of-orderness (e.g. allow 5 s of lateness). Tighter = lower latency but more late events; looser = more complete results but later output.
+- **Late events:** handled with **allowed lateness** (re-fire the window with updated results), **side outputs** (send late events elsewhere for correction), or dropping.
+- **Idle partitions** can hold back the watermark for the whole job (no events means no watermark progress). Configure idleness detection.
+
+## 3. Windows
+
+| Window | Shape | Example |
+|---|---|---|
+| **Tumbling** | Fixed, non-overlapping | Clicks per ad per minute |
+| **Sliding (hopping)** | Fixed size, overlapping (size + slide) | Errors in the last 5 minutes, updated every 30 s |
+| **Session** | Dynamic: closes after a gap of inactivity | User session analytics (30-minute inactivity gap) |
+| **Global + custom triggers** | One window per key, fired by custom logic | "Fire every 100 events or every 10 s" |
+
+## 4. State: what makes stream processing powerful
+
+- **Keyed state:** after `keyBy(userId)`, each key has its own state (counters, lists, maps, timers). Flink co-locates the state with the operator instance that processes that key.
+- **State backends:**
+  - **Heap (in-memory):** fastest; limited by memory.
+  - **RocksDB:** embedded LSM store on local disk; supports state far larger than memory (hundreds of GB to TBs per job), with incremental checkpoints.
+- **Timers:** register event-time or processing-time callbacks per key (e.g. "fire 30 minutes after the last cart event").
+- **State TTL:** expire state automatically. Without it, state for every key ever seen grows forever.
+
+## 5. Fault tolerance: checkpoints and exactly-once
+
+```mermaid
+flowchart LR
+  SRC[Kafka source<br/>offsets in checkpoint] --> OP1[keyBy + window<br/>state in RocksDB]
+  OP1 --> SNK[Transactional sink<br/>Kafka / DB]
+  SRC -. offsets .-> CK[(Checkpoint storage<br/>S3 / HDFS)]
+  OP1 -. state snapshot .-> CK
+  SNK -. pre-commit .-> CK
+```
+
+- Flink periodically injects **checkpoint barriers** into the streams (based on the Chandy–Lamport snapshot algorithm). When an operator receives barriers on all inputs, it snapshots its state to durable storage (S3, HDFS, GCS).
+- A completed checkpoint captures **source offsets + all operator state** consistently.
+- **On failure**, Flink restarts from the last checkpoint: sources rewind to the saved offsets and state is restored, so each event affects state **exactly once**.
+- **End-to-end exactly-once** also needs the sink to cooperate: **two-phase-commit sinks** (Kafka transactions committed when the checkpoint completes) or **idempotent sinks** (upserts keyed by a deterministic ID).
+- **Savepoints:** manually triggered, portable snapshots for upgrades, rescaling and migrations.
+- **Trade-offs:** checkpoint interval (seconds to minutes) vs. recovery time and overhead; aligned vs. unaligned checkpoints under back-pressure.
+
+## 6. Parallelism, partitioning and back-pressure
+
+- A job is a **dataflow graph** of operators; each operator runs as N parallel **subtasks** across TaskManagers (worker processes with slots), coordinated by the **JobManager**.
+- **`keyBy`** hash-partitions the stream so all events for a key reach the same subtask (and its state). Skewed keys create **hot subtasks**: mitigate with key salting plus a two-stage aggregation (pre-aggregate per salted key, then combine).
+- **Back-pressure:** when a downstream operator or sink is slow, credit-based flow control propagates the slowdown upstream to the source, which reads from Kafka more slowly. Nothing is dropped, but lag grows; monitor it.
+- **Rescaling:** take a savepoint and restart with a different parallelism; keyed state is redistributed in **key groups**.
+
+## 7. Joins in streams
+
+| Join | Semantics | Example |
+|---|---|---|
+| **Window join** | Join events from two streams in the same window | Impressions and clicks in the same 10-minute window |
+| **Interval join** | Join events within a time range of each other | Click within 30 minutes after impression |
+| **Lookup / temporal table join** | Enrich each event with the version of a table valid at the event's time | Enrich orders with the exchange rate at order time |
+| **Regular (unbounded) join** | Keep both sides in state indefinitely | Use with state TTL, or state grows without bound |
+| **Broadcast state** | Small, slowly changing rules or config broadcast to all subtasks | Fraud rules updated at runtime |
+
+## 8. APIs
+
+- **DataStream API** (Java/Scala/Python): full control: state, timers, custom windows.
+- **Table API / Flink SQL:** declarative streaming SQL with windows (`TUMBLE`, `HOP`, `SESSION`), joins and continuous queries, the most productive choice for many pipelines.
+- **CEP library:** pattern matching over event sequences.
+
+```sql
+-- Clicks per ad per minute, in event time
+SELECT ad_id,
+       window_start,
+       COUNT(*) AS clicks
+FROM TABLE(
+  TUMBLE(TABLE clicks, DESCRIPTOR(event_time), INTERVAL '1' MINUTE))
+GROUP BY ad_id, window_start, window_end;
+```
+
+## 9. Deployment and operations
+
+- Runs on Kubernetes (Flink Kubernetes Operator), YARN or standalone; managed options include AWS Managed Service for Apache Flink, Confluent Cloud for Flink, and others.
+- **Monitor:** checkpoint duration and failures, back-pressure, consumer lag, state size, watermark progress, restarts.
+- **Upgrades:** stop with a savepoint, deploy the new version, restore. Keep operator IDs stable so state maps correctly.
+
+## 10. Architecture patterns
+
+| Pattern | Description |
+|---|---|
+| **Kappa architecture** | One streaming pipeline for everything; reprocess history by replaying the log (Kafka with long retention or tiered storage) |
+| **Lambda architecture** | Streaming for fresh approximate results + batch for accurate recomputation; more code to maintain, but a reconciliation safety net |
+| **Stream → OLAP** | Flink pre-aggregates and enriches, writes to ClickHouse / Druid / Pinot for interactive queries |
+| **Streaming materialised views** | Continuously maintained tables for serving (Redis, Cassandra, Elasticsearch) |
+
+## 11. Worked example: ad click aggregation
+
+1. **Source:** Kafka `clicks` topic (keyed by `ad_id`), events with `click_id`, `ad_id`, `event_time`.
+2. **Deduplicate:** keyed by `click_id` with state TTL of 1 hour, dropping repeats (bots, retries).
+3. **Aggregate:** `keyBy(ad_id)` → 1-minute tumbling event-time windows, with 30 s bounded out-of-orderness and 5 minutes of allowed lateness (late events update the counts).
+4. **Hot ads:** two-stage aggregation with salted keys for extreme campaigns.
+5. **Sink:** upsert `(ad_id, minute) → count` into an OLAP store, idempotent by key, so replays after failure don't double-count.
+6. **Reconciliation:** a daily batch job recomputes from raw events in S3 and corrects any drift (the lambda safety net for billing).
+
+## 12. Flink vs. alternatives
+
+| Engine | Model | Strengths | Choose it when |
+|---|---|---|---|
+| **Apache Flink** | True streaming, event-at-a-time | Rich state, event time, exactly-once, low latency, SQL + CEP | Complex stateful pipelines at scale |
+| **Kafka Streams / ksqlDB** | Library inside your service, Kafka-only | No separate cluster; exactly-once with Kafka; state in local RocksDB + changelog topics | Kafka-centric processing embedded in microservices |
+| **Spark Structured Streaming** | Micro-batch (plus a continuous mode) | Unified batch + streaming, huge ecosystem | Teams already on Spark; latency of seconds is fine |
+| **Apache Beam / Google Dataflow** | Unified model; runners for Flink, Spark, Dataflow | Portability; fully managed on Dataflow | GCP; portability across engines |
+| **Streaming databases** (Materialize, RisingWave) | Incrementally maintained SQL views | SQL-first, Postgres-compatible serving | Materialised views with SQL and less operational work |
+
+## 13. Pitfalls
+
+- **Unbounded state** (joins or dedup without TTL), causing memory and disk blow-ups and slow checkpoints.
+- **Stuck watermarks** from idle partitions, so windows never fire.
+- **Key skew**: one hot key bottlenecks one subtask.
+- **Non-idempotent sinks**, so replays after failure double-count.
+- **Checkpoint timeouts** under back-pressure; try unaligned checkpoints, or fix the slow operator.
+- **Changing operator IDs or state schemas** carelessly, making savepoints incompatible.
+
+## 14. Talking about Flink in an interview
+
+- Say **why streaming**: "advertisers need per-minute counts within seconds."
+- Specify **event time, watermark tolerance, window type, and late-data handling**.
+- Specify **state and exactly-once**: "keyed state in RocksDB, checkpoints every 30 s to S3, idempotent upserts into the OLAP store."
+- Handle **skew** and **reconciliation**.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows a stream processor aggregates events from Kafka in windows |
+| Senior | Event time vs. processing time, watermarks, window types, checkpoints and exactly-once, idempotent sinks |
+| Staff+ | State sizing and TTL, skew strategies, kappa vs. lambda reconciliation, upgrade and rescale via savepoints, engine choice |
+
+<Quiz questions={[
+  { q: "Why use event time instead of processing time for per-minute click counts?", options: ["It's faster", "Results reflect when clicks actually happened, independent of delays and replays", "Processing time isn't supported", "It avoids state"], answer: 1, explanation: "Event time gives correct, reproducible windowed results even with late or replayed data." },
+  { q: "What does a watermark of 12:00:05 mean?", options: ["The job started at 12:00:05", "No more events with event time earlier than 12:00:05 are expected, so windows ending by then can fire", "Checkpoint taken at 12:00:05", "Kafka offset 1205"], answer: 1, explanation: "Watermarks track event-time progress and trigger windows." },
+  { q: "How does Flink achieve exactly-once state after a crash?", options: ["It never crashes", "It restores operator state and source offsets from the last consistent checkpoint and replays from there", "It deduplicates in the client", "It uses at-most-once delivery"], answer: 1, explanation: "Checkpoints snapshot offsets and state together; recovery rewinds both." },
+  { q: "Windows in a Flink job never fire even though data is flowing on most Kafka partitions. Likely cause?", options: ["Too much memory", "An idle partition is holding back the overall watermark", "RocksDB is full", "The sink is too fast"], answer: 1, explanation: "The watermark is the minimum across inputs; configure idleness detection." },
+  { q: "What keeps a Flink deduplication job's state from growing forever?", options: ["Bigger disks", "State TTL (e.g. keep seen click IDs for 1 hour)", "More parallelism", "Processing time"], answer: 1, explanation: "TTL expires per-key state that's no longer needed." },
+  { q: "When might Kafka Streams be a better choice than Flink?", options: ["Never", "Kafka-centric processing embedded in a microservice without running a separate cluster", "Batch analytics on S3", "Joining many non-Kafka sources"], answer: 1, explanation: "Kafka Streams is a library with state backed by Kafka changelog topics." }
+]} />
+
+## Related
+
+- [Scaling writes](/learn/hld/scaling-writes/) · [Kafka](/learn/hld/kafka/) · [Ad click aggregator](/learn/hld/ad-click-aggregator/) · [Top-K / trending](/learn/hld/top-k/) · [Time-series databases](/learn/hld/time-series-databases/)
+
+## Further reading
+
+- [Apache Flink documentation](https://nightlies.apache.org/flink/flink-docs-stable/): time, state, checkpointing
+- Akidau et al., *The Dataflow Model* (VLDB 2015), and Akidau, *Streaming 101 / 102*
+- Carbone et al., *Lightweight Asynchronous Snapshots for Distributed Dataflows* (2015)
+- Akidau, Chernyak & Lax, *Streaming Systems* (O'Reilly)

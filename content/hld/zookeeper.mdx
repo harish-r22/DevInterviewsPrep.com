@@ -1,0 +1,190 @@
+---
+title: Coordination (ZooKeeper / etcd)
+description: An architect-level guide to coordination services, covering the problems they solve, consistency guarantees, ZooKeeper and etcd data models, consensus and cluster sizing, recipes for leader election, locks with fencing, service discovery, configuration and membership, limits, pitfalls and alternatives.
+track: hld
+type: concept
+difficulty: hard
+tags: [zookeeper, etcd, consensus, leader-election, distributed-locks, raft, coordination]
+order: 48
+lastReviewed: 2026-11-29
+---
+
+<TLDR>
+- Coordination services (**ZooKeeper, etcd, Consul**) provide a **small, strongly consistent, highly available key-value store** with **watches** and **sessions/leases**. They're built on consensus (ZAB in ZooKeeper, Raft in etcd and Consul).
+- They solve **leader election, distributed locks (with fencing), service discovery, configuration, cluster membership and metadata**, the problems where **every node must agree**.
+- Run **3 or 5 nodes** (a majority must be reachable); writes cost a quorum round trip, so keep data **small** (MBs to a few GB) and write rates **modest**.
+- Use **ephemeral nodes / leases** to tie ownership to liveness, and **revisions / zxids** as **fencing tokens**.
+- They are **not general databases or message queues**. Kubernetes uses etcd for cluster state; Kafka replaced ZooKeeper with its built-in KRaft.
+</TLDR>
+
+## 1. The problems coordination services solve
+
+| Problem | Example | Why a database isn't enough |
+|---|---|---|
+| **Leader election** | Exactly one scheduler, one shard primary, one partition owner | Needs liveness detection and agreement during partitions |
+| **Distributed locks / leases** | Only one worker processes job X | Needs automatic release when the holder dies, plus fencing |
+| **Service discovery** | Which instances of `payments` are alive? | Needs ephemeral registration tied to liveness, and change notifications |
+| **Configuration** | Feature flags, routing tables, shard maps pushed to all nodes | Needs consistent reads and watches |
+| **Cluster membership** | Which nodes are in the cluster right now? | Same as above |
+| **Metadata** | Topic or partition assignment, schema versions | Small, critical, must be consistent |
+
+## 2. Guarantees
+
+- **Linearizable writes**, ordered through the leader with quorum replication.
+- **Reads:**
+  - **etcd:** linearizable reads by default (the leader confirms it's still leader via a read index); serializable (possibly stale, faster) reads optionally.
+  - **ZooKeeper:** reads are served locally by any server and can be **slightly stale**; call `sync()` before a read when you need the latest value. Each client sees a consistent, ordered view (its session's guarantees).
+- **Ordering:** every write gets a monotonically increasing ID (ZooKeeper **zxid**, etcd **revision**), which is useful for fencing and change detection.
+- **Availability:** the service works while a **majority** of nodes is up and connected; a minority partition can't serve writes (the CP choice; see [CAP](/learn/hld/cap-theorem/)).
+
+## 3. Data models
+
+### ZooKeeper: a tree of znodes
+
+```text
+/
+├── services/payments/
+│   ├── instance-0000000017   (ephemeral: 10.0.3.4:8080)
+│   └── instance-0000000018   (ephemeral: 10.0.3.9:8080)
+├── election/scheduler/
+│   ├── n_0000000041          (ephemeral sequential)
+│   └── n_0000000042
+└── config/feature-flags      (persistent, small JSON)
+```
+
+- **Persistent** znodes live until deleted; **ephemeral** znodes vanish when the creating client's **session** expires (missed heartbeats); **sequential** znodes get a monotonically increasing suffix.
+- **Watches:** one-shot notifications when a znode or its children change (re-register after each event).
+- Data per znode is small (limited to about 1 MB by default; typically far less).
+
+### etcd: a flat, versioned key space
+
+- Keys with values, a global **revision** number, and per-key create and modification revisions.
+- **Leases:** attach keys to a lease with a TTL; if the client stops renewing (dies), its keys are deleted, which is etcd's equivalent of ephemeral nodes.
+- **Watches:** streams of changes from any revision on a key or prefix (no missed events if you resume from your last revision, within the compaction window).
+- **Transactions:** `if (compare conditions) then (ops) else (ops)`: compare-and-swap on values, versions or revisions.
+- Storage is recommended to stay small (the default quota is 2 GB, and around 8 GB is the suggested maximum).
+
+## 4. Consensus and cluster sizing
+
+| Nodes | Majority | Tolerated failures | Notes |
+|---|---|---|---|
+| 1 | 1 | 0 | Dev only |
+| 3 | 2 | 1 | Common production size |
+| 5 | 3 | 2 | Higher resilience; slightly slower writes |
+| 7 | 4 | 3 | Rarely needed |
+
+- Use **odd** sizes; spread nodes across **availability zones** (3 nodes in 3 zones survive one zone failure).
+- **Write latency** = leader + quorum disk fsync + a network round trip, so put nodes on **fast disks** (fsync latency matters a lot for etcd) and keep them close together (cross-region quorums add tens of ms per write).
+- **Observers / learners** (non-voting members) can scale reads or extend to other regions without slowing quorum writes.
+
+## 5. Recipes
+
+### Leader election
+
+**ZooKeeper (ephemeral sequential):**
+1. Each candidate creates `/election/n_` as **ephemeral + sequential**.
+2. The candidate with the **lowest** sequence number is leader.
+3. Every other candidate **watches the node just before its own** (not the leader), which avoids a thundering herd when the leader dies.
+4. If the leader's session expires, its node disappears; the next candidate becomes leader.
+
+**etcd (lease + campaign):** candidates try a transaction "create `/election/leader` with my ID **if it doesn't exist**", attached to their lease. The winner keeps renewing the lease; others watch the key and retry when it's deleted. Client libraries provide `Campaign`, `Resign` and `Observe`.
+
+### Distributed lock with fencing
+
+```mermaid
+sequenceDiagram
+  participant W1 as Worker 1
+  participant C as etcd / ZooKeeper
+  participant S as Storage (checks token)
+  W1->>C: acquire lock (lease) → revision 1001
+  W1->>S: write with fencing token 1001 ✅
+  Note over W1: long GC pause → lease expires
+  participant W2 as Worker 2
+  W2->>C: acquire lock → revision 1007
+  W2->>S: write with token 1007 ✅
+  W1->>S: write with token 1001 ❌ rejected (older than 1007)
+```
+
+- Locks tied to sessions or leases release **automatically** when the holder dies.
+- A paused holder can still believe it holds the lock after expiry, so the protected resource must check a **fencing token** (the lock's revision or zxid) and reject older ones. See [dealing with contention](/learn/hld/dealing-with-contention/).
+
+### Service discovery
+
+- Each instance registers an **ephemeral** node or a **leased** key (`/services/payments/instance-17 → 10.0.3.4:8080`).
+- Clients (or a sidecar or load balancer) **watch** the prefix and update their instance lists.
+- A crashed instance's registration vanishes when its session or lease expires (seconds).
+
+### Configuration and feature flags
+
+- Store small configuration documents; services **watch** them and hot-reload.
+- Use **versioned** keys or transactions for safe updates; keep history for rollbacks.
+
+### Group membership and partition assignment
+
+- Members register ephemerally; a leader computes assignments (which node owns which shard or partition) and writes them; members watch their assignment. This is how many systems implemented shard ownership before built-in consensus became common.
+
+## 6. Who uses what
+
+| System | Coordination |
+|---|---|
+| **Kubernetes** | **etcd** stores all cluster state (objects, leases, leader election for controllers) |
+| **Kafka** | Historically ZooKeeper; now **KRaft** (built-in Raft quorum); ZooKeeper mode was removed in Kafka 4.0 |
+| **HBase, older Hadoop, Solr, ClickHouse (Keeper)** | ZooKeeper (or the compatible ClickHouse Keeper) |
+| **Consul** | Its own Raft-based store with service discovery, health checks and KV |
+| **Patroni (Postgres HA)** | etcd, Consul or ZooKeeper for leader election |
+| **CockroachDB, TiKV, YugabyteDB** | Embedded Raft per data range (no external coordinator) |
+
+The trend: systems **embed Raft** rather than depend on an external ZooKeeper, but etcd remains central to Kubernetes, and coordination services are still the go-to answer for app-level leader election and locks.
+
+## 7. Limits and pitfalls
+
+- **Not a database:** small values, small total size, modest write rates (thousands of writes per second, not hundreds of thousands). Don't store user data, large blobs or high-frequency counters.
+- **Not a queue:** using znodes or keys as a message queue creates write hotspots and huge watch fan-outs.
+- **Herd effects:** thousands of clients watching one key, all reacting at once. Use the "watch your predecessor" pattern and jittered retries.
+- **Session timeouts vs. GC pauses:** too short a timeout and GC pauses cause false failovers; too long and failover is slow. Tune deliberately, and always fence.
+- **Cross-region quorums:** slow writes. Prefer a regional cluster plus asynchronous propagation, or learners.
+- **etcd specifics:** run compaction and defragmentation; watch database size against the quota (exceeding it puts etcd into a read-only alarm state); keep fsync latency low.
+- **Operating it is real work:** backups (snapshots), upgrades, monitoring of leader changes, latency and disk.
+
+## 8. Alternatives
+
+| Alternative | Choose it when |
+|---|---|
+| **Consul** | Service discovery + health checking + KV in one, with multi-datacenter awareness |
+| **Embedded Raft libraries** (etcd/raft, HashiCorp Raft) | Building your own replicated system |
+| **Database-based leases** | You already have a strongly consistent DB: `UPDATE leases SET owner = me, expires = now() + 30s WHERE name = 'scheduler' AND (expires < now() OR owner = me)` (with fencing via a version column) |
+| **Cloud-managed primitives** | DynamoDB conditional writes (lock-client libraries), cloud coordination or config services |
+| **Kubernetes Lease objects** | Workloads already on Kubernetes (backed by etcd) |
+
+## 9. Talking about coordination in an interview
+
+- Use it for **leader election** ("one active scheduler; standby replicas campaign via etcd leases"), **shard or partition ownership**, **service discovery**, and **config**.
+- Say **3 or 5 nodes across zones**, and that it's **CP**: unavailable without a majority.
+- For locks, **always add fencing tokens** checked by the resource.
+- Don't put high-volume data or queues in it.
+
+| Level | Expectation |
+|---|---|
+| Mid-level | Knows ZooKeeper/etcd handle leader election and config |
+| Senior | Ephemeral nodes/leases, watches, the leader-election recipe, quorum sizing, fencing |
+| Staff+ | Consistency nuances (ZooKeeper stale reads vs. etcd linearizable), herd avoidance, session timeout tuning, embedded Raft vs. external coordinator, operational limits |
+
+<Quiz questions={[
+  { q: "Why use ephemeral znodes (or leased keys) for service registration?", options: ["They're faster to write", "They disappear automatically when the instance's session or lease expires, so dead instances deregister themselves", "They're encrypted", "They're stored in memory only"], answer: 1, explanation: "Registration is tied to liveness, with no manual cleanup." },
+  { q: "In the ZooKeeper leader-election recipe, why does each candidate watch the node just before its own instead of the leader's?", options: ["To save memory", "To avoid a thundering herd: only one candidate is notified when a node disappears", "ZooKeeper forbids watching the leader", "To make the election faster"], answer: 1, explanation: "Watching the predecessor means one notification per change, not thousands." },
+  { q: "How many node failures can a 5-node etcd cluster tolerate while still accepting writes?", options: ["1", "2", "3", "4"], answer: 1, explanation: "A majority (3) must remain, so 2 can fail." },
+  { q: "A lock holder pauses past its lease, another worker gets the lock, then the first resumes and writes. What prevents corruption?", options: ["Longer leases", "Fencing tokens (the lock's revision/zxid) checked by the storage, which rejects older tokens", "Retrying the write", "Using ZooKeeper instead of etcd"], answer: 1, explanation: "Only storage-side fencing makes lease-based locks safe against pauses." },
+  { q: "Which is an inappropriate use of etcd?", options: ["Leader election for a scheduler", "Storing a shard map", "A high-volume queue of user notifications", "Feature flags"], answer: 2, explanation: "Coordination stores are for small, critical, low-write-rate data." },
+  { q: "By default, can a ZooKeeper read return slightly stale data?", options: ["No, reads are always linearizable", "Yes: reads are served locally by any server; call sync() first for the latest value", "Only on the leader", "Only for ephemeral nodes"], answer: 1, explanation: "ZooKeeper trades read freshness for read scalability; etcd defaults to linearizable reads." }
+]} />
+
+## Related
+
+- [CAP theorem & consistency](/learn/hld/cap-theorem/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Sharding](/learn/hld/sharding/) · [Distributed job scheduler](/learn/hld/job-scheduler/)
+
+## Further reading
+
+- Hunt et al., *ZooKeeper: Wait-free coordination for Internet-scale systems* (USENIX ATC 2010)
+- Ongaro & Ousterhout, [*In Search of an Understandable Consensus Algorithm (Raft)*](https://raft.github.io/raft.pdf)
+- [etcd documentation](https://etcd.io/docs/) and [ZooKeeper recipes](https://zookeeper.apache.org/doc/current/recipes.html)
+- Burrows, *The Chubby lock service for loosely-coupled distributed systems* (OSDI 2006)
