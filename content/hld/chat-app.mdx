@@ -1,0 +1,258 @@
+---
+title: Design a Chat App (WhatsApp)
+description: Design a real-time messaging app with 1:1 and group chats, covering persistent connections, message routing across gateways, delivery guarantees and ordering, offline delivery and push, multi-device sync, receipts, group fan-out, storage, end-to-end encryption and scaling the connection tier.
+track: hld
+type: problem
+difficulty: hard
+tags: [chat, websockets, real-time, messaging, cassandra, pub-sub]
+order: 103
+prompt: |
+  Design a messaging app like WhatsApp or Messenger. Users can send text and media messages in 1:1 chats and group chats (up to about 1,000 members), see messages arrive in real time, receive messages sent while they were offline, and use the app on several devices. Assume 500 million daily active users.
+lastReviewed: 2026-12-04
+---
+
+<TLDR>
+- Clients hold a **persistent WebSocket** to a fleet of **stateful gateways**; all business logic sits in **stateless chat services** behind them.
+- **Persist first, then push.** Each message gets a **per-conversation sequence number**, is written durably (Cassandra, partitioned by conversation + time bucket), then routed to recipients' gateways via a **session registry + pub/sub**.
+- Delivery is **at least once** with **client message IDs for dedupe**; clients **ack** and **resync from their last sequence number** after reconnecting. Order is guaranteed **per conversation**.
+- Offline recipients get a **push notification** (APNs/FCM) and fetch from the server when they reconnect. Each **device** is a delivery target, which is how multi-device works.
+- Groups are **stored once and fanned out per member device**; **receipts, typing and presence** are lightweight, rate-limited, often ephemeral signals.
+</TLDR>
+
+Chat is the canonical real-time problem. Interviewers look for a clean connection architecture, a convincing story for **not losing or duplicating messages**, and sensible handling of offline users, groups and multiple devices.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Send and receive **text messages** in **1:1** and **group** chats (up to ~1,000 members), in real time.
+2. **Offline delivery:** messages sent while a user is offline arrive when they come back, with a push notification.
+3. **Delivery and read receipts** (sent ✓, delivered ✓✓, read).
+4. **Multi-device:** the same account on a phone and a laptop sees the same conversations.
+5. **Media messages** (images, video, documents).
+
+**Out of scope**
+- Voice and video calls, stories/status, payments, message search, bots.
+- (End-to-end encryption is discussed as a deep dive.)
+
+## 2. Non-functional requirements
+
+- **Low latency:** a message reaches an online recipient within about 500 ms at p99.
+- **Reliability:** an acknowledged message is **never lost**; duplicates are invisible to users.
+- **Ordering:** messages within a conversation appear in the **same order for every participant**.
+- **Scale:** 500M DAU, very large numbers of concurrent connections, spiky traffic (New Year's Eve).
+- **Availability:** messaging keeps working through server failures and deploys.
+- **Privacy:** messages are encrypted in transit; ideally end to end.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Messages | 500M DAU × 40 messages/day ÷ 86,400 | **~230k/s** (peak ~700k–1M/s) |
+| Deliveries | ~2 devices per recipient; groups fan out | **~1–3M socket writes/s** at peak |
+| Concurrent connections | ~30% of DAU online at peak × ~1.5 devices | **~200M connections** |
+| Gateway fleet | ~500k connections per gateway with headroom | **~400–500 gateways** |
+| Storage (text) | 20B messages/day × ~200 B | ~4 TB/day ≈ **1.5 PB/year** (if history is kept server-side) |
+| Media | e.g. 10% of messages with ~200 KB average | ~400 TB/day → object storage + CDN |
+
+**Takeaways:** the connection tier and the per-message write path dominate; text storage is large but straightforward in a wide-column store; media goes to object storage.
+
+## 4. Core entities and API
+
+**Entities**
+- `User`, `Device` (each with its own connection and delivery state)
+- `Conversation` (type: direct / group), `Membership` (conversation_id, user_id, role, joined_at)
+- `Message` (conversation_id, **seq**, message_id, sender_id, client_message_id, type, body or media_ref, created_at)
+- `DeviceCursor` (device_id, conversation_id, last_delivered_seq, last_read_seq)
+
+**Real-time protocol (over WebSocket):**
+
+```text
+client → server  SEND     { clientMsgId, conversationId, body | mediaRef }
+server → client  ACK      { clientMsgId, messageId, seq, ts }               (persisted)
+server → client  MESSAGE  { conversationId, messageId, seq, senderId, body, ts }
+client → server  DELIVERED{ conversationId, upToSeq }
+client → server  READ     { conversationId, upToSeq }
+server → client  RECEIPT  { conversationId, userId, type, upToSeq }
+client ↔ server  PING / PONG (heartbeat), TYPING (ephemeral)
+```
+
+**REST endpoints:**
+
+```http
+GET  /v1/conversations?cursor=…                            → list with last message + unread counts
+GET  /v1/conversations/{id}/messages?beforeSeq=…&limit=50  → history (scroll back)
+GET  /v1/sync?since={deviceSyncToken}                      → everything missed while offline
+POST /v1/conversations                 { type: "group", memberIds: [...] }
+POST /v1/media/uploads                 → pre-signed upload URL + mediaId
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  A[Alice's phone] -- WebSocket --> LB[L4 load balancer]
+  B[Bob's laptop] -- WebSocket --> LB
+  LB --> G1[Gateway 1]
+  LB --> G2[Gateway 2]
+  G1 --> CS[Chat service<br/>stateless]
+  CS --> MS[(Message store<br/>Cassandra)]
+  CS --> CONV[(Conversations &<br/>memberships)]
+  CS --> REG[(Session registry<br/>Redis: user → devices → gateway)]
+  CS -- route --> PS[[Pub/sub / gateway RPC]]
+  PS --> G2
+  CS -- offline device --> PN[Push service<br/>APNs / FCM]
+  A -- media --> S3[(Object storage)] --> CDN[CDN]
+```
+
+### Sending a message (happy path)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (device)
+  participant G1 as Gateway 1
+  participant CS as Chat service
+  participant DB as Message store
+  participant R as Registry
+  participant G2 as Gateway 2
+  participant B as Bob (device)
+  A->>G1: SEND {clientMsgId, convId, body}
+  G1->>CS: send(...)
+  CS->>CS: dedupe clientMsgId, assign seq
+  CS->>DB: write message (durable)
+  CS-->>G1: ACK {messageId, seq}
+  G1-->>A: ACK (single tick)
+  CS->>R: lookup Bob's devices → gateway 2
+  CS->>G2: deliver
+  G2->>B: MESSAGE {seq, ...}
+  B->>G2: DELIVERED {upToSeq}
+  G2->>CS: receipt → route to Alice (double tick)
+```
+
+1. **Gateways** authenticate the connection (token on connect), register `device → gateway` in the **session registry**, and forward frames to the chat service.
+2. The **chat service** checks membership, **deduplicates** by `clientMsgId`, assigns the next **sequence number** for the conversation, and **persists** the message.
+3. Only after the write is durable does Alice get an **ACK**, so an acknowledged message is never lost.
+4. The service looks up every recipient **device** in the registry and routes the message to the gateways holding them. Devices that aren't connected get a **push notification**.
+5. Recipients **ack delivery**, which produces receipts routed back to the sender.
+
+## 6. Deep dives
+
+### Deep dive 1: Delivery guarantees, ordering and deduplication
+
+**No loss:** persist before acknowledging. Real-time delivery is an optimisation; the message store is the source of truth.
+
+**No duplicates (as seen by users):**
+- The client generates a `clientMsgId` (UUID) and **retries** sends with the same ID until it gets an ACK.
+- The server stores `(conversation_id, client_msg_id)` and returns the original ACK on a retry instead of creating a second message.
+- Recipients dedupe by `messageId` (delivery is at least once).
+
+**Ordering:** each conversation has a monotonically increasing **sequence number**. Options for assigning it:
+
+| Option | How | Trade-off |
+|---|---|---|
+| **Single writer per conversation** ✅ | Route all sends for a conversation to one owner (Kafka partition keyed by conversation ID, or consistent hashing of conversations to chat-service instances), which increments in memory and persists | Simple and fast; owner failover must recover the last seq from the store |
+| Atomic counter | Redis `INCR seq:{conv}` | Extra hop; Redis failover can repeat or skip numbers, so persist and validate |
+| Database conditional insert | Insert with `seq = last + 1` only if absent (LWT) | Strong, but slower for busy groups |
+
+Clients render by `seq`. If a client receives seq 45 after 42, it **detects the gap** and fetches 43–44 via sync.
+
+**Resync after reconnect:** each device keeps `last_seq` per conversation (or a single device-level sync token). On reconnect: `GET /v1/sync?since=…` returns all new messages, receipts and membership changes, then live delivery resumes.
+
+### Deep dive 2: Routing across hundreds of gateways
+
+| Approach | How | When |
+|---|---|---|
+| **Session registry + direct RPC** | `device_id → gateway_id` in Redis (TTL, refreshed by heartbeats); the chat service calls the owning gateway | Precise, efficient for 1:1 and small groups |
+| **Pub/sub per user** | Gateways subscribe to `user:{id}` channels for connected users; services publish | Decoupled; the broker handles many channels and churn |
+| **Partitioned log** | Messages to a Kafka topic partitioned by user hash; each gateway consumes its partitions | Durable, but forces users onto partition-aligned gateways |
+
+A common production shape: **registry for lookup + direct delivery**, with a **message queue per gateway** to buffer bursts. If delivery to a gateway fails (it just died), the device is treated as offline; it will resync on reconnect.
+
+**Multi-device:** a user has several devices, each with its own registry entry, connection and cursor. Messages are delivered to **every** device of each recipient (and to the sender's **other** devices).
+
+### Deep dive 3: Offline users and push notifications
+
+- If a recipient device has no live connection, send a **push notification** via APNs/FCM (a "new message from Alice" or a silent "please sync" push).
+- The message waits **in the store**. When the app opens, it reconnects and syncs everything since its cursor.
+- **Collapse notifications** for bursts (one notification per conversation, with a count) and respect mute settings.
+- Push delivery is best effort: correctness never depends on it.
+
+### Deep dive 4: Group chats
+
+- **Store once** per conversation (not once per member).
+- **Fan out per member device:** look up members (cached), find each device's gateway, and deliver. For a 1,000-member group, a single message means ~1,500–2,000 device deliveries.
+- **Batch per gateway:** group recipients by gateway and send one RPC per gateway with the list of local devices, which cuts internal traffic by orders of magnitude.
+- **Busy groups** have hot partitions: bucket the message partition by time (`(conversation_id, day)`), and keep a single-writer owner for sequence assignment.
+- **Membership changes** are themselves messages in the conversation (`Alice added Bob`), so all devices agree on who was a member at each seq; new members only see messages after they joined.
+
+### Deep dive 5: Receipts, typing and presence
+
+- **Delivered and read receipts** are tiny messages: a device sends "read up to seq N" (cumulative, so one receipt covers many messages). The server stores the cursor and routes a receipt to the sender's devices.
+- **Groups:** aggregate per message ("read by 37"), computed lazily from members' cursors when the sender opens message info. Don't broadcast every member's read event to every member.
+- **Typing indicators:** ephemeral, never stored, rate-limited (at most one every few seconds), and dropped if the recipient is offline.
+- **Presence / last seen:** heartbeat-driven TTL keys, pushed only to users currently viewing that contact. See [real-time updates](/learn/hld/real-time-updates/).
+
+### Deep dive 6: Storage
+
+```sql
+CREATE TABLE messages (
+  conversation_id  bigint,
+  bucket           int,          -- e.g. day or week, bounds partition size
+  seq              bigint,
+  message_id       timeuuid,
+  sender_id        bigint,
+  client_msg_id    uuid,
+  type             text,
+  body             blob,         -- ciphertext if end-to-end encrypted
+  media_ref        text,
+  PRIMARY KEY ((conversation_id, bucket), seq)
+) WITH CLUSTERING ORDER BY (seq DESC);
+```
+
+- **Cassandra / ScyllaDB** fit perfectly: write-heavy, queries are "latest N messages in a conversation" (a single-partition read), with linear scale. See [Cassandra](/learn/hld/cassandra/).
+- A separate **`conversations_by_user`** table (user_id → conversation, last activity, unread count) powers the inbox list.
+- **Retention policy is a product decision:** WhatsApp-style systems historically kept messages on the server only until delivered (the phone is the archive); Messenger-style systems keep history server-side for multi-device and search. Multi-device sync pushes towards server-side history (often encrypted).
+- **Media:** uploaded directly to object storage (pre-signed URL); the message carries a reference plus thumbnail; downloads via CDN with signed URLs.
+
+### Deep dive 7: End-to-end encryption
+
+- With E2E encryption (the Signal protocol is the common choice), clients encrypt for each recipient **device**; the server stores and relays **ciphertext only**.
+- **Key distribution:** each device publishes identity and pre-keys to a key server; senders fetch them to set up sessions.
+- **Groups:** "sender keys" let a sender encrypt once per message for the group, after distributing their sender key to each member device pairwise.
+- **Consequences for the design:** the server can't search, preview, or moderate message content; multi-device requires per-device keys (or encrypted history transfer); backups must be encrypted client-side.
+
+### Deep dive 8: Operating the connection tier
+
+- **Deploys:** drain gateways gradually; clients reconnect elsewhere with **jittered backoff**, then resync.
+- **Reconnect storms** after an outage: admission control on gateways; cheap, cursor-based sync endpoints.
+- **Heartbeats** every 20–30 s (shorter than NAT and load-balancer idle timeouts) to detect dead connections and keep registry TTLs fresh.
+- **Multi-region:** users connect to the nearest region; each user has a **home region** for their data; cross-region messages travel over inter-region links to the recipient's region.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | WebSockets + gateways; message store; routing via pub/sub or registry; offline via push |
+| Senior | Persist-then-push, acks, client message IDs, per-conversation sequence numbers, resync with cursors, group fan-out per gateway, Cassandra schema with buckets |
+| Staff | Multi-device design, E2E encryption implications, receipts aggregation, connection-tier operations (drains, storms), multi-region, retention trade-offs |
+
+## Common mistakes
+
+- Pushing to the recipient **before** the message is durably stored.
+- No idempotency, so client retries create duplicate messages.
+- Global ordering, or ordering by client timestamps (clocks differ).
+- Storing a copy of each group message per member.
+- Broadcasting every read receipt and typing event to every group member.
+- Forgetting that a user has several devices.
+
+<Quiz questions={[
+  { q: "When should the server acknowledge a sent message to the sender?", options: ["Immediately on receipt", "After the message is durably stored", "After the recipient reads it", "After the push notification is sent"], answer: 1, explanation: "Acknowledging only after persistence guarantees an acked message is never lost." },
+  { q: "A client's send times out and it retries. How do you avoid a duplicate message?", options: ["Ignore retries", "The client reuses its clientMsgId; the server returns the original ack for a known ID", "Use UDP", "Delete duplicates nightly"], answer: 1, explanation: "Client-generated idempotency keys make sends safe to retry." },
+  { q: "How do all participants see messages in the same order?", options: ["Sort by client timestamps", "Assign a per-conversation sequence number on the server (single writer per conversation)", "Use a global counter for all chats", "Sort by message length"], answer: 1, explanation: "Server-assigned per-conversation sequences give one agreed order without global coordination." },
+  { q: "A device was offline for 2 hours. How does it catch up?", options: ["Messages are lost", "It reconnects and calls sync with its last sequence/sync token; the server returns everything since", "The server resends via push notifications only", "It downloads the whole history"], answer: 1, explanation: "The store is the source of truth; cursors make catch-up efficient." },
+  { q: "Efficient delivery of a message to a 1,000-member group?", options: ["Store 1,000 copies", "Store once; group member devices by gateway and send one batch per gateway", "Broadcast to all gateways", "Email members"], answer: 1, explanation: "Store once, fan out per gateway with batched device lists." },
+  { q: "What's a consequence of end-to-end encryption for the server design?", options: ["Faster search", "The server stores only ciphertext, so it can't search, preview or moderate content, and must manage per-device keys", "No need for a message store", "Group chats become impossible"], answer: 1, explanation: "E2E encryption removes server-side access to content." }
+]} />
+
+## Related
+
+- [Real-time updates](/learn/hld/real-time-updates/) · [Cassandra](/learn/hld/cassandra/) · [Networking essentials](/learn/hld/networking-essentials/) · [Handling large files](/learn/hld/handling-large-blobs/) · [Consistent hashing](/learn/hld/consistent-hashing/)

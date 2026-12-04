@@ -1,0 +1,232 @@
+---
+title: Design a Ticket Booking System (Ticketmaster)
+description: Design an event ticketing platform, covering browsing and search, real-time seat maps, seat holds with expiry, preventing double booking, payments, virtual waiting rooms for on-sale surges, hot-event scaling, bots and fairness, and reconciliation.
+track: hld
+type: problem
+difficulty: hard
+tags: [booking, contention, waiting-room, redis, postgres, payments]
+order: 104
+prompt: |
+  Design an online ticketing platform like Ticketmaster. Users can browse and search events, view a seat map, select specific seats, hold them for a few minutes while paying, and complete the purchase. Popular events go on sale at a fixed time, and millions of users may try to buy tickets for the same event within minutes.
+lastReviewed: 2026-12-04
+---
+
+<TLDR>
+- Two very different workloads: **browsing** (read-heavy, cacheable, eventually consistent) and **booking** (write-contended, must be **strongly consistent**: never sell a seat twice).
+- Prevent double booking at the **source of truth**: seat rows with **conditional updates** (`available → held → sold`) and a **unique constraint** on bookings; holds **expire** after ~10 minutes.
+- Payments use **authorise → confirm the hold → capture**, with idempotency keys and webhook handling; failures release the seats.
+- For on-sales, a **virtual waiting room** admits users at a rate the booking path can handle, protecting everything downstream and improving fairness.
+- **Seat maps** are served from cached snapshots plus real-time deltas (SSE); **bots** are fought with rate limits, purchase caps and verified-fan schemes.
+</TLDR>
+
+Ticketing is the go-to question for **contention**: thousands of people competing for the same seats in the same second. Strong answers separate the read path from the write path, and get the booking correctness exactly right.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Browse and search** events by name, performer, city and date.
+2. View an event's **seat map** with availability.
+3. **Select and hold** specific seats for a limited time (e.g. 10 minutes).
+4. **Purchase** held seats with payment, receiving tickets.
+
+**Out of scope**
+- Resale marketplace, dynamic pricing, refunds and exchanges, venue management tools.
+
+## 2. Non-functional requirements
+
+- **Correctness:** a seat can **never** be sold to two people (strong consistency for holds and purchases).
+- **Browsing:** highly available, under ~200 ms, eventually consistent (seconds-stale availability is fine on listing pages).
+- **On-sale surges:** handle **1M+ users** arriving for one event at the same minute without collapsing.
+- **Fairness:** first come, first served as far as practical; resistant to bots and scalpers.
+- **Scale:** ~100M monthly users; tens of thousands of events; venues up to ~80,000 seats.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Browse traffic | 10M DAU × 20 page views ÷ 86,400 | **~2.3k/s** average; ~10–50k/s at peaks |
+| Hot on-sale arrivals | 1M users within ~5 minutes | **~3k–10k new users/s**, each refreshing |
+| Purchase capacity needed | 60,000 seats sold over ~10–20 minutes | Only **~50–100 bookings/s**: the bottleneck is **contention**, not throughput |
+| Seat inventory rows | 80,000 seats per event × active events | Small: fits easily in one relational database |
+| Seat map reads | 1M users polling every few seconds | **~300k reads/s** → must be cached / pushed, never from the DB |
+
+**Takeaway:** the database can easily handle the **successful** bookings. The danger is **millions of attempts** hammering the same rows and the seat-map reads. Hence: shield the booking path (waiting room) and serve availability from caches.
+
+## 4. Core entities and API
+
+**Entities**
+- `Event` (id, venue_id, performer, starts_at, on_sale_at, status)
+- `Venue`, `Section`, `Seat` layout (static)
+- `EventSeat` (event_id, seat_id, status: available / held / sold, hold_id, held_until, version)
+- `Hold` (id, user_id, event_id, seat_ids, expires_at, status)
+- `Order` / `Ticket` (id, user_id, event_id, seat_id, payment_id, status)
+
+```http
+GET  /v1/events?query=…&city=…&date=…&cursor=…                → search results
+GET  /v1/events/{eventId}                                      → event details (cached)
+GET  /v1/events/{eventId}/seat-map                             → availability snapshot + version
+GET  /v1/events/{eventId}/seat-map/stream                      → SSE deltas
+POST /v1/holds              Idempotency-Key: …   { eventId, seatIds: [...] }   → 201 { holdId, expiresAt } | 409 seats taken
+POST /v1/holds/{holdId}/checkout                 { paymentMethodId }           → 202 { orderId, status: "pending" }
+GET  /v1/orders/{orderId}                                       → status, tickets
+DELETE /v1/holds/{holdId}                                       → release early
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[Users] --> CDN[CDN<br/>static + cached event pages]
+  CDN --> WR[Virtual waiting room<br/>for on-sale events]
+  WR --> GW[API gateway<br/>auth, rate limits]
+  GW --> EV[Event service] --> EDB[(Events DB<br/>Postgres)]
+  EV --> EC[(Redis cache)]
+  GW --> SRCH[Search service] --> ES[(Elasticsearch)]
+  EDB -- CDC --> ES
+  GW --> BK[Booking service] --> BDB[(Booking DB<br/>Postgres: event_seats,<br/>holds, orders)]
+  BK --> PAY[Payment provider]
+  PAY -- webhooks --> BK
+  BDB -- CDC / events --> SM[Seat-map service<br/>snapshots + SSE] --> U
+```
+
+- **Browse/search path:** CDN-cached pages; event details from Postgres via Redis; search via Elasticsearch fed by CDC. All eventually consistent and massively cacheable.
+- **Booking path:** a booking service over a **Postgres** database holding seat inventory, holds and orders: the **single source of truth** for who owns each seat.
+- **Seat maps:** a separate service serving cached availability snapshots and streaming changes, so map traffic never touches the booking database.
+- **Payments:** an external provider (authorise/capture, webhooks).
+
+## 6. Deep dives
+
+### Deep dive 1: Never selling a seat twice
+
+The race: two users see seat A12 as available and both try to buy it.
+
+**Option A: conditional update on the seat row** ✅
+
+```sql
+-- Place a hold on several seats atomically (all or nothing)
+BEGIN;
+UPDATE event_seats
+SET status = 'held', hold_id = :hold, held_until = now() + interval '10 minutes', version = version + 1
+WHERE event_id = :e
+  AND seat_id = ANY(:seats)
+  AND (status = 'available' OR (status = 'held' AND held_until < now()));
+-- if rows_updated != number of seats → ROLLBACK and return 409 (some seat was taken)
+COMMIT;
+```
+
+- Atomic in the database; expired holds are treated as available in the same condition, so no sweeper is required for correctness.
+- Lock seats in a **consistent order** (sort seat IDs) to avoid deadlocks when two users request overlapping seats.
+
+**Option B: Redis holds with TTL** (`SET hold:{event}:{seat} {user} NX EX 600`): fast and self-expiring, good as a **front-line** filter in huge on-sales, but **the database remains authoritative** at confirmation (Redis failover can lose keys).
+
+**Option C: distributed locks:** unnecessary here, because there's a row to update conditionally.
+
+**Belt and braces:** `UNIQUE (event_id, seat_id)` on the `tickets` table ensures that even a buggy code path can't create two tickets for one seat.
+
+### Deep dive 2: Holds, payment and expiry
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant B as Booking service
+  participant DB as Booking DB
+  participant P as Payment provider
+  U->>B: POST /holds (seats)
+  B->>DB: conditional update → held until T+10m
+  B-->>U: holdId, expiresAt
+  U->>B: checkout (paymentMethod)
+  B->>P: authorize (idempotency key = holdId)
+  P-->>B: authorized
+  B->>DB: UPDATE seats to sold WHERE hold is mine and not expired
+  alt hold still valid
+    B->>DB: insert tickets + order (same transaction)
+    B->>P: capture
+    B-->>U: confirmed
+  else hold expired / seats lost
+    B->>P: void authorization
+    B-->>U: sorry, seats released
+  end
+```
+
+- **Authorise first, capture after confirming the hold**, so you never charge for seats you can't deliver.
+- **Idempotency keys** on every provider call (derived from the hold/order ID); webhooks are processed idempotently.
+- **Unknown outcomes** (timeouts) → retry with the same key or query status; a periodic **reconciliation** job compares orders with provider records.
+- Orchestrate the steps as a small **saga** (or a durable workflow; see [workflow engines](/learn/hld/workflow-engines/)) so a crash mid-checkout resumes or compensates.
+- Show a **countdown timer** in the UI; optionally allow one short extension.
+
+### Deep dive 3: Surviving the on-sale surge (virtual waiting room)
+
+Without protection, 1M users refreshing at 10:00:00 overwhelm the gateway, the seat-map service and the booking database, and the fastest bots win.
+
+```mermaid
+flowchart LR
+  U[1M users] --> Q[Waiting room<br/>edge-served page + queue]
+  Q -- position + ETA --> U
+  Q -- admit N users/min<br/>signed admission token --> APP[Purchase flow]
+  APP --> BK[Booking service]
+  BK -- sold-out / inventory signal --> Q
+```
+
+- Before the sale, users land on a **static, CDN-served waiting page** and join a queue (randomised order for everyone who arrived before the start, then first come first served).
+- The queue **admits users at a controlled rate** (sized to the booking path's capacity and remaining inventory) by issuing **signed, short-lived admission tokens**. The gateway rejects booking requests without a valid token.
+- Users see their **position and ETA** (polling a lightweight endpoint, or SSE).
+- When inventory runs out, the queue tells everyone still waiting immediately.
+- Implementation: a Redis sorted set (score = arrival order) per event, or a managed waiting-room product; queue state is small.
+
+### Deep dive 4: Real-time seat maps without melting the database
+
+- The seat-map service keeps an **in-memory or Redis snapshot** of availability per event (a compact bitmap or status array per section), plus a **version number**.
+- Booking changes flow out via CDC or events → the seat-map service updates the snapshot and pushes **deltas** (`{version, changes: [A12: held, A13: held]}`) over **SSE** to subscribed clients.
+- Clients load the snapshot (cacheable for a second or two at the CDN), then apply deltas; on a version gap they refetch the snapshot.
+- Availability on the map is **advisory**; the hold request is the real check (it may still return 409).
+- For huge events, offer **"best available"** selection (the server picks seats in a section), which removes the race of many users clicking the same seat.
+
+### Deep dive 5: Hot events and booking-path scaling
+
+- The successful-booking rate is low (tens to hundreds per second), but **failed attempts** can be large. The waiting room bounds them.
+- **Partition the problem by section:** holds touch rows of one event; contention concentrates on popular sections. Short transactions and row-level locking keep throughput high.
+- **General admission** (no specific seats): a counter per tier with an atomic decrement (`UPDATE … SET remaining = remaining - :n WHERE remaining >= :n`), or a Redis counter with database confirmation. Split the counter into several buckets for very hot tiers.
+- Keep the booking database **separate** from the browse database, so on-sale writes can't slow browsing (and vice versa).
+
+### Deep dive 6: Bots, fairness and abuse
+
+- **Rate limits** per user, device and IP; CAPTCHA or proof-of-work challenges in the waiting room.
+- **Verified fan / pre-registration** programmes: invite codes distributed before the sale.
+- **Purchase limits** per account and per payment instrument (enforced in the booking transaction).
+- **Non-transferable or delayed-transfer tickets** to reduce scalping value.
+- Device fingerprinting and behavioural signals (handled by a fraud service).
+
+### Deep dive 7: Browse and search at scale
+
+- Event pages and listings are **CDN-cached** (short TTLs, purged on changes), with event details in Redis.
+- **Search** in Elasticsearch: text, location (geo distance), date ranges, facets (genre, price). Fed from Postgres via **CDC**.
+- Listing-page availability ("few tickets left") is approximate, from the seat-map snapshots.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Separate read and booking paths; transactions or conditional updates to avoid double booking; holds with expiry |
+| Senior | Exact hold SQL with expiry, lock ordering, unique constraints; authorise-then-capture with idempotency; seat-map caching with deltas; waiting room concept |
+| Staff | End-to-end surge architecture (admission tokens, inventory-aware admission), saga and reconciliation, bots and fairness strategy, capacity reasoning on attempts vs. successes |
+
+## Common mistakes
+
+- Check-then-insert in application code (two buyers both "see" the seat available).
+- Holding database locks during payment.
+- Serving seat maps from the booking database under surge load.
+- Using Redis as the only source of truth for sold seats.
+- Charging the card before confirming the seats.
+- Assuming the bottleneck is successful-booking throughput, rather than attempts and seat-map reads.
+
+<Quiz questions={[
+  { q: "What guarantees a seat can't be held by two users at once?", options: ["Checking availability, then inserting", "A conditional UPDATE that only succeeds if the seat is available (or its hold expired), all-or-nothing in a transaction", "A cache TTL", "Showing the seat map faster"], answer: 1, explanation: "The condition and the state change happen atomically in the source of truth." },
+  { q: "Why authorise payment, then confirm the hold, then capture?", options: ["It's faster", "So you never charge for seats you can't deliver; if the hold expired, you void the authorisation", "Providers require capture first", "To avoid webhooks"], answer: 1, explanation: "Capture only after the seats are definitely sold." },
+  { q: "During an on-sale, 1M users arrive for 60,000 seats. What protects the booking database most?", options: ["Bigger database", "A virtual waiting room that admits users at a controlled rate with signed tokens", "More read replicas", "Longer holds"], answer: 1, explanation: "Admission control converts a stampede into a stream the booking path can handle." },
+  { q: "How should seat maps be served to a million viewers?", options: ["Query the booking DB per request", "Cached snapshots plus real-time deltas (SSE), with the hold request as the real check", "Email updates", "Reload the page every second from the DB"], answer: 1, explanation: "Seat-map traffic must never hit the source-of-truth database directly." },
+  { q: "Why sort seat IDs before locking several seats in one hold?", options: ["For display", "To lock rows in a consistent order and avoid deadlocks between overlapping requests", "Postgres requires sorted IDs", "To speed up the CDN"], answer: 1, explanation: "Consistent lock ordering prevents circular waits." }
+]} />
+
+## Related
+
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Real-time updates](/learn/hld/real-time-updates/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [PostgreSQL](/learn/hld/postgresql/) · [Elasticsearch](/learn/hld/elasticsearch/)
