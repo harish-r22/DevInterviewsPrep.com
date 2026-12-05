@@ -1,0 +1,230 @@
+---
+title: Design a Ride-Sharing Service (Uber)
+description: Design a ride-hailing platform, covering high-frequency driver location ingestion, geospatial indexing, matching and dispatch, guaranteeing one driver per ride, the ride state machine as a durable workflow, real-time tracking, ETAs, surge pricing, geo-sharding and failure handling.
+track: hld
+type: problem
+difficulty: hard
+tags: [geospatial, real-time, matching, location, contention, workflows]
+order: 106
+prompt: |
+  Design a ride-hailing service like Uber or Lyft. Riders enter a pickup and destination, see a fare estimate, and request a ride; the system matches them with a nearby available driver who can accept or decline. Riders see the driver approaching on a map in real time, and the trip proceeds until drop-off. Assume about 20 million rides per day and up to 2 million drivers online at peak.
+lastReviewed: 2026-12-05
+---
+
+<TLDR>
+- Two very different workloads: **driver location updates** (hundreds of thousands per second, latest-value only) and **ride transactions** (low volume, must be **strongly consistent**).
+- Keep **only each driver's latest position** in an **in-memory geo index sharded by city** (Redis GEO or H3 cells); stream full trails asynchronously for analytics.
+- **Matching** finds candidate drivers by **ETA (road travel time), not straight-line distance**, offers the ride to one driver at a time with a timeout (or batches requests over a few seconds), and assigns with an **atomic conditional update** so a driver can never hold two rides.
+- Run each ride as a **state machine on a durable workflow** (timers for offer timeouts, retries, cancellation), and push the driver's position to the rider over **WebSockets** every few seconds.
+- **Geo-shard** everything by city or region; handle **hot zones** (airports, stadiums) and **surge pricing** with stream aggregation per H3 cell.
+</TLDR>
+
+Ride-sharing combines three hard topics: **geospatial indexing at high write rates**, **contention** (one driver, one ride) and **real-time updates**. A strong answer keeps them in separate, well-sized components.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Riders enter pickup and destination and get a **fare estimate**.
+2. Riders **request a ride**; the system **matches** them with a nearby available driver.
+3. Drivers **accept or decline** offers; if they decline or time out, the next driver is tried.
+4. Riders see the **driver's location in real time** from match to pickup, and during the trip.
+5. Drivers move the ride through its lifecycle: **arrived → trip started → trip completed**.
+
+**Out of scope**
+- Payment processing details, ratings, ride pooling, scheduled rides, driver onboarding.
+
+## 2. Non-functional requirements
+
+- **Matching latency:** a rider is matched within ~10 s at p95 (when drivers are available).
+- **Location freshness:** driver positions are at most a few seconds old; the rider's map updates every ~2 s.
+- **Consistency:** a driver is **never assigned to two rides**, and a ride never gets two drivers.
+- **Availability:** ride requests must work through failures; a regional outage shouldn't take down other cities.
+- **Scale:** 20M rides/day, 2M drivers online at peak, global.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Location updates | 2M drivers ÷ 4 s interval | **~500k updates/s** |
+| Ride requests | 20M/day ÷ 86,400 | ~230/s average; **~1–2k/s** peak |
+| Location payload | ~100 B × 500k/s | ~50 MB/s ingest; ~4 TB/day of trails |
+| Live index size | 2M drivers × ~100 B | **~200 MB**: tiny; fits in memory per city shard |
+| Rider tracking pushes | ~1M active trips/pickups × 1 update / 2 s | ~500k pushes/s over WebSockets |
+
+**Takeaways:** the location path is a **high-rate, small-state** problem: in memory, latest-value only. Ride transactions are **low-rate and correctness-critical**: a relational database is fine.
+
+## 4. Core entities and API
+
+**Entities**
+- `Driver` (id, vehicle, **status**: offline / available / offered / on_trip, current_ride_id, city)
+- `DriverLocation` (driver_id, lat, lng, heading, ts): latest only, in memory
+- `Ride` (id, rider_id, driver_id, pickup, dropoff, **state**, fare_estimate, created_at)
+- `FareEstimate` (id, rider_id, route, price, expires_at)
+
+```http
+POST /v1/fare-estimates        { pickup, dropoff }                       → { estimateId, price, eta, expiresAt }
+POST /v1/rides                 Idempotency-Key: …  { estimateId }        → 201 { rideId, state: "matching" }
+GET  /v1/rides/{rideId}                                                   → { state, driver, eta }
+POST /v1/rides/{rideId}/cancel
+POST /v1/drivers/me/status     { status: "available" | "offline" }
+POST /v1/drivers/me/location   { lat, lng, heading, ts }   (or over the driver's persistent connection)
+POST /v1/offers/{offerId}/accept | /decline
+POST /v1/rides/{rideId}/arrived | /start | /complete
+WS   /v1/rides/{rideId}/stream  → driver location + state events (rider)
+WS   /v1/drivers/me/stream      → ride offers (driver)
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  DA[Driver apps] -- location every 4 s --> LG[Location gateway]
+  LG --> K[[Kafka<br/>keyed by driver]]
+  K --> LS[Location service<br/>in-memory geo index<br/>sharded by city]
+  K --> TR[(Trip trails<br/>S3 / TSDB)]
+  RA[Rider app] --> GW[API gateway]
+  GW --> RS[Ride service] --> RDB[(Rides DB<br/>Postgres, per region)]
+  RS --> MW[Matching workflow]
+  MW -- nearby drivers --> LS
+  MW -- ETAs --> ETA[ETA / routing service]
+  MW -- offer --> RT[Real-time gateway<br/>WebSockets]
+  RT --> DA
+  RT --> RA
+  LS -- driver position for active rides --> RT
+```
+
+**Request flow:**
+1. The rider gets a **fare estimate** (routing + pricing, including surge for the pickup cell).
+2. `POST /rides` creates a ride in state `matching` and starts the **matching workflow**.
+3. Matching asks the **location service** for available drivers near the pickup, ranks them by **ETA**, and **offers** the ride to the best driver via the real-time gateway.
+4. On **accept**, the ride service atomically assigns the driver; the rider sees the driver and their live position.
+5. The driver progresses the ride (`arrived`, `started`, `completed`); fare and payment are finalised.
+
+## 6. Deep dives
+
+### Deep dive 1: Ingesting 500k location updates per second
+
+- Driver apps send positions every ~4 s (more often when moving fast or on a trip) over a **persistent connection** or lightweight HTTP.
+- A stateless **location gateway** validates and writes to **Kafka**, keyed by `driver_id`.
+- The **location service** consumes the stream and updates an **in-memory geo index** with **only the latest position** per driver:
+  - Redis: `GEOADD drivers:{city}:available lng lat driver_id`, or
+  - A custom in-memory index: H3 cell (resolution ~8–9) → set of driver IDs, moving a driver between cells when they cross a boundary.
+- **Separate indexes by status** (available vs. on trip), so matching only searches available drivers.
+- **Staleness:** drivers that haven't reported in ~30 s are removed or marked unavailable (TTL / sweeper).
+- **Trails** (full history) go from Kafka to object storage or a time-series store for ETA models, fraud checks and dispute resolution.
+
+See [proximity search & geospatial indexes](/learn/hld/geospatial-indexing/).
+
+### Deep dive 2: Matching and dispatch
+
+**Candidate generation:** search available drivers within a radius (expanding in steps if too few: 1 km → 2 km → 5 km).
+
+**Ranking by ETA, not distance:** a driver 500 m away across a river may be 15 minutes out. Call the **ETA service** (road graph routing with live traffic) for the top ~10–20 candidates, and rank by pickup ETA, plus factors like acceptance rate and vehicle type.
+
+**Dispatch strategies:**
+
+| Strategy | How | Pros | Cons |
+|---|---|---|---|
+| **Sequential offers** | Offer to the best driver; wait up to ~15 s; on decline or timeout, try the next | Simple; one offer per driver at a time | Slow if several drivers decline |
+| **Parallel offers** | Offer to several drivers; first to accept wins | Faster matching | Wasted driver attention; needs careful "first wins" logic |
+| **Batch matching** | Collect requests and available drivers in a cell over 2–5 s, then solve a global assignment (minimise total ETA) | Better overall efficiency in dense areas | Adds a few seconds of latency |
+
+Large platforms use **batched, optimisation-based matching** in dense areas and simpler greedy matching elsewhere.
+
+### Deep dive 3: One driver, one ride (contention)
+
+Two rides must never claim the same driver, and a ride must never get two drivers.
+
+```sql
+-- Offer: reserve the driver for this ride only if still available
+UPDATE drivers SET status = 'offered', offered_ride_id = :ride, offer_expires_at = now() + interval '15 seconds'
+WHERE id = :driver AND status = 'available';
+
+-- Accept: assign only if the offer is still ours and unexpired, and the ride is still unassigned
+BEGIN;
+UPDATE drivers SET status = 'on_trip', current_ride_id = :ride
+WHERE id = :driver AND status = 'offered' AND offered_ride_id = :ride AND offer_expires_at > now();
+UPDATE rides SET driver_id = :driver, state = 'driver_assigned'
+WHERE id = :ride AND state = 'matching';
+COMMIT;   -- both must update exactly one row, else roll back
+```
+
+- **Conditional updates** on the source of truth make offers and assignments atomic. See [dealing with contention](/learn/hld/dealing-with-contention/).
+- The offer itself is a **reservation with expiry**, so a driver isn't offered two rides at once, and an ignored offer frees itself.
+- **Idempotent accept:** a retried accept for the same ride returns success; for a different ride it fails.
+- A Redis key with a TTL (`SET driver:{id}:offer {ride} NX EX 15`) is a common fast path, with the database as the authority at assignment.
+
+### Deep dive 4: The ride lifecycle as a durable workflow
+
+```mermaid
+stateDiagram-v2
+  [*] --> Matching
+  Matching --> DriverAssigned: driver accepts
+  Matching --> NoDrivers: no acceptance after N offers
+  Matching --> Cancelled: rider cancels
+  DriverAssigned --> Arrived: driver at pickup
+  DriverAssigned --> Cancelled: rider or driver cancels (fees may apply)
+  Arrived --> InProgress: trip started
+  Arrived --> Cancelled: rider no-show (timer)
+  InProgress --> Completed: drop-off
+  Completed --> [*]
+```
+
+- Each ride runs as a **durable workflow** ([Temporal-style](/learn/hld/workflow-engines/)): offer timeouts, "try next driver", no-show timers and payment capture survive crashes and deploys.
+- Every transition is a **conditional state update** (`WHERE state = expected`), so duplicate or late events (e.g. a cancel arriving after completion) are rejected safely.
+- **Payment:** pre-authorise the estimated fare at request time; capture the final fare at completion (idempotent, retried until success).
+
+### Deep dive 5: Real-time tracking for the rider
+
+- While a driver is assigned, the location service forwards that driver's updates to the **rider's WebSocket**, via the real-time gateway that holds the rider's connection (routing via a session registry or pub/sub keyed by ride ID). See [real-time updates](/learn/hld/real-time-updates/).
+- **Throttle** to every ~2 s and let the client **interpolate** movement along the route for a smooth animation.
+- **ETA updates** are recomputed periodically (e.g. every 30 s, or on significant deviation), not on every ping.
+- If the connection drops, the client polls `GET /rides/{id}` until it reconnects.
+
+### Deep dive 6: ETAs and routing
+
+- A **routing engine** over a road graph (with techniques such as contraction hierarchies for fast shortest paths), enriched with **live traffic** from driver trails and historical speeds per road segment and time of day.
+- An ML model adjusts raw route times using historical accuracy.
+- **Caching:** ETAs between H3 cells for short horizons; the matching path needs fast "many drivers → one pickup" computations.
+
+### Deep dive 7: Surge pricing
+
+- A **stream processor** (Flink) aggregates **demand** (requests, app opens) and **supply** (available drivers) per **H3 cell** per minute.
+- A pricing model computes a multiplier per cell, smoothed in space and time to avoid jumpy prices.
+- Multipliers are stored in a fast key-value store and read during fare estimates. Lock the quoted price in the **fare estimate** (with an expiry), so the rider pays what they saw.
+
+### Deep dive 8: Geo-sharding, hot zones and failures
+
+- **Shard by city / region:** location indexes, matching, and often the rides database are regional. Rides almost never cross cities, and a failure in one region doesn't affect others.
+- **Hot zones** (airports, stadiums at the end of an event): dense cells overload one shard; split cities into sub-shards by cell range, and use **queue-based dispatch** at airports (FIFO driver queues in designated lots).
+- **Driver app offline mid-trip:** the ride continues; the trip is reconstructed from trails and buffered points when the app reconnects; fares fall back to estimates if data is missing.
+- **Location service node failure:** rebuild its in-memory index from the Kafka stream (the last 30 s of updates are enough, since positions refresh constantly).
+- **Matching service crash:** the durable workflow resumes from its last step.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Location updates into a geo index; matching nearby drivers; a rides database; WebSockets for tracking |
+| Senior | Update-rate maths and an in-memory latest-position index; ETA-based ranking; atomic driver assignment with offer expiry; ride state machine; geo-sharding |
+| Staff | Batch matching trade-offs, durable workflows for the lifecycle, surge pricing pipeline, hot-zone strategies, regional failure isolation, payment pre-authorisation and capture |
+
+## Common mistakes
+
+- Writing every location ping to a relational table and querying it for matching.
+- Ranking drivers by straight-line distance.
+- Offering one ride to several drivers without a rule for who wins.
+- No expiry on offers, so drivers get stuck as "offered".
+- One global, unsharded matching system.
+
+<Quiz questions={[
+  { q: "2M online drivers send a location every 4 s. What's the right way to store positions for matching?", options: ["Append every ping to Postgres and query by lat/lng", "Keep only the latest position per driver in an in-memory geo index sharded by city; archive trails asynchronously", "Elasticsearch reindex per ping", "Store positions in the JWT"], answer: 1, explanation: "500k updates/s of latest-value data belongs in memory; history goes to cheap storage." },
+  { q: "Why rank candidate drivers by ETA instead of straight-line distance?", options: ["ETA is cheaper", "Road networks, rivers and traffic make straight-line distance a poor proxy for pickup time", "Distance can't be computed", "Riders prefer it"], answer: 1, explanation: "Pickup time is what matters, and it depends on roads and traffic." },
+  { q: "How do you guarantee a driver is never assigned two rides?", options: ["Check the driver's status, then assign", "Conditional updates: offer only if status = available, assign only if the offer is still ours and unexpired, all in a transaction", "Assign whoever accepts last", "Use eventual consistency"], answer: 1, explanation: "Atomic conditional updates on the source of truth prevent double assignment." },
+  { q: "A driver ignores an offer. What prevents them staying 'offered' forever?", options: ["Manual cleanup", "The offer is a reservation with an expiry; the workflow's timer moves on and the condition treats expired offers as free", "The rider cancels", "Nothing"], answer: 1, explanation: "Expiring reservations plus durable timers keep the system moving." },
+  { q: "Why shard the location and matching systems by city or region?", options: ["For SEO", "Rides rarely cross regions, load stays local, and a failure in one region doesn't affect others", "Kafka requires it", "To simplify payments"], answer: 1, explanation: "Geo-sharding matches the access pattern and limits the blast radius." }
+]} />
+
+## Related
+
+- [Proximity search & geospatial indexes](/learn/hld/geospatial-indexing/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Real-time updates](/learn/hld/real-time-updates/) · [Workflow engines (Temporal)](/learn/hld/workflow-engines/) · [Stream processing (Flink)](/learn/hld/flink/)

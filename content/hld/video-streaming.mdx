@@ -1,0 +1,200 @@
+---
+title: Design a Video Streaming Platform (YouTube)
+description: Design a video platform where creators upload videos and viewers stream them worldwide, covering resumable uploads, the transcoding pipeline, adaptive bitrate streaming, CDN and edge strategy, metadata and watch pages, view counting, storage tiering, moderation and cost.
+track: hld
+type: problem
+difficulty: hard
+tags: [video, cdn, transcoding, object-storage, adaptive-streaming, view-counts]
+order: 107
+prompt: |
+  Design a video sharing platform like YouTube. Creators upload videos (up to several hours long), which become watchable by anyone after processing. Viewers around the world stream videos on phones, laptops and TVs with smooth playback that adapts to their network. Show view counts on each video. Assume hundreds of millions of daily viewers and around 500 hours of video uploaded every minute.
+lastReviewed: 2026-12-05
+---
+
+<TLDR>
+- Uploads go **directly to object storage** (resumable, multipart); a **transcoding pipeline** splits each video into segments, encodes them **in parallel** into an **adaptive bitrate ladder**, and packages **HLS/DASH** manifests.
+- Playback is **adaptive streaming**: the player fetches small segments over HTTP from a **CDN** and switches quality based on bandwidth, so video delivery is just **cacheable static files**.
+- **Egress is the dominant cost and scaling problem** (tens of Tbps): tiered CDN caching, ISP-embedded caches, and popularity-aware placement.
+- **Metadata** (title, owner, status) lives in a sharded relational store with heavy caching; the **watch page** is read-heavy.
+- **View counts** flow through Kafka and stream aggregation (approximate in real time, reconciled in batch, with fraud filtering).
+</TLDR>
+
+Video streaming tests whether you understand **media pipelines** and **content delivery at planetary scale**. Interviewers expect the upload → process → deliver separation, adaptive bitrate streaming, and serious CDN reasoning.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Creators **upload videos** (up to several hours, several GB) with title, description and visibility.
+2. Videos are **processed** and become watchable, with status visible to the creator.
+3. Viewers **stream videos** with **adaptive quality** on any device, including seeking.
+4. Videos show **view counts**.
+
+**Out of scope**
+- Search, recommendations, comments, likes, live streaming, monetisation and ads (mention as extensions).
+
+## 2. Non-functional requirements
+
+- **Playback quality:** start within ~2 s; minimal rebuffering; quality adapts to the network.
+- **Global availability:** popular videos must stream reliably worldwide.
+- **Durability:** uploaded originals are never lost.
+- **Processing time:** short videos playable within minutes; long videos progressively (low quality first).
+- **Scale:** hundreds of millions of daily viewers; ~500 hours uploaded per minute.
+- **Cost-efficiency:** storage and bandwidth dominate the bill.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Upload rate | 500 hours/min = 30,000 min of video per minute | **~500 minutes of video per second** |
+| Original ingest | 500 min/s × ~100 MB/min (1080p source) | **~50 GB/s ≈ 4 PB/day** of originals |
+| Transcoded storage | ~5–8 renditions, roughly 0.5–1x the original in total | Similar order again (PBs/day) |
+| Views | 500M viewers × 5 videos/day ÷ 86,400 | **~29k playback starts/s** |
+| Concurrent streams | 2.5B views × ~5 min average ÷ 1,440 min/day | **~9M concurrent viewers** |
+| Egress | 9M × ~3 Mbit/s average | **~26 Tbit/s** → only possible with CDNs and edge caches |
+| Transcoding compute | 500 min/s × several renditions, ~1 core-minute per rendition-minute | **Tens of thousands of cores** busy continuously (or dedicated hardware) |
+
+**Takeaways:** ingest and storage are petabyte-scale per day; **egress** is the hardest problem; transcoding is a massive, parallel batch workload.
+
+## 4. Core entities and API
+
+**Entities**
+- `Video` (id, owner_id, title, description, visibility, **status**: uploading / processing / ready / failed / blocked, duration, created_at)
+- `Rendition` (video_id, resolution, bitrate, codec, manifest / segment location)
+- `UploadSession` (video_id, upload_id, parts, expires_at)
+- `ViewCount` (video_id, count): aggregated
+
+```http
+POST /v1/videos                  { title, description, visibility, sizeBytes }   → { videoId, uploadId, partUrls[] }
+POST /v1/videos/{id}/upload:complete  { parts: [{ partNumber, etag }] }          → 202 { status: "processing" }
+GET  /v1/videos/{id}                                                              → { metadata, status, manifestUrl, viewCount }
+GET  {CDN}/videos/{id}/master.m3u8 → rendition playlists → segment files          (static, cacheable)
+POST /v1/videos/{id}/views       (from the player after N seconds of playback)
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  CR[Creator] -- multipart upload --> OS[(Object storage<br/>originals)]
+  CR --> API[Video API] --> MDB[(Metadata DB<br/>sharded)]
+  OS -- upload complete --> Q[[Processing queue]]
+  Q --> TP[Transcoding pipeline<br/>split → encode → package]
+  TP --> RS[(Object storage<br/>segments + manifests)]
+  TP --> MDB
+  RS --> ORIG[Origin / shield]
+  ORIG --> CDN[CDN edges +<br/>ISP-embedded caches]
+  V[Viewers] --> CDN
+  V --> WP[Watch page service] --> MC[(Metadata cache)]
+  V -- view beacons --> K[[Kafka]] --> AGG[View aggregation] --> VC[(View counts)]
+```
+
+Three independent paths:
+1. **Upload path:** creator → object storage directly; metadata via the API.
+2. **Processing path:** an event-driven pipeline turns originals into streamable renditions.
+3. **Playback path:** viewers fetch metadata from the watch-page service (cached), and video segments from the CDN.
+
+## 6. Deep dives
+
+### Deep dive 1: Uploads
+
+- The API creates the video record (`status = uploading`) and a **multipart upload**, returning **pre-signed URLs per part** (e.g. 16–64 MB).
+- The client uploads parts **in parallel**, retries failed parts, and can **resume** after a disconnect. See [handling large files](/learn/hld/handling-large-blobs/).
+- On completion, a storage event or the complete call moves the video to `processing` and enqueues a job.
+- Originals are stored durably (cross-zone replication) and kept as the source for future re-encodes (new codecs).
+
+### Deep dive 2: The transcoding pipeline
+
+```mermaid
+flowchart LR
+  O[Original] --> P[Probe + validate]
+  P --> S[Split into ~10 s chunks<br/>at keyframes]
+  S --> E1[Encode chunk 1<br/>× each rendition]
+  S --> E2[Encode chunk 2]
+  S --> EN[Encode chunk N]
+  E1 --> M[Merge / package<br/>HLS + DASH]
+  E2 --> M
+  EN --> M
+  M --> TH[Thumbnails, previews,<br/>captions]
+  TH --> READY[Mark ready]
+```
+
+- **Split and parallelise:** a 2-hour video becomes ~720 chunks × several renditions, encoded on thousands of workers simultaneously, turning hours into minutes.
+- **The bitrate ladder:** e.g. 144p, 240p, 360p, 480p, 720p, 1080p, 4K, each at an appropriate bitrate; **per-title encoding** tunes the ladder to the content's complexity (cartoons need far fewer bits than sports).
+- **Codecs:** H.264 for universal compatibility; VP9 / AV1 for 30–50% bandwidth savings on supporting devices. Encode the more expensive codecs for **popular** videos where the bandwidth savings pay off.
+- **Fast path:** produce low resolutions first so the video becomes watchable sooner; higher resolutions follow.
+- **Orchestration:** a DAG / [workflow engine](/learn/hld/workflow-engines/) with per-chunk retries, idempotent outputs (deterministic keys), and progress tracking in the metadata DB.
+- **Hardware:** transcoding is enormously compute-hungry; large platforms use GPUs or custom video-encoding hardware for efficiency.
+- **Other tasks** run in parallel: thumbnails, preview sprites, automatic captions, **content moderation** and **copyright fingerprint matching**.
+
+### Deep dive 3: Adaptive bitrate streaming
+
+- The player downloads a **master manifest** (HLS `.m3u8` or DASH `.mpd`) listing the renditions, then a rendition's playlist of **segments** (2–6 s each).
+- It fetches segments sequentially over plain HTTP(S) and **switches renditions** based on measured throughput and buffer level (ABR algorithms).
+- **Fast start:** begin with a low-bitrate segment (and preload the first segment with the watch page), then ramp up.
+- **Seeking:** jump straight to the segment containing the target time.
+- Because segments are **static, immutable files**, they cache perfectly on CDNs, and that's the whole reason this scales.
+
+### Deep dive 4: CDN and edge strategy
+
+Egress of ~26 Tbps can't come from a few data centres.
+- **Tiered caching:** viewer → edge PoP → regional mid-tier / origin shield → origin storage. Each tier absorbs misses from the one below.
+- **ISP-embedded caches:** large platforms place cache servers **inside ISPs' networks** (YouTube's Google Global Cache, Netflix's Open Connect), serving popular content from within the viewer's ISP, which is cheaper and faster.
+- **Popularity is extremely skewed:** a small fraction of videos gets most views. Keep the **head** cached at the edge, the **torso** in regional caches, and serve the **long tail** from origin or regional storage.
+- **Prefetching / pre-positioning:** push trending or soon-to-launch content to edges ahead of demand.
+- **Cache keys:** video ID + rendition + segment number; immutable URLs mean no purges are needed for content.
+- **Private / unlisted videos:** signed URLs or tokens validated at the edge.
+
+### Deep dive 5: Metadata and the watch page
+
+- Video metadata in a **sharded relational store** (YouTube famously runs on MySQL sharded with Vitess), keyed by `video_id`.
+- The watch page is extremely **read-heavy**: cache metadata in Redis/Memcached plus CDN-cached API responses for popular videos; a hot viral video uses L1 caches and request coalescing. See [scaling reads](/learn/hld/scaling-reads/).
+- **Creator views** (status, analytics) read from separate, slightly delayed stores.
+
+### Deep dive 6: View counts at scale
+
+- Players send a **view beacon** after a minimum watch duration (e.g. 30 s), with session and device identifiers.
+- Beacons go to **Kafka**, partitioned by `video_id`; a **stream processor** deduplicates (same session), filters obvious bots, and aggregates counts per video per minute. See [scaling writes](/learn/hld/scaling-writes/).
+- **Hot videos:** pre-aggregate in the stream processor (or shard the counter), so a viral video isn't a single hot row.
+- **Displayed counts** come from a cache, updated every few seconds to minutes; **authoritative counts** (for creators and payments) are reconciled by a **batch job** with stronger fraud detection, which is why public counts sometimes pause or adjust.
+
+### Deep dive 7: Storage tiering and cost
+
+- **Originals:** kept for re-encoding; moved to cheaper cold storage after the initial processing period.
+- **Renditions:** for rarely watched videos, keep fewer renditions (or regenerate higher resolutions on demand); popular videos get every rendition and newer codecs.
+- **Lifecycle policies** in object storage, and erasure coding for storage efficiency.
+- **Egress:** the CDN and ISP caches cut both latency and cost; codec efficiency (AV1/VP9) directly reduces bandwidth.
+
+### Deep dive 8: Moderation, copyright and safety
+
+- **Asynchronous checks** during processing: automated classifiers for policy violations, **audio/video fingerprinting** against a reference database for copyright claims, plus human review queues.
+- Videos can be **blocked or restricted** (status in metadata, and segments made unavailable), and the CDN honours that via token or URL checks.
+- Uploads are rate-limited per account to limit abuse.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Upload to object storage; transcoding into multiple resolutions; CDN delivery; metadata DB |
+| Senior | Multipart resumable uploads; chunked parallel transcoding pipeline; adaptive bitrate with HLS/DASH segments; CDN tiering; view-count pipeline with dedupe |
+| Staff | Egress economics and ISP-embedded caches; popularity-aware storage and codec choices; per-title encoding; moderation and copyright pipeline; reconciliation of counts |
+
+## Common mistakes
+
+- Streaming video through application servers.
+- Transcoding a whole video sequentially on one machine.
+- Serving one fixed-quality file instead of adaptive segments.
+- Treating the CDN as an afterthought, with no egress maths.
+- Incrementing a database row for every view.
+
+<Quiz questions={[
+  { q: "Why does splitting videos into small segments help delivery scale?", options: ["It compresses better", "Segments are static, immutable HTTP files that CDNs cache, and players can switch quality per segment", "It hides the video ID", "Segments are smaller than images"], answer: 1, explanation: "Adaptive streaming turns video delivery into ordinary cacheable file serving." },
+  { q: "How do you transcode a 2-hour upload in minutes?", options: ["A faster single machine", "Split it into chunks at keyframes and encode chunks × renditions in parallel across many workers", "Skip transcoding", "Transcode only when someone watches"], answer: 1, explanation: "Chunk-level parallelism turns a long sequential job into many short ones." },
+  { q: "Roughly how much egress do 9M concurrent viewers at 3 Mbit/s need?", options: ["~27 Gbit/s", "~270 Gbit/s", "~27 Tbit/s", "~27 Pbit/s"], answer: 2, explanation: "9M × 3 Mbit/s = 27 Tbit/s, which requires CDNs and ISP-embedded caches." },
+  { q: "What's the purpose of an adaptive bitrate ladder?", options: ["To store fewer files", "To let the player switch between quality levels based on its measured bandwidth and buffer", "To encrypt videos", "To speed up uploads"], answer: 1, explanation: "Multiple renditions let playback adapt to network conditions." },
+  { q: "Best way to count views for a viral video?", options: ["UPDATE videos SET views = views + 1 per view", "Beacons to Kafka, dedupe and aggregate in a stream processor, cache displayed counts, reconcile in batch", "Count CDN log lines nightly only", "Store each view in Redis forever"], answer: 1, explanation: "Aggregation removes the hot-row problem; batch reconciliation handles fraud and accuracy." },
+  { q: "Why might a platform keep fewer renditions for rarely watched videos?", options: ["They're lower quality", "Storage cost: the long tail rarely needs every rendition or codec, and missing ones can be regenerated", "CDNs can't cache them", "Players can't play them"], answer: 1, explanation: "Popularity-aware storage spends resources where views justify them." }
+]} />
+
+## Related
+
+- [Handling large files](/learn/hld/handling-large-blobs/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Caching](/learn/hld/caching/) · [Scaling writes](/learn/hld/scaling-writes/) · [Workflow engines (Temporal)](/learn/hld/workflow-engines/)
