@@ -1,0 +1,206 @@
+---
+title: Design a Notification System
+description: Design a multi-channel notification platform (push, email, SMS, in-app), covering the send API, priorities and isolation, broadcast fan-out, user preferences and compliance, deduplication and idempotency, provider integration and failover, scheduling and time zones, delivery tracking and the in-app inbox.
+track: hld
+type: problem
+difficulty: medium
+tags: [notifications, queues, kafka, push, email, sms, idempotency]
+order: 110
+prompt: |
+  Design a notification platform used by all teams in a large company to send notifications to users via mobile push, email, SMS and an in-app inbox. It must support urgent transactional messages (like one-time passcodes) as well as large broadcasts (like a news alert to 100 million users), respect user preferences, and avoid duplicates. Assume around 1 billion notifications per day.
+lastReviewed: 2026-12-05
+---
+
+<TLDR>
+- A shared platform: producer services call a **send API** (idempotent), and everything after that is **asynchronous** through **Kafka**, with **separate topics and worker pools per priority** so OTPs never wait behind marketing.
+- A pipeline of stages: **validate → expand audience → check preferences and frequency caps → render templates → per-channel queues → channel workers → providers (APNs, FCM, email, SMS)**.
+- **Broadcasts** are expanded in batches from precomputed segments and **throttled** to provider limits.
+- **Deduplication** with idempotency keys and per-user dedupe keys; **retries with backoff**, **DLQs**, **provider failover**, and handling **invalid device tokens**.
+- **Track delivery state** per notification; the **in-app inbox** is a per-user store with unread counts, delivered in real time when the user is online.
+</TLDR>
+
+Notifications look simple ("call the push API") but are a great test of **queue-based architecture, isolation, fan-out, idempotency, third-party integration and compliance**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Internal services send notifications to **one user, a list of users, or a segment** via **push (iOS/Android), email, SMS and in-app**.
+2. **Templates** with personalisation and localisation.
+3. **User preferences:** opt in/out per channel and category; quiet hours; unsubscribe.
+4. **Scheduling:** send now or at a specific time (including "9am in the user's time zone").
+5. **Delivery tracking:** status per notification (queued, sent, delivered, failed, opened).
+
+**Out of scope**
+- A marketing campaign builder UI, A/B testing frameworks, content creation tools.
+
+## 2. Non-functional requirements
+
+- **Scale:** ~1B notifications/day (~12k/s average), broadcast peaks of **100k+/s**.
+- **Latency:** transactional messages (OTP, security alerts) delivered within **seconds**; marketing can take minutes or hours.
+- **Reliability:** at-least-once processing, with **no duplicate notifications** visible to users.
+- **Isolation:** a 100M-user broadcast must not delay OTPs.
+- **Compliance:** honour opt-outs and regulations (unsubscribe links, consent for SMS, quiet hours).
+- **Availability:** the platform keeps working if one provider fails.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Average rate | 1B/day ÷ 86,400 | **~12k/s** |
+| Broadcast | 100M users within ~15 minutes | **~110k/s** sustained during the broadcast |
+| Storage (status records) | 1B × ~500 B | ~500 GB/day → TTL after ~30–90 days, summarise into analytics |
+| In-app inbox | 1B users × ~100 recent items × ~300 B | ~30 TB → partitioned store (Cassandra/DynamoDB) |
+| Provider limits | Push gateways, email and SMS providers each impose rate limits | Throttling and multiple providers are required |
+
+**Takeaways:** throughput is manageable with queues; the hard parts are **bursty broadcasts, isolation and provider limits**.
+
+## 4. Core entities and API
+
+- `NotificationRequest` (id, idempotency_key, sender_service, audience, template_id, data, channels, priority, send_at)
+- `Notification` (id, request_id, user_id, channel, status, attempts, provider_message_id, timestamps)
+- `Template` (id, version, channel, locale, subject/body with placeholders)
+- `UserPreferences` (user_id, per-category per-channel opt-ins, quiet hours, time zone, locale)
+- `DeviceToken` (user_id, device_id, platform, token, last_seen, valid)
+- `InboxItem` (user_id, notification_id, created_at, read_at, payload)
+
+```http
+POST /v1/notifications
+Idempotency-Key: order-981-shipped
+{
+  "audience": { "userIds": ["u_42"] },            // or { "segmentId": "breaking-news-us" }
+  "category": "order_updates",
+  "templateId": "order_shipped",
+  "data": { "orderId": "981", "eta": "Tuesday" },
+  "channels": ["push", "email", "in_app"],
+  "priority": "transactional",                     // transactional | standard | bulk
+  "sendAt": null                                   // or ISO time, or { "localTime": "09:00" }
+}
+→ 202 { "requestId": "nr_123" }
+
+GET /v1/notifications/requests/{requestId}         → aggregate status
+GET /v1/users/me/inbox?cursor=…                    → in-app notifications
+POST /v1/users/me/inbox/read   { upTo: "..." }
+PUT  /v1/users/me/notification-preferences
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  SVC[Producer services] --> API[Send API<br/>auth, validate, idempotency]
+  API --> K1[[Kafka: requests<br/>per priority]]
+  K1 --> EXP[Audience expansion<br/>segments → users, batched]
+  EXP --> PREF[Preference + frequency check<br/>opt-outs, quiet hours, caps]
+  PREF --> REN[Render templates<br/>locale, personalisation]
+  REN --> CQ[[Kafka: per-channel,<br/>per-priority topics]]
+  CQ --> PW[Push workers] --> APNS[APNs / FCM]
+  CQ --> EW[Email workers] --> ESP[Email providers]
+  CQ --> SW[SMS workers] --> SMSP[SMS providers]
+  CQ --> IW[In-app workers] --> INBOX[(Inbox store)]
+  IW --> RT[Real-time gateway] --> USERS[Online users]
+  PW --> ST[(Status store)]
+  EW --> ST
+  SW --> ST
+  APNS -. feedback / receipts .-> FB[Feedback processor] --> ST
+```
+
+1. The **send API** authenticates the calling service, validates the template and data, checks the **idempotency key**, stores the request, and enqueues it to the topic for its **priority**. Returns `202`.
+2. **Audience expansion** turns segments into user batches (e.g. 1,000 users per message).
+3. **Preference and frequency checks** drop users who opted out, are in quiet hours (deferred), or exceeded frequency caps.
+4. **Rendering** fills templates per user locale.
+5. **Channel workers** send through providers, record status, and handle retries.
+6. **In-app** notifications are written to the inbox store and pushed live to online users.
+
+## 6. Deep dives
+
+### Deep dive 1: Priorities and isolation
+
+- **Separate Kafka topics and worker pools** per priority (`transactional`, `standard`, `bulk`) **and** per channel, each autoscaled independently.
+- Transactional traffic gets **reserved capacity** and **reserved provider quota**, so a broadcast can't consume it.
+- Per-sender quotas stop one team's bug from flooding everyone (rate limits at the send API).
+
+### Deep dive 2: Broadcast fan-out
+
+Sending to 100M users:
+- **Segments** are precomputed (daily jobs or streaming updates) and stored as lists of user IDs in object storage or a key-value store, so expansion is a sequential read.
+- Expansion workers read the segment in chunks and emit **batches of ~1,000 users** to the next stage.
+- **Throttle** to provider limits and a target completion time (e.g. 100M over 15 minutes ≈ 110k/s), using token buckets per provider.
+- Track progress (`expanded 63M / 100M`); support **pause and cancel** for broadcasts sent by mistake.
+
+### Deep dive 3: Preferences, frequency caps and compliance
+
+- Preferences are cached (they're read on every notification) and checked **at send time**, not at request time, so recent opt-outs are honoured.
+- **Frequency caps:** e.g. at most 3 marketing pushes per user per day; counters in Redis with TTLs.
+- **Quiet hours:** defer non-urgent notifications to the end of the quiet period in the user's time zone.
+- **Compliance:** unsubscribe links in marketing emails, consent records for SMS, regional rules; transactional messages (security, receipts) follow different rules than marketing.
+
+### Deep dive 4: Deduplication and idempotency
+
+Duplicates come from producer retries, Kafka redelivery and worker crashes.
+- **Request level:** the `Idempotency-Key` on the send API; a repeat returns the original `requestId`.
+- **Per-user delivery level:** a dedupe key such as `hash(request_id, user_id, channel)` stored in Redis with a TTL (`SET … NX`) before sending; if it exists, skip.
+- **Provider level:** some providers accept idempotency or collapse keys (e.g. push collapse IDs replace an older notification rather than duplicating it).
+- Exactly-once delivery isn't possible across external providers; these layers make duplicates very rare.
+
+### Deep dive 5: Provider integration and failover
+
+- **Retries** with exponential backoff and jitter for transient errors; give up after N attempts → **DLQ** with the error.
+- **Permanent errors:** e.g. APNs reports a device token as no longer valid (unregistered), so mark the token invalid and stop sending to it; email hard bounces suppress the address.
+- **Rate limits:** per-provider token buckets; respect `429` responses.
+- **Failover:** for email and SMS, keep **two or more providers** and switch on error-rate spikes (circuit breakers). Push has no alternative provider per platform, so retries and queues absorb outages.
+- **Webhooks and receipts** from providers (delivered, bounced, opened) update the status store, processed idempotently.
+
+### Deep dive 6: Scheduling and time zones
+
+- `sendAt` in the future → store in a **scheduled table** indexed by `send_at` (bucketed by minute); a scheduler moves due items into Kafka. See [managing long-running tasks](/learn/hld/long-running-tasks/).
+- **"9am local time"** for a global audience → bucket users by time zone and schedule one release per zone (24+ waves), spreading load across the day.
+- Large scheduled broadcasts are expanded **shortly before** send time, so recent opt-outs are honoured.
+
+### Deep dive 7: Delivery tracking and analytics
+
+- A **status store** (Cassandra / DynamoDB keyed by notification ID, plus by request ID for aggregation) records state transitions: queued → sent → delivered / failed → opened / clicked.
+- Aggregate counters per request (sent, failed, opened) for sender dashboards, computed by a stream processor.
+- **Open and click tracking** via tracking pixels and redirect links (email) and app callbacks (push), respecting privacy settings.
+- Retain detailed records for a limited time; keep aggregates longer.
+
+### Deep dive 8: In-app inbox
+
+- Per-user, time-ordered list: partition key `user_id`, sort key `created_at` / notification ID, in a wide-column store, with a TTL on old items.
+- **Unread count** maintained as a counter per user (incremented on insert, reset on "mark all read").
+- If the user is online, push the new item via the **real-time gateway** ([real-time updates](/learn/hld/real-time-updates/)); otherwise it's there on next app open.
+- Mark-as-read updates sync across the user's devices.
+
+### Deep dive 9: Reliability of the whole pipeline
+
+- Producers call the send API from an **outbox** (or with retries + idempotency keys), so business events never silently miss their notifications.
+- Every stage consumes from Kafka and commits offsets **after** processing (at least once) with idempotent side effects.
+- **DLQs** per stage with replay tooling; alerts on queue lag per priority (a lag alert on the transactional topic pages on-call immediately).
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | API → queue → channel workers → providers; templates; user preferences; retries |
+| Senior | Priority isolation; broadcast expansion and throttling; dedupe at request and delivery levels; invalid token handling; status tracking; scheduling |
+| Staff | Multi-tenant platform concerns (per-sender quotas, reserved capacity), provider failover strategy, compliance, time-zone waves, operating the pipeline (lag SLOs, DLQ replay) |
+
+## Common mistakes
+
+- Sending synchronously inside the producer's request.
+- One shared queue for OTPs and marketing.
+- Checking preferences only when the request is created.
+- No dedupe, so retries produce double notifications.
+- Ignoring provider rate limits and invalid tokens.
+- Firing a 100M-user broadcast as fast as possible with no throttling or cancel switch.
+
+<Quiz questions={[
+  { q: "How do you stop a 100M-user marketing broadcast from delaying OTP codes?", options: ["Send OTPs by email", "Separate topics and worker pools per priority, with reserved capacity and provider quota for transactional traffic", "Make broadcasts faster", "Use one big queue"], answer: 1, explanation: "Isolation by priority keeps urgent traffic independent of bulk sends." },
+  { q: "A producer retries a send request after a timeout. What prevents a duplicate notification?", options: ["Nothing", "An idempotency key on the send API, plus a per-user delivery dedupe key", "Longer timeouts", "Sending only via SMS"], answer: 1, explanation: "Dedupe at both the request and the per-user delivery level." },
+  { q: "When should user preferences be checked?", options: ["Only when the request is created", "At send time (per user, from a cache), so recent opt-outs are honoured", "Never for broadcasts", "Once a week"], answer: 1, explanation: "Scheduled or queued notifications may be sent long after the request." },
+  { q: "APNs reports a device token is no longer valid. What should the system do?", options: ["Keep retrying", "Mark the token invalid and stop sending to it", "Send by email instead, every time", "Ignore it"], answer: 1, explanation: "Invalid tokens waste quota and can harm sender reputation." },
+  { q: "How do you send a notification at 9am local time to a global audience?", options: ["Send everything at 9am UTC", "Bucket users by time zone and schedule one wave per zone", "Ask users to check at 9am", "Send at midnight"], answer: 1, explanation: "Time-zone waves also spread the load across the day." }
+]} />
+
+## Related
+
+- [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Kafka](/learn/hld/kafka/) · [Real-time updates](/learn/hld/real-time-updates/) · [Rate limiter](/learn/hld/rate-limiter/) · [Multi-step processes](/learn/hld/multi-step-processes/)

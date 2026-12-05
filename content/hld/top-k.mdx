@@ -1,0 +1,177 @@
+---
+title: Design Top-K / Trending (YouTube Top Videos)
+description: Design a system that reports the most-viewed items over sliding time windows in near real time, covering event ingestion, partitioned stream aggregation, exact vs. approximate top-K, sliding windows with time buckets, hot keys, late data, batch reconciliation, multiple dimensions and serving.
+track: hld
+type: problem
+difficulty: hard
+tags: [top-k, stream-processing, kafka, flink, count-min-sketch, trending]
+order: 108
+prompt: |
+  Design a service that returns the top K most-viewed videos (K up to 1,000) for several time windows: the last hour, the last day and the last month, overall and per country. Results should be fresh within about a minute and queries should be fast. The platform records hundreds of thousands of video views per second.
+lastReviewed: 2026-12-05
+---
+
+<TLDR>
+- **Never compute top-K at query time.** Precompute it continuously and serve stored lists.
+- Views flow into **Kafka partitioned by video ID**; a **stream processor** counts views per video per **minute bucket**. Because each video is counted in exactly one partition, **merging each partition's local top-K gives the exact global top-K**.
+- **Sliding windows** come from summing minute (or hour) buckets; longer windows use **rollups** (minutes → hours → days).
+- When the key space is too large for exact counts in memory, use **Count-Min Sketch + heap** or **Space-Saving** (approximate, bounded error).
+- Serve precomputed lists per `(window, region)` from **Redis**; reconcile with a **batch job** for accuracy, and filter bots before counting.
+</TLDR>
+
+Top-K is a classic **stream processing** question. Interviewers want to see that you avoid query-time scans, understand **why partitioning by key makes the merge exact**, and can handle **sliding windows** efficiently.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Return the **top K most-viewed videos** (K ≤ 1,000) for the **last hour, last day and last month**.
+2. Support a **country** dimension (global and per-country lists).
+3. Results are **fresh within ~1 minute**.
+
+**Out of scope**
+- Personalised trending, trending based on velocity (growth rate) rather than raw counts (discussed as an extension), arbitrary ad-hoc time ranges.
+
+## 2. Non-functional requirements
+
+- **Query latency:** a fast lookup (tens of ms).
+- **Freshness:** about 1 minute for hourly and daily lists; the monthly list can be updated less often.
+- **Accuracy:** exact counts are preferred; small, bounded approximation is acceptable for very long windows if justified.
+- **Scale:** ~300k views/s average, ~1M/s peak; ~1B distinct videos, of which tens of millions get views in any given day.
+- **Robustness:** bots and duplicate events shouldn't distort rankings.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| View events | ~300k/s × ~100 B | ~30 MB/s into Kafka |
+| Active videos per hour | Tens of millions with at least one view | Per-minute state: (video, count) pairs |
+| Minute-bucket state | ~20M active videos × 60 buckets × ~16 B | ~20 GB for a 1-hour window, spread across partitions |
+| Day window | Use 24 hourly buckets instead of 1,440 minute buckets | Bounded state |
+| Query QPS | Dashboards and home pages: thousands/s | Trivial with precomputed lists |
+
+**Takeaway:** counting is a high-throughput streaming problem; the window state is manageable if bucketed and partitioned; queries are cheap once results are precomputed.
+
+## 4. Core entities and API
+
+- `ViewEvent` (event_id, video_id, country, session_id, ts)
+- `BucketCount` (video_id, country, bucket_start, count): stream state
+- `TopKList` (window, country, computed_at, items: [(video_id, count)])
+
+```http
+GET /v1/top-videos?window=1h|1d|30d&country=US&k=100
+→ 200 { "window": "1h", "country": "US", "computedAt": "...", "items": [ { "videoId": "...", "views": 1823341 }, ... ] }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  P[Players: view beacons] --> ING[Ingest API<br/>validate, dedupe hints]
+  ING --> K[[Kafka 'views'<br/>partitioned by video_id]]
+  K --> F[Stream processor<br/>per-partition: counts per minute,<br/>local top-K per window]
+  F --> MRG[Merger<br/>combine local top-Ks]
+  MRG --> R[(Redis<br/>top-K lists per window/country)]
+  K --> S3[(Raw events<br/>object storage)]
+  S3 --> B[Batch job<br/>exact recompute, fraud filtering]
+  B --> R
+  Q[Clients] --> API[Top-K API] --> R
+```
+
+1. Players send **view beacons** (after a minimum watch time) to an ingest API, which writes to **Kafka partitioned by `video_id`**.
+2. Each stream-processing task owns a set of partitions, so **all views for a given video are counted by exactly one task**.
+3. Each task maintains counts per video per minute bucket and, every minute, computes its **local top-K** for each window.
+4. A **merger** combines local top-Ks into the global top-K per window (and per country) and writes the lists to Redis.
+5. The API reads the precomputed list: a single key lookup.
+
+## 6. Deep dives
+
+### Deep dive 1: Why merging local top-Ks is exact
+
+If a video's views were spread across tasks, a video could be just below the top K in every task yet in the global top K, and a naive merge would miss it. **Partitioning by `video_id`** prevents that: every video's **full count** lives in one task, so the global top K is a subset of the union of the local top Ks. Merging N lists of K items (a heap of size K) is cheap.
+
+For the **country dimension**, either:
+- keep per-country counts inside the same task (key = video, sub-keyed by country), and compute local top-K per country; or
+- partition by `(video_id, country)`. Still exact for per-country lists; global lists then need per-video totals, which are summed in the same task when partitioned by video.
+
+### Deep dive 2: Sliding windows with buckets
+
+Computing "last 60 minutes" by scanning raw events each minute is wasteful. Use **time buckets**:
+
+```text
+count_1h(video) = Σ count(video, minute) for the last 60 minute buckets
+Every minute:   add the newest bucket, subtract the bucket that fell out of the window
+```
+
+- **Hourly window:** 60 minute buckets, maintained incrementally per video.
+- **Daily window:** 24 **hour** buckets (rolled up from minutes), so state stays small.
+- **Monthly window:** 30 **day** buckets, or computed by a **batch job** (freshness of hours is usually fine for monthly lists).
+- Expire per-video state when all its buckets are zero (state TTL), or state grows forever.
+
+**Event time vs. processing time:** use **event time** with watermarks, so late or replayed views land in the right bucket. Allow a little lateness, and update counts when late events arrive. See [stream processing (Flink)](/learn/hld/flink/).
+
+### Deep dive 3: Recomputing top-K efficiently
+
+- Each task keeps a **min-heap of size K** per window, rebuilt every minute from its window counts (O(n log K) for n active videos in the partition). With ~20M active videos over 128 partitions, that's ~150k per partition: milliseconds of work.
+- Or maintain incrementally: when a video's count changes, update it in a sorted structure (e.g. a Redis sorted set per partition and window), then take the top K.
+- The merger runs every minute (or when all partitions have reported for a minute) and writes the merged list atomically (write a new key, then switch a pointer, so readers never see half a list).
+
+### Deep dive 4: Approximate top-K when exact is too expensive
+
+For enormous key spaces (search queries, URLs, hashtags) or long windows, exact per-key counts may not fit in memory.
+
+| Technique | How | Error |
+|---|---|---|
+| **Count-Min Sketch + heap** | Count all items in a sketch; keep a heap of items whose estimated count is in the top K | Overestimates only; bounded by ε × total |
+| **Space-Saving** | Keep exactly K (or a bit more) counters; new items replace the minimum | Deterministic bounds; tiny memory |
+| **Sampling** | Count a sample of events and scale up | Unbiased, noisier for small counts |
+
+Sketches are **mergeable**, so per-task sketches can be combined. See [data structures for big data](/learn/hld/probabilistic-data-structures/). Present this as a trade-off: exact is achievable here thanks to partitioning and bucketing; approximate structures become necessary at larger key spaces or with tighter memory.
+
+### Deep dive 5: Hot keys
+
+A viral video sends a large share of events to one partition.
+- **Pre-aggregate upstream:** ingest servers batch counts per video for a second before producing (`video_id → +N`), cutting event volume dramatically.
+- **Two-stage aggregation:** partition by `(video_id, salt)` first, partially aggregate, then re-partition by `video_id` to combine. The final stage sees one record per salt per minute, not millions.
+
+### Deep dive 6: Accuracy, deduplication and bots
+
+- **Dedupe** repeated beacons per session (state keyed by `session_id + video_id` with a TTL).
+- **Bot filtering:** simple real-time rules (rates per IP or device), plus heavier offline models.
+- **Batch reconciliation (lambda architecture):** raw events in object storage are recomputed hourly or daily with full fraud filtering; the batch results **overwrite** the streaming lists for those windows. Streaming gives freshness; batch gives the final say.
+
+### Deep dive 7: Serving and dimensions
+
+- Store each list in Redis as a value (JSON / sorted set) keyed by `topk:{window}:{country}`, refreshed every minute. Cache at the CDN for a few seconds.
+- **Dimension explosion:** windows × countries × categories × devices multiplies the number of lists and the state. Precompute only the combinations the product needs; compute rare combinations on demand from an OLAP store (ClickHouse, Druid or Pinot) with a cache.
+
+### Deep dive 8 (extension): Trending by velocity
+
+"Trending" usually means **growing unusually fast**, not "most views". Compute a score such as current-hour views relative to a baseline (the same hour last week, or an exponentially decayed average), with smoothing and minimum thresholds, then take the top K by score. The pipeline is the same; only the scoring function changes.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Precomputed top-K, a stream of views, counts per video, a heap for top K |
+| Senior | Partition by video so merges are exact; minute/hour buckets for sliding windows; event time and late data; hot-key pre-aggregation; serving from Redis |
+| Staff | Exact vs. sketch trade-offs with error bounds; lambda reconciliation; bots and dedupe; dimension explosion and OLAP for rare queries; velocity-based trending |
+
+## Common mistakes
+
+- `SELECT … ORDER BY views DESC LIMIT K` over raw events at query time.
+- Partitioning events randomly, then merging local top-Ks (which can miss true top items).
+- Recomputing sliding windows from raw events every minute.
+- Unbounded state (no expiry for videos that stop getting views).
+- Ignoring bots and duplicate beacons.
+
+<Quiz questions={[
+  { q: "Why does partitioning view events by video_id make merging local top-K lists exact?", options: ["It sorts the videos", "Each video's full count lives in one partition, so any global top-K video must appear in its partition's local top-K", "Kafka guarantees global order", "It reduces the number of videos"], answer: 1, explanation: "With complete per-key counts in one place, the union of local top-Ks contains the global top-K." },
+  { q: "How do you maintain a 'last 60 minutes' count efficiently?", options: ["Rescan raw events every minute", "Keep per-minute buckets; add the newest and subtract the expired bucket", "Count since midnight", "Use processing time only"], answer: 1, explanation: "Bucketed sliding windows update incrementally." },
+  { q: "For a 30-day window, what keeps state small?", options: ["43,200 minute buckets per video", "Roll up to daily (or hourly) buckets, or compute it in a batch job", "Store raw events in Redis", "Skip the window"], answer: 1, explanation: "Coarser buckets for longer windows bound the state." },
+  { q: "When are Count-Min Sketch or Space-Saving appropriate?", options: ["Always", "When the key space is too large for exact per-key counts in memory and a small bounded error is acceptable", "Never in production", "Only for K = 1"], answer: 1, explanation: "Sketches trade a bounded error for much less memory." },
+  { q: "A viral video floods one partition. What helps most?", options: ["More Redis memory", "Pre-aggregate counts at the ingest tier and/or two-stage aggregation with salted keys", "Drop its events", "Use offset pagination"], answer: 1, explanation: "Aggregating before the final partition removes the per-event hot spot." }
+]} />
+
+## Related
+
+- [Stream processing (Flink)](/learn/hld/flink/) · [Kafka](/learn/hld/kafka/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/) · [Scaling writes](/learn/hld/scaling-writes/) · [Ad click aggregator](/learn/hld/ad-click-aggregator/)
