@@ -1,0 +1,180 @@
+---
+title: Design Live Comments
+description: Design real-time comments for live video streams with millions of concurrent viewers, covering SSE vs. WebSockets, the broadcast tier, routing comments to the right servers, fan-out maths, sampling and batching, reactions, bootstrap on join, ordering, moderation, spikes and reconnect storms.
+track: hld
+type: problem
+difficulty: hard
+tags: [real-time, sse, pub-sub, fan-out, live-video, broadcast]
+order: 113
+prompt: |
+  Design the live comments feature for a live-streaming platform (like Facebook Live, YouTube Live or Twitch chat). Viewers watching a live video can post comments and see other viewers' comments appear in near real time. The biggest streams have millions of concurrent viewers posting thousands of comments per second.
+lastReviewed: 2026-12-10
+---
+
+<TLDR>
+- Viewers mostly **receive**, so push comments over **SSE** (or WebSockets if the client also sends a lot); posting can be a plain HTTP call.
+- **Persist then publish:** comments are stored (partitioned by video), then published to a per-video channel; a fleet of **broadcast servers** subscribes **per video** (not per viewer) and fans out to their local connections.
+- The maths forces **sampling and batching**: 2M viewers × 5,000 comments/s = 10 billion deliveries per second. Show each viewer a **ranked sample** (~10–20 comments/s), **batched** every few hundred ms, and **aggregate reactions** into counts.
+- New viewers **bootstrap** with the most recent comments from a cache; ordering is approximate (by server timestamp), which is fine for chat-like UX.
+- Plan for **spikes and reconnect storms** (a stream starts, a goal is scored) and **inline moderation** before broadcast.
+</TLDR>
+
+Live comments is the **extreme fan-out** version of [real-time updates](/learn/hld/real-time-updates/). The key insight interviewers look for: you **can't** deliver every comment to every viewer on huge streams, and the architecture must fan out **per server, not per viewer**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Viewers of a live video can **post comments**.
+2. Viewers **see new comments** in near real time.
+3. Viewers who join late see **recent comments** immediately.
+4. Viewers can send **reactions** (hearts, emojis) shown as aggregate animations or counts.
+
+**Out of scope**
+- Threaded replies, comment search, replays of comments synced with VOD playback (mention as an extension), paid highlights.
+
+## 2. Non-functional requirements
+
+- **Latency:** a comment appears for other viewers within ~1–2 s.
+- **Scale:** the platform hosts ~100k concurrent streams; the largest have **millions** of concurrent viewers and **thousands of comments per second**.
+- **Availability:** comments degrade gracefully (fewer comments shown) rather than failing.
+- **Durability:** posted comments are stored (for moderation, replays and analytics).
+- **Safety:** abusive comments are blocked before most viewers see them.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Huge stream fan-out | 2M viewers × 5,000 comments/s | **10 billion deliveries/s**: impossible and pointless |
+| Readable rate | A human can read maybe 5–20 comments/s | Show **~10–20/s** per viewer |
+| Sampled fan-out | 2M viewers × 15 comments/s, batched into 4 frames/s | ~8M frames/s across the broadcast fleet |
+| Broadcast servers | ~100k–500k connections each | ~10–20 servers for that stream's viewers (more across the platform) |
+| Platform-wide comments | ~100k streams × ~2 comments/s average | ~200k comments/s written |
+| Storage | 200k/s × ~200 B | ~40 MB/s ≈ 3.5 TB/day |
+
+**Takeaway:** the write path is moderate; the delivery path must be **per-server fan-out with sampling and batching**.
+
+## 4. Core entities and API
+
+- `LiveVideo` (id, owner_id, status, started_at)
+- `Comment` (id, video_id, author_id, text, created_at, status, score)
+- `ReactionCount` (video_id, type, count per second): aggregated
+
+```http
+POST /v1/live/{videoId}/comments       { text, clientId }      → 201 { commentId }   (rate-limited per user)
+POST /v1/live/{videoId}/reactions      { type: "heart" }       → 202
+GET  /v1/live/{videoId}/comments/recent?limit=50                → bootstrap on join
+GET  /v1/live/{videoId}/stream          (SSE)                   → events: comment batches, reaction counts
+```
+
+```text
+event: comments
+data: { "batch": [ { "id": "c_91", "author": "…", "text": "Goal!!", "ts": … }, … ] }
+
+event: reactions
+data: { "heart": 1834, "laugh": 220, "window_ms": 1000 }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  V1[Viewer posting] --> GW[API gateway<br/>auth, rate limit]
+  GW --> CS[Comment service<br/>validate, moderate]
+  CS --> DB[(Comment store<br/>partitioned by video + time)]
+  CS --> REC[(Recent comments cache<br/>per video)]
+  CS -- publish video:123 --> PS[[Pub/sub<br/>per-video channels]]
+  PS --> AGG[Per-video selector<br/>rank, sample, batch]
+  AGG --> PS2[[Broadcast channel<br/>video:123:out]]
+  PS2 --> B1[Broadcast server 1]
+  PS2 --> B2[Broadcast server 2]
+  B1 -- SSE --> VW1[Viewers]
+  B2 -- SSE --> VW2[Viewers]
+```
+
+1. **Posting:** the comment service authenticates, rate-limits, runs fast moderation, stores the comment, updates the recent-comments cache, and **publishes** it to the video's channel.
+2. **Selection:** for busy videos, a **per-video selector** ranks and samples comments and emits **batches** a few times per second on an output channel. Quiet videos pass through directly.
+3. **Broadcast servers** hold viewers' SSE connections. Each server **subscribes to the output channels of the videos its viewers are watching**, and writes each batch to all of its local connections for that video.
+4. **Joining viewers** first fetch recent comments, then receive the live stream.
+
+## 6. Deep dives
+
+### Deep dive 1: SSE vs. WebSockets
+
+- Viewers **receive** far more than they send, so **SSE** fits: plain HTTP, automatic reconnect with `Last-Event-ID`, works through proxies and CDNs, multiplexed over HTTP/2.
+- Posting a comment is an infrequent **HTTP POST**.
+- WebSockets are fine too (especially if the app already holds one for other features), but bidirectional transport isn't required. See [networking essentials](/learn/hld/networking-essentials/).
+
+### Deep dive 2: Routing comments to the right broadcast servers
+
+The naive approach (one channel per viewer, or broadcasting every comment to every server) collapses at scale.
+
+| Approach | How | Fit |
+|---|---|---|
+| **Per-video channels, servers subscribe** ✅ | When a server gets its first viewer for video X, it subscribes to `video:X:out`; it unsubscribes when the last one leaves | Each comment batch is delivered **once per server**, which fans out locally |
+| Viewers routed by video (consistent hashing) | Route all viewers of a video to a dedicated set of servers | Reduces subscriptions; hot videos need many servers anyway |
+| Hierarchical relays | Regional relays subscribe once and feed local broadcast servers | Needed for global mega-streams to cut cross-region traffic |
+
+**Pub/sub choice:** Redis Pub/Sub (fast, fire-and-forget: fine because comments are stored and missed ones simply aren't shown live), NATS, or Kafka for durability with partitions by video. For the biggest streams, a dedicated fan-out tree (selector → regional relays → broadcast servers) avoids any single pub/sub node carrying everything.
+
+### Deep dive 3: Sampling, ranking and batching
+
+For a stream with 5,000 comments/s:
+- **Rank** each comment quickly: comments from the viewer's **friends** or followed accounts, verified creators, moderators and the streamer get priority; low-quality, duplicate ("first!!!") and flagged comments get demoted.
+- **Sample** to a target rate (e.g. 15/s overall), possibly with a small **personalised** layer at the broadcast server (always include the viewer's friends' comments and their own).
+- **Batch** into frames every ~250–500 ms: one SSE event with several comments, which cuts per-message overhead dramatically.
+- **Quiet streams** (most streams) bypass sampling: every comment is shown.
+- The viewer **always sees their own comment** immediately (client-side optimistic insert).
+
+### Deep dive 4: Reactions
+
+- Individual reactions (hearts) are **never** delivered one by one. Count them per video per type per second (in memory on the posting tier, merged via a stream processor or Redis `INCRBY`).
+- Broadcast **aggregate counts** once per second; the client animates a proportional number of floating hearts.
+- Reactions don't need durable per-event storage; keep aggregates for analytics.
+
+### Deep dive 5: Bootstrap and ordering
+
+- **On join:** fetch the last ~50 comments from the **recent-comments cache** (a capped list per video in Redis), then open the SSE stream. Use the last comment ID as `Last-Event-ID` to avoid gaps and duplicates.
+- **Ordering:** comments are ordered by **server receive time** (time-sortable IDs). Strict global ordering isn't needed for a fast-moving chat; clients sort each batch and drop duplicates by ID.
+- **Storage:** comments partitioned by `(video_id, time bucket)` in a wide-column store, used for moderation review, replays and analytics, never on the live delivery path.
+
+### Deep dive 6: Moderation
+
+- **Inline, fast checks** before publishing: blocklists, regex and keyword filters, spam heuristics, user reputation, and a fast ML classifier (single-digit milliseconds).
+- **Asynchronous deeper checks** after publishing; if a comment is later flagged, publish a **retraction** event (`delete c_91`) so clients remove it.
+- **Streamer and moderator tools:** slow mode (one comment per user every N seconds), followers-only chat, banning users, word filters.
+- **Rate limits** per user and per IP on posting. See [rate limiter](/learn/hld/rate-limiter/).
+
+### Deep dive 7: Spikes and reconnect storms
+
+- **Stream start:** millions of viewers connect within seconds. Broadcast servers autoscale on connection counts ahead of scheduled big events; the edge and load balancers absorb the burst; the bootstrap endpoint is served from cache.
+- **Moments** (a goal, a reveal): comment rates jump 10x. Sampling caps delivery, so only the write path grows. Buffer writes through a queue if the store lags.
+- **Server failures or deploys:** clients reconnect with **jittered exponential backoff**; drain servers gradually. See [real-time updates](/learn/hld/real-time-updates/).
+- **Graceful degradation:** under overload, lower the sampled rate or batch less often instead of failing.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | SSE or WebSockets, a comment store, pub/sub per video, broadcast servers |
+| Senior | Fan-out maths, per-server subscriptions, sampling and batching, bootstrap with recent comments, reactions as aggregates, moderation |
+| Staff | Hierarchical relays for mega-streams, personalised sampling, degradation strategy under spikes, multi-region broadcast, end-to-end capacity planning |
+
+## Common mistakes
+
+- Delivering every comment to every viewer on huge streams.
+- One pub/sub channel per viewer.
+- Sending every reaction as its own event.
+- Reading comments from the database on the live path.
+- No plan for connection spikes at stream start.
+
+<Quiz questions={[
+  { q: "A stream has 2M viewers and 5,000 comments/s. What makes delivery feasible?", options: ["Bigger servers", "Ranking and sampling to ~10–20 comments/s per viewer, batched into frames, fanned out per broadcast server", "Long polling", "Storing comments in Redis"], answer: 1, explanation: "Full delivery would be 10B messages/s; sampling and batching cut it by orders of magnitude." },
+  { q: "How do broadcast servers receive the comments for the videos their viewers watch?", options: ["One channel per viewer", "Each server subscribes once to the video's channel and fans out to its local connections", "They poll the database", "Clients relay to each other"], answer: 1, explanation: "Per-server subscriptions mean one delivery per server, not per viewer." },
+  { q: "How should reactions (hearts) be delivered?", options: ["One event per reaction", "Aggregated counts per type broadcast about once per second", "By email", "Stored per event and fetched on refresh"], answer: 1, explanation: "Aggregation turns millions of events into a tiny periodic update." },
+  { q: "A viewer joins a stream mid-way. What do they see first?", options: ["Nothing until a new comment arrives", "The last ~50 comments from a per-video recent cache, then the live SSE stream", "The full comment history", "Only reactions"], answer: 1, explanation: "Bootstrapping from a cache gives context instantly without hitting the database." },
+  { q: "Why is SSE a natural transport for live comments?", options: ["It's bidirectional", "Viewers mostly receive; SSE is plain HTTP with automatic reconnect and resume, and posting is a simple POST", "It uses UDP", "It's required by CDNs"], answer: 1, explanation: "One-way streaming fits the read-dominated workload." }
+]} />
+
+## Related
+
+- [Real-time updates](/learn/hld/real-time-updates/) · [Networking essentials](/learn/hld/networking-essentials/) · [Rate limiter](/learn/hld/rate-limiter/) · [Redis](/learn/hld/redis/) · [Design a Chat App](/learn/hld/chat-app/)

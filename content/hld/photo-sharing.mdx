@@ -1,0 +1,181 @@
+---
+title: Design a Photo Sharing App (Instagram)
+description: Design a photo and short-video sharing app, covering the media upload and processing pipeline, image variants and CDN delivery, the home feed with hybrid fan-out, profile grids, likes and comments at scale, ID generation and sharding, and consistency for authors.
+track: hld
+type: problem
+difficulty: hard
+tags: [media, cdn, news-feed, fan-out, counters, sharding]
+order: 112
+prompt: |
+  Design a photo sharing app like Instagram. Users upload photos (and short videos) with captions, follow other users, scroll a home feed of posts from accounts they follow, view profile grids, and like and comment on posts. Assume 500 million daily active users.
+lastReviewed: 2026-12-10
+---
+
+<TLDR>
+- Three subsystems: a **media pipeline** (direct-to-storage uploads → resized variants → CDN), the **feed** (precomputed timelines with **hybrid fan-out**), and **engagement** (likes, comments, counters).
+- Clients upload **directly to object storage** with pre-signed URLs; an async pipeline generates **multiple sizes and formats**; media is served via **CDN** with progressive placeholders.
+- The home feed reuses the [news feed](/learn/hld/news-feed/) design: **fan-out on write** to Redis timelines for normal accounts, **pull for celebrities**, hydrate post IDs from caches.
+- **Likes** are a huge write stream: store like edges keyed by post, keep **sharded / aggregated counters**, and answer "did I like this?" with a per-user lookup.
+- **Time-sortable IDs with an embedded shard ID** (Instagram's classic scheme) make posts routable and sortable without lookups.
+</TLDR>
+
+Instagram combines [handling large files](/learn/hld/handling-large-blobs/) with the [news feed](/learn/hld/news-feed/) problem, plus an engagement system that's write-heavy at enormous scale.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Upload** photos (and short videos) with a caption.
+2. **Follow / unfollow** users.
+3. **Home feed** of posts from followed accounts (newest first or lightly ranked), with infinite scroll.
+4. **Profile grid** of a user's posts.
+5. **Like** and **comment** on posts; see counts.
+
+**Out of scope**
+- Stories, Reels recommendations, Explore, search, direct messages, ads.
+
+## 2. Non-functional requirements
+
+- **Fast feeds:** feed loads within ~300 ms; images start rendering immediately (placeholders, progressive loading).
+- **Reliable uploads** on poor mobile networks; posts appear for the author instantly.
+- **High availability** for viewing; eventual consistency acceptable for feeds and counts.
+- **Durability:** uploaded media is never lost.
+- **Scale:** 500M DAU, celebrity accounts with hundreds of millions of followers.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| New posts | 500M × 0.2 posts/day ÷ 86,400 | **~1.2k posts/s** |
+| Media ingest | 100M photos/day × ~2 MB original | **~200 TB/day** of originals |
+| Variants | ~4–6 sizes/formats, ~0.5 MB total per photo | ~50 TB/day more |
+| Feed loads | 500M × 15 loads/day ÷ 86,400 | **~87k/s** (peak ~250k/s) |
+| Image egress | ~87k feed loads/s × ~10 images × ~100 KB | **~87 GB/s (~700 Gbit/s)** → CDN essential |
+| Likes | 500M × 10 likes/day ÷ 86,400 | **~58k likes/s** |
+| Comments | 500M × 1/day | ~6k/s |
+
+**Takeaways:** media storage and CDN egress dominate the infrastructure; feeds are read-heavy; likes are a very high-volume write stream.
+
+## 4. Core entities and API
+
+- `User`, `Follow` (follower_id, followee_id)
+- `Post` (id, author_id, caption, media: [media_id], created_at, like_count, comment_count)
+- `Media` (id, owner_id, status: pending / processing / ready, variants (size → key), width, height, blurhash)
+- `Like` (post_id, user_id, created_at)
+- `Comment` (id, post_id, author_id, text, created_at)
+
+```http
+POST /v1/media/uploads           { contentType, size }                        → { mediaId, uploadUrl }
+PUT  {uploadUrl}                  (bytes → object storage)
+POST /v1/posts                    { mediaIds: [...], caption }                → 201 { postId }   (media may still be processing)
+GET  /v1/feed?cursor=…                                                        → { posts: [...], nextCursor }
+GET  /v1/users/{id}/posts?cursor=…                                            → profile grid
+PUT  /v1/posts/{id}/like          (idempotent)    DELETE /v1/posts/{id}/like
+POST /v1/posts/{id}/comments      { text }        GET /v1/posts/{id}/comments?cursor=…
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  APP[Mobile app] -- pre-signed PUT --> OS[(Object storage<br/>originals)]
+  OS -- upload event --> MP[Media processing<br/>resize, formats, blurhash,<br/>moderation]
+  MP --> VAR[(Variants)] --> CDN[CDN]
+  APP --> GW[API gateway]
+  GW --> PS[Post service] --> PDB[(Posts DB<br/>sharded by author)]
+  PS -- PostCreated --> K[[Kafka]]
+  K --> FO[Fan-out workers] --> TL[(Timeline cache<br/>Redis)]
+  GW --> FS[Feed service] --> TL
+  FS --> PC[(Post / user / count caches)]
+  GW --> ENG[Engagement service] --> LDB[(Likes & comments<br/>Cassandra)]
+  ENG --> CNT[(Counters)]
+  APP -- images --> CDN
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Media upload and processing
+
+1. The app requests an upload URL; the server creates a `Media` row (`pending`) and returns a **pre-signed URL** (multipart for videos).
+2. The app uploads **directly to object storage**, then creates the post referencing the media ID.
+3. The storage event triggers the **processing pipeline**: validate (magic bytes), strip location EXIF, generate **variants** (e.g. 150 px thumbnail, 320 / 640 / 1080 px, in modern formats like WebP/AVIF with JPEG fallback), compute a **blurhash** placeholder, and run **content moderation**.
+4. The media becomes `ready`; the post becomes visible to others once all its media is ready (the author sees it immediately, using the local image).
+
+**Optimisations:** compress on the client before upload (huge bandwidth savings on mobile), and optionally upload **in the background while the user writes the caption**, so posting feels instant.
+
+### Deep dive 2: Media delivery
+
+- All images are served via a **CDN** from immutable, versioned keys (cache forever).
+- The client requests the **variant matching the screen size**; an on-the-fly **image resizing CDN** is an alternative to pre-generating every size.
+- **Progressive loading:** show the blurhash placeholder instantly, then the low-res variant, then full resolution.
+- **Prefetch** the next few posts' images while the user scrolls.
+- Storage tiering: originals of old, rarely viewed posts move to colder storage; variants stay hot only while popular.
+
+### Deep dive 3: The home feed
+
+Same core design as the [news feed](/learn/hld/news-feed/):
+- **Fan-out on write** pushes post IDs into followers' Redis timelines (capped lists).
+- **Celebrity accounts** (tens or hundreds of millions of followers) aren't fanned out; their recent posts are **pulled and merged** at read time.
+- **Hydration:** batch-fetch post metadata, author profiles and counts from caches.
+- **Ranking** (optional): candidate generation from the timeline + a lightweight model (engagement predictions, recency, relationship strength).
+- Skip fan-out to inactive users; rebuild their timeline on demand.
+
+### Deep dive 4: Likes at 58k/s
+
+- **Store like edges** in a wide-column store partitioned by `post_id` (clustering by `user_id`): `PUT` like = upsert (idempotent), unlike = delete. "Who liked this?" is a single-partition scan.
+- **"Did I like this post?"** must be answered for every post in every feed: keep a per-user structure (a partition `likes_by_user(user_id, post_id)`), or check the post's likes partition for `(post_id, user_id)`, with results cached per user and per page of feed.
+- **Counts:** don't run `COUNT(*)`. Maintain `like_count` via:
+  - **Asynchronous aggregation:** like events → Kafka → a stream processor batches increments per post every second → update the counter store, or
+  - **Sharded counters** for hot posts (N sub-counters summed on read).
+- **Viral posts:** a celebrity post can get hundreds of thousands of likes per minute. Pre-aggregate increments in memory per server before flushing, and serve approximate counts ("1.2M likes") from cache.
+
+See [scaling writes](/learn/hld/scaling-writes/).
+
+### Deep dive 5: Comments
+
+- Store comments partitioned by `post_id` with time-ordered IDs; paginate with cursors (newest or "top").
+- `comment_count` maintained like `like_count`.
+- Run **spam and abuse filters** before (or right after) publishing; hide flagged comments.
+- Show a couple of preview comments in the feed from a small cached list per post.
+
+### Deep dive 6: IDs and sharding
+
+- **Posts are sharded by `author_id`**, so a profile grid is a single-shard, time-ordered query (`WHERE author_id = ? AND id < :cursor ORDER BY id DESC`).
+- **Time-sortable 64-bit IDs with an embedded logical shard ID** (Instagram's well-known scheme: ~41 bits of milliseconds, ~13 bits of shard ID, ~10 bits of sequence) mean:
+  - IDs sort by creation time (cursor pagination by ID),
+  - any post ID can be routed to its shard without a lookup.
+- **Thousands of logical shards** mapped onto fewer physical database servers allow rebalancing by moving whole shards. See [sharding](/learn/hld/sharding/).
+
+### Deep dive 7: Consistency for authors and edge cases
+
+- **The author sees their post immediately** (inserted into their own timeline and profile synchronously; local media shown before processing completes).
+- **Deleted posts** are filtered during feed hydration; media is deleted asynchronously (and purged from the CDN).
+- **Private accounts and blocks** are enforced at read time (hydration), not only at fan-out.
+- **Counts are eventually consistent**; the user's own like toggles optimistically in the UI.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Object storage + CDN for media, posts DB, follows, a feed (fan-out), likes table |
+| Senior | Direct uploads with an async variants pipeline; hybrid fan-out; hydration from caches; like counts via aggregation or sharded counters; "did I like it" lookup; sharding by author |
+| Staff | Egress and storage economics, progressive delivery, ID scheme with embedded shard, hot-post write strategies, read-time privacy enforcement, ranking pipeline |
+
+## Common mistakes
+
+- Uploading images through the API servers.
+- Serving original-resolution images to phones.
+- `COUNT(*)` for like counts on every feed render.
+- Pure fan-out on write including celebrities.
+- Forgetting the "liked by me" state for each post in the feed.
+
+<Quiz questions={[
+  { q: "Why generate several image variants after upload?", options: ["To use more storage", "So each device downloads a size matching its screen, saving bandwidth and loading faster", "For backups", "To support likes"], answer: 1, explanation: "Right-sized variants cut egress and latency." },
+  { q: "~58k likes/s. How should like counts be maintained?", options: ["COUNT(*) per render", "Aggregate like events asynchronously (or use sharded counters) and serve counts from cache", "Update one row per like synchronously", "Store counts only on the client"], answer: 1, explanation: "Batching increments avoids hot rows and expensive counts." },
+  { q: "What does embedding a shard ID in each post ID give you?", options: ["Smaller IDs", "Any post can be routed to its shard without a lookup, and IDs still sort by time", "Stronger encryption", "Fewer shards"], answer: 1, explanation: "Instagram-style IDs combine time ordering with routing information." },
+  { q: "How do posts from an account with 300M followers reach followers' feeds?", options: ["Fan out to all 300M timelines", "Skip fan-out; followers' feed requests pull the account's recent posts and merge them", "Email followers", "They don't"], answer: 1, explanation: "The hybrid model avoids enormous fan-out writes." },
+  { q: "How can posting feel instant on a slow mobile network?", options: ["Smaller captions", "Compress on the device and start uploading in the background while the user writes the caption", "Upload after posting", "Use SMS"], answer: 1, explanation: "Overlapping the upload with caption entry hides upload time." }
+]} />
+
+## Related
+
+- [Design a News Feed](/learn/hld/news-feed/) · [Handling large files](/learn/hld/handling-large-blobs/) · [Scaling writes](/learn/hld/scaling-writes/) · [Sharding](/learn/hld/sharding/) · [Caching](/learn/hld/caching/)
