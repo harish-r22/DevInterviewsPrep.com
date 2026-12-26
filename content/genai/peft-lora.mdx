@@ -1,0 +1,137 @@
+---
+title: Parameter-Efficient Fine-Tuning (LoRA)
+description: How parameter-efficient fine-tuning works, covering the low-rank update idea behind LoRA, rank and alpha, which layers to adapt, parameter and memory savings with worked numbers, merging and serving many adapters, QLoRA's 4-bit NF4 base, double quantization and paged optimizers, other PEFT methods (adapters, prefix and prompt tuning, IA³, DoRA), and when PEFT falls short.
+track: genai
+type: concept
+difficulty: medium
+tags: [lora, qlora, peft, fine-tuning, adapters, memory]
+order: 80
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **PEFT** freezes the pretrained weights and trains a **small number of new parameters**. Memory, storage and training cost drop dramatically, with quality close to full fine-tuning for most tasks.
+- **LoRA** represents the weight change as a **low-rank product**: `W' = W + (α/r) · B·A`, with `A` of size r × d and `B` of size d × r, and rank r around 8–64. One 4,096 × 4,096 matrix has 16.8M weights; its rank-16 LoRA update has **131k**, under 1%.
+- No optimizer state or gradients for the frozen base, so memory falls from ~16 bytes per parameter to roughly **the weights plus a small extra**. Adapters are a few MB to a few hundred MB, so you can keep **one base model and many adapters**.
+- **QLoRA** quantizes the frozen base to **4-bit (NF4)** and trains LoRA adapters on top, making a 65–70B fine-tune fit on a single 48 GB GPU.
+- After training, LoRA can be **merged** into the weights (zero extra latency), or kept separate so a server can apply **different adapters per request**.
+</TLDR>
+
+## 1. Why parameter-efficient?
+
+Full fine-tuning updates every weight. That means:
+- **Training memory** of ~16 bytes per parameter (weights, gradients, optimizer states), so a cluster for large models.
+- A **full copy of the model** per fine-tune: 140 GB per 70B variant. Ten customers means 1.4 TB of checkpoints, and ten separate deployments.
+- More risk of **catastrophic forgetting**, since every weight moves.
+
+The observation behind PEFT: the **change** needed to adapt a pretrained model to a task is **small and structured**. Experiments show fine-tuning updates have low "intrinsic dimension": they can be captured with far fewer free parameters than the model has.
+
+## 2. How LoRA works
+
+For a frozen weight matrix `W` (d_out × d_in), LoRA learns an update `ΔW` constrained to **rank r**:
+
+```text
+ΔW = B · A          A: r × d_in      B: d_out × r      r ≪ d
+h  = W·x + (α / r) · B·(A·x)
+```
+
+- `A` projects the input down to r dimensions; `B` projects back up.
+- **Initialisation:** `A` random and `B` **zero**, so at the start `ΔW = 0` and the model behaves exactly like the base. Training then moves away from it smoothly.
+- **α (alpha)** scales the update. Dividing by r keeps the update's magnitude roughly stable when you change the rank, so the learning rate doesn't need re-tuning. A common choice is α = r or α = 2r.
+
+**Parameter savings, worked out.** For a 4,096 × 4,096 projection and r = 16:
+
+```text
+full matrix:  4,096 × 4,096           = 16,777,216 parameters
+LoRA:         16 × 4,096 + 4,096 × 16 = 131,072 parameters   (0.78%)
+```
+
+Apply LoRA to the attention and FFN projections across 32 layers of a 7B model, and you train roughly **20–80M parameters**, about 0.3–1% of the model.
+
+## 3. Choices that matter
+
+**Which layers.** The original LoRA paper adapted only the attention query and value projections. Later practice (and QLoRA's results) found that adapting **all linear layers** (Q, K, V, O and the FFN up, gate and down projections) gives better quality, often matching full fine-tuning, for a modest increase in parameters.
+
+**Rank.**
+- Low ranks (8–16) suffice for format and style changes.
+- Higher ranks (32–128) help for harder tasks or larger datasets.
+- Gains flatten quickly. Rank matters less than data quality and which layers you adapt.
+
+**Learning rate.** LoRA usually needs a **higher** learning rate than full fine-tuning (around 1e-4 to 3e-4), since only the small matrices learn.
+
+**Dropout on the LoRA path** (around 0.05–0.1) can help on small datasets.
+
+## 4. Memory: where the savings come from
+
+| | Full fine-tuning | LoRA |
+|---|---|---|
+| Base weights | Trainable, BF16 (2 B/param) | **Frozen**, BF16 (2 B/param) |
+| Gradients | 2 B/param | Only for the LoRA params (tiny) |
+| Optimizer states (Adam) | 8–12 B/param | Only for the LoRA params (tiny) |
+| Activations | Needed | Still needed (reduce with checkpointing) |
+| **Total for 7B** | ~110–120 GB | **~16–20 GB** |
+
+Gradients still flow **through** the frozen weights to reach the adapters in earlier layers, so the backward pass still costs compute, but nothing is stored for the frozen weights themselves.
+
+## 5. QLoRA: fine-tuning on a 4-bit base
+
+QLoRA pushes memory down further by **quantizing the frozen base weights to 4 bits**:
+- **NF4 (4-bit NormalFloat):** a 4-bit data type whose 16 levels are placed at the quantiles of a normal distribution, which matches how pretrained weights are distributed. That loses less information than uniform 4-bit integers.
+- **Double quantization:** the per-block scaling constants are themselves quantized, saving roughly another 0.4 bits per parameter.
+- **Paged optimizers:** optimizer states can spill to CPU memory during memory spikes (from long sequences, say), avoiding out-of-memory crashes.
+- During the forward and backward passes, each block of weights is **dequantized to BF16 on the fly** for the matrix multiply. The LoRA adapters themselves stay in BF16.
+
+Result: a 7B model fine-tunes in ~6–10 GB of GPU memory, and a 65–70B model on a **single 48 GB GPU**, with quality close to 16-bit LoRA. The cost is slower training, because of dequantization overhead.
+
+## 6. Merging and serving
+
+**Merge for single-task deployment.** After training, compute `W' = W + (α/r)·B·A` once and save `W'`. Inference is then exactly as fast as the base model. There's no extra computation at all.
+
+**Keep adapters separate for multi-tenant serving.** One base model in GPU memory, with many adapters (one per customer or task), each only MBs:
+- Each request specifies its adapter. The server computes the base output once and adds the right `B·A·x` for each request in the batch.
+- Specialised serving systems batch requests that use **different adapters** together efficiently (multi-LoRA serving, as in S-LoRA and vLLM), so hundreds of fine-tunes can share a GPU.
+- That changes the economics: per-customer fine-tunes become cheap to store and serve.
+
+**Caveat with quantized bases:** merging LoRA into a 4-bit base changes the weights, so they need re-quantizing, which can lose some quality. Many teams merge into the BF16 base, then quantize the merged model for serving.
+
+## 7. Other PEFT methods
+
+| Method | Idea | Notes |
+|---|---|---|
+| **Adapters** | Small bottleneck MLPs inserted between layers | The early PEFT approach; adds inference latency because they can't be merged |
+| **Prefix tuning** | Learn key/value vectors prepended at every layer | Few parameters; uses up context positions; less stable |
+| **Prompt tuning** | Learn "soft prompt" embeddings prepended to the input | Very few parameters; works best on large models |
+| **IA³** | Learn per-dimension scaling vectors for keys, values and FFN activations | Even fewer parameters than LoRA |
+| **DoRA** | Decompose weights into **magnitude** and **direction**, apply LoRA to the direction | Often closer to full fine-tuning quality at the same rank |
+| **LoRA variants** (rsLoRA, LoRA+, and others) | Better scaling or learning rates for A and B | Incremental improvements |
+
+LoRA, and QLoRA when memory-limited, remain the practical defaults.
+
+## 8. When PEFT isn't enough
+
+- **Big distribution shifts:** a new language, a very different domain, or teaching a lot of new knowledge. Full fine-tuning or continued pretraining may do noticeably better. Research suggests LoRA "learns less and forgets less": it changes behaviour more conservatively.
+- **Large datasets:** with millions of examples, the low-rank constraint can become a bottleneck. Higher rank or full fine-tuning helps.
+- **Inference speed:** an unmerged adapter adds a small cost per layer. Merge for latency-critical single-task deployments.
+
+<Callout type="interview">
+A crisp LoRA explanation: **"Freeze W. Learn the update as B·A with rank r, so only a tiny fraction of parameters train. B starts at zero so we begin at the base model. No gradients or optimizer state for W, so memory drops by around 5×. And we can merge it afterwards, or serve many adapters on one base."** Then do the 4,096 × 16 parameter arithmetic.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Saying LoRA makes **inference** faster. It makes **training** cheaper. Merged LoRA is the same speed as the base.
+- Adapting only Q and V and concluding LoRA is weak.
+- Forgetting that activations still need memory.
+- Merging into a 4-bit base without considering re-quantization loss.
+</Callout>
+
+<Quiz questions={[
+  { q: "How does LoRA represent the weight update?", options: ["As a full copy of W", "As a low-rank product B·A added to the frozen weight", "By pruning W", "By quantizing W"], answer: 1, explanation: "The update ΔW is constrained to rank r via two small matrices." },
+  { q: "How many trainable parameters does a rank-16 LoRA add to one 4,096 × 4,096 matrix?", options: ["16", "65,536", "131,072", "16.7M"], answer: 2, explanation: "16 × 4,096 + 4,096 × 16 = 131,072." },
+  { q: "Why is B initialised to zero?", options: ["To save memory", "So the update starts at zero and the model initially behaves exactly like the base", "It's required for quantization", "To speed up inference"], answer: 1, explanation: "Training starts from the pretrained behaviour and moves gradually." },
+  { q: "What does QLoRA add on top of LoRA?", options: ["A bigger rank", "A 4-bit NF4-quantized frozen base, double quantization and paged optimizers", "Full fine-tuning", "A new tokenizer"], answer: 1, explanation: "Quantizing the frozen base cuts memory so large models fit on one GPU." },
+  { q: "Why keep LoRA adapters unmerged in a multi-tenant service?", options: ["They're faster that way", "One base model can serve many tasks or customers, each with a small adapter applied per request", "Merging is impossible", "To use more memory"], answer: 1, explanation: "Multi-LoRA serving shares the expensive base across many fine-tunes." }
+]} />
+
+## Related
+
+- [Fine-tuning](/learn/genai/fine-tuning/) · [Quantization & distillation](/learn/genai/quantization/) · [Inference optimization](/learn/genai/inference-optimization/) · [Alignment](/learn/genai/alignment/) · [Pretraining](/learn/genai/pretraining/)

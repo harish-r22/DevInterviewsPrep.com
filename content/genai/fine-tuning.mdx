@@ -1,0 +1,152 @@
+---
+title: Fine-Tuning
+description: When and how to fine-tune LLMs, covering the decision between prompting, RAG and fine-tuning, continued pretraining vs. supervised fine-tuning vs. task tuning, building training data, chat templates and loss masking, hyperparameters, catastrophic forgetting, distillation from larger models, memory and cost, evaluation, and a practical workflow.
+track: genai
+type: concept
+difficulty: medium
+tags: [fine-tuning, sft, instruction-tuning, distillation, training-data]
+order: 70
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Fine-tuning continues training a pretrained model on **your data** to change its **behaviour**: format, style, task skill or domain fluency. It's poor at reliably adding **new facts**; that's what [RAG](/learn/rag/) is for.
+- Try in order: **prompting** (cheapest), **RAG** (for knowledge), then **fine-tuning** when prompts can't reliably produce the behaviour, or when you need a **smaller, cheaper, faster** model to match a big one on a narrow task.
+- **Data quality dominates.** A few thousand clean, diverse, correctly formatted examples often beat 100k noisy ones. Use the model's **chat template**, and **mask the loss** on prompt tokens so the model learns to produce responses, not to predict user messages.
+- Use a **small learning rate** and **1–3 epochs**. Watch for **overfitting** and **catastrophic forgetting** of general abilities.
+- **Full fine-tuning** needs ~16 bytes per parameter of GPU memory. **LoRA/QLoRA** ([next page](/learn/genai/peft-lora/)) make it affordable on one GPU. Always measure against a held-out **evaluation set**, compared with the prompted baseline.
+</TLDR>
+
+## 1. What fine-tuning is good and bad at
+
+| Good at | Bad at |
+|---|---|
+| A consistent **output format** (always valid JSON in your schema) | **Adding facts** reliably: the model may learn them partially and hallucinate around them |
+| **Style and tone** (your brand voice, terse clinical notes) | Keeping knowledge **fresh**: every update means retraining |
+| **Narrow task skill**: classification, extraction, routing, domain-specific writing | **Citing sources** for what it knows |
+| **Shorter prompts**: instructions baked into weights save tokens on every call | **Access control**: the model can't "unknow" data for users who shouldn't see it |
+| Making a **small model** match a large one on your task (distillation) | Fixing problems caused by missing information at query time |
+
+The usual summary: **RAG for knowledge, fine-tuning for behaviour.** They combine well: a fine-tuned model that's good at using retrieved context is a common production setup.
+
+## 2. The decision ladder
+
+1. **Prompting:** a clear system prompt, a few examples, a structured output schema. Fast to iterate, no training. Build an **evaluation set** now, because you'll need it to judge every later step.
+2. **RAG:** if failures come from **missing knowledge** (internal documents, recent events), add retrieval.
+3. **Fine-tuning:** if failures are **behavioural** and persist despite good prompts (inconsistent format, wrong tone, weak domain reasoning), or if **cost and latency** demand a smaller model, fine-tune.
+
+Signs fine-tuning is worth it:
+- You have a **stable task** with high volume, so the training effort pays off.
+- You can collect **hundreds to thousands of good examples**.
+- Your prompt has grown to thousands of tokens of instructions and examples.
+- A frontier model does the task well, but costs too much at your volume. **Distil** it into a small model.
+
+## 3. Types of fine-tuning
+
+| Type | Data | Purpose |
+|---|---|---|
+| **Continued pretraining** (domain adaptation) | Large amounts of **raw domain text** (legal, medical, a programming language), next-token loss on everything | Teach domain vocabulary and style; needs much more data and compute |
+| **Supervised fine-tuning (SFT)** / instruction tuning | **(prompt, ideal response)** pairs | Teach the model to follow instructions and respond in a desired way |
+| **Task-specific fine-tuning** | Inputs and labels for one task (classification, extraction) | Maximise accuracy on that task, often with a small model |
+| **Preference tuning** (DPO and others) | **(prompt, better response, worse response)** | Refine quality and preferences beyond what demonstrations teach. See [alignment](/learn/genai/alignment/) |
+
+Most product fine-tuning is **SFT** on an already instruction-tuned model, sometimes followed by preference tuning.
+
+## 4. Building the training data
+
+**Quality beats quantity.** Studies of instruction tuning repeatedly find that a small, carefully curated set (a thousand or so diverse, high-quality examples) can match much larger noisy sets for teaching format and style. The model already has the knowledge; it's learning **how to respond**.
+
+Where examples come from:
+- **Production logs**, cleaned and corrected by experts. The best source, because it matches real inputs.
+- **Expert-written** examples: expensive, but high quality.
+- **Synthetic:** a strong model generates responses (or inputs), then filtering and spot checks keep the good ones. That's distillation (section 7).
+
+Checklist:
+- **Diversity:** cover the real range of inputs: easy and hard, short and long, edge cases, the ways users phrase things. Duplicate-heavy data makes the model brittle.
+- **Correctness:** every response is something you'd be happy for the model to produce. The model will learn errors as faithfully as good answers.
+- **Consistency:** one style and format convention. Mixed conventions produce a model that randomly switches.
+- **Include refusals and "I don't know" cases** where appropriate, or the model learns to always answer.
+- **Hold out** a test set **before** training, drawn from the same distribution, and never train on it.
+
+**Formatting.** Format every example with the **model's chat template**, exactly as it will be used at inference: the same system prompt style, role markers and special tokens. Train–serve mismatch in formatting quietly degrades results.
+
+**Loss masking.** Compute the loss only on **assistant response tokens**, not on the system prompt or user messages. You want the model to learn to produce good answers, not to predict what users type. For multi-turn conversations, train on every assistant turn.
+
+## 5. Hyperparameters and training dynamics
+
+- **Learning rate:** much smaller than pretraining. For full fine-tuning, around 1e-5 to 5e-5 is common; LoRA uses higher rates (around 1e-4 to 2e-4). Too high and you damage the model's general abilities.
+- **Epochs:** typically **1–3**. Small datasets need more passes, but overfitting appears fast: training loss keeps falling while held-out quality drops, and the model starts parroting training phrases.
+- **Batch size and warmup:** modest batches with a short warmup and a decaying schedule.
+- **Sequence length:** pack short examples together for efficiency, with attention masked between examples.
+- **Watch validation metrics, not just loss.** Run your task evaluation on checkpoints during training, and pick the best one.
+
+### Catastrophic forgetting
+
+Fine-tuning on a narrow task can erode **general** abilities and safety behaviour: the model gets better at your task and worse at following other instructions, reasoning or refusing harmful requests. Mitigations:
+- Low learning rate, few epochs.
+- **Parameter-efficient methods** (LoRA), which change fewer weights.
+- **Mix in general data**: a portion of general instruction data alongside yours.
+- **Evaluate broadly**, not only on your task: a small suite of general and safety checks.
+
+## 6. Memory and cost
+
+**Full fine-tuning** updates all weights, so it needs the full training memory: ~16 bytes per parameter with Adam (see [pretraining](/learn/genai/pretraining/)), plus activations.
+
+| Model | Full fine-tuning (approx.) | LoRA (BF16 base) | QLoRA (4-bit base) |
+|---|---|---|---|
+| 7–8B | ~120+ GB (multiple GPUs) | ~20 GB | **~6–10 GB** |
+| 70B | ~1.1 TB+ (a cluster) | ~150 GB | **~40–48 GB** |
+
+These are ballparks that depend on sequence length and batch size. The practical consequence: most teams fine-tune with **LoRA or QLoRA**, and full fine-tuning is reserved for cases where it measurably helps, such as large datasets and major behaviour changes. See [LoRA](/learn/genai/peft-lora/).
+
+**Hosted fine-tuning APIs** (offered by model providers) handle the infrastructure: you upload data and get a model endpoint. They trade control for convenience.
+
+## 7. Distillation
+
+**Distillation** trains a smaller **student** model to imitate a larger **teacher**:
+- **Output (sequence-level) distillation:** generate responses from the teacher for many prompts, filter for quality, and SFT the student on them. That's the most common approach in practice, and it's how many small models get strong instruction-following.
+- **Logit (token-level) distillation:** train the student to match the teacher's **full probability distribution** at each position, not just the chosen token. It's richer, but needs access to the teacher's logits and a shared tokenizer.
+
+Typical outcome: a student a tenth the size matches the teacher **on the target task** at a fraction of the cost and latency, while being weaker in general. Check the teacher's terms of use: some providers restrict using outputs to train competing models.
+
+## 8. Evaluating a fine-tune
+
+- **Baseline first:** the prompted base model (and the best prompted large model) on the **same held-out set**. A fine-tune that doesn't beat a good prompt isn't worth maintaining.
+- **Task metrics:** exact match, F1, schema validity rate, or rubric-based scores with [LLM-as-judge](/learn/genai/evaluation/) where outputs are open-ended.
+- **Regression checks:** general instruction following, safety and refusals, and any capability your product relies on.
+- **Human review** of a sample: metrics miss tone and subtle errors.
+- **A/B test** in production where possible.
+
+## 9. A practical workflow
+
+1. Define the task and write the **evaluation set** (100–500 examples with expected outputs or grading rubrics).
+2. Get the best possible **prompted baseline**.
+3. Collect and clean **training data** (start with 500–2,000 examples), formatted with the chat template.
+4. Fine-tune with **LoRA** on an instruction-tuned base, with a held-out validation split.
+5. Evaluate checkpoints. Compare against the baseline, and run regression checks.
+6. Error analysis: find failure categories, add targeted examples, retrain.
+7. Deploy behind a flag. Monitor quality, and keep collecting corrected production examples for the next iteration.
+
+<Callout type="interview">
+In interviews, lead with **why** you'd fine-tune (behaviour, cost, latency) and **how you'd prove it helped** (a held-out eval against a prompted baseline). Many candidates jump straight to LoRA settings and never mention evaluation.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Fine-tuning to **add knowledge** that changes often, instead of using RAG.
+- Training on noisy or inconsistent data.
+- Forgetting the chat template, or computing loss on prompt tokens.
+- Too many epochs or too high a learning rate, causing overfitting and forgetting.
+- No held-out evaluation, or evaluating on training examples.
+</Callout>
+
+<Quiz questions={[
+  { q: "A support bot must answer from a product manual that changes weekly. What's the better first approach?", options: ["Fine-tune weekly", "RAG over the manual, with fine-tuning only if response behaviour needs fixing", "Pretrain a new model", "Increase temperature"], answer: 1, explanation: "Fresh, changing knowledge belongs in retrieval; fine-tuning is for behaviour." },
+  { q: "Why mask the loss on prompt tokens during SFT?", options: ["To save memory", "So the model learns to produce good responses rather than to predict user messages", "Prompts are secret", "It's required by LoRA"], answer: 1, explanation: "Only the behaviour you want the model to produce should drive the gradient." },
+  { q: "What's catastrophic forgetting?", options: ["The model forgets the prompt", "Narrow fine-tuning degrades the model's general abilities or safety behaviour", "The tokenizer changes", "Weights are deleted"], answer: 1, explanation: "Mitigate with low learning rates, few epochs, PEFT and mixed-in general data." },
+  { q: "What is sequence-level distillation?", options: ["Compressing weights to 4 bits", "Training a small student model on high-quality outputs generated by a larger teacher model", "Removing layers", "Pruning the vocabulary"], answer: 1, explanation: "The student imitates the teacher's responses on the target task." },
+  { q: "What should a fine-tuned model be compared against?", options: ["Nothing", "The best prompted baseline on the same held-out evaluation set", "Its own training data", "A random model"], answer: 1, explanation: "Fine-tuning only pays off if it beats a strong prompt." }
+]} />
+
+## Related
+
+- [LoRA & PEFT](/learn/genai/peft-lora/) · [Alignment](/learn/genai/alignment/) · [Evaluating LLMs](/learn/genai/evaluation/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [Quantization & distillation](/learn/genai/quantization/) · [RAG track](/learn/rag/)
