@@ -1,0 +1,178 @@
+---
+title: The Transformer Architecture
+description: The modern decoder-only transformer piece by piece, covering the residual stream, pre-norm blocks with RMSNorm, attention and SwiGLU feed-forward layers, how to count parameters and FLOPs, encoder-only vs. decoder-only vs. encoder-decoder models, mixture-of-experts layers, and the design choices that keep deep models trainable.
+track: genai
+type: concept
+difficulty: medium
+tags: [transformers, architecture, moe, rmsnorm, swiglu, parameters]
+order: 50
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- A modern LLM is a **stack of identical blocks** around a **residual stream**. Each block **reads** the stream, computes an update, and **adds** it back: `x = x + Attention(Norm(x))`, then `x = x + FFN(Norm(x))`.
+- **Attention** moves information **between positions**. The **feed-forward network (FFN)** transforms each position **independently**, and holds most of the parameters. Modern models use **SwiGLU** FFNs and **RMSNorm** applied **before** each sub-layer (pre-norm).
+- **Parameter count** ≈ `12 × layers × d_model²` (attention ≈ 4d², FFN ≈ 8d² per layer) plus embeddings. **FLOPs** ≈ **2 × parameters per token** for inference, **6 ×** for training.
+- **Decoder-only** models (causal attention, next-token prediction) won for general LLMs: one simple objective, scales well, does both understanding and generation. **Encoder-only** (BERT) still wins for embeddings and classification; **encoder–decoder** (T5) for some translation and summarisation setups.
+- **Mixture-of-experts** replaces the FFN with many experts and a router, adding capacity without adding compute per token, at the cost of memory and routing complexity.
+</TLDR>
+
+## 1. The big picture
+
+```mermaid
+flowchart TB
+  IN[Token IDs] --> EMB[Embedding lookup]
+  EMB --> RS0[Residual stream]
+  RS0 --> N1[RMSNorm]
+  N1 --> ATT[Causal self-attention<br/>with RoPE]
+  ATT --> ADD1((add))
+  RS0 --> ADD1
+  ADD1 --> N2[RMSNorm]
+  N2 --> FFN[Feed-forward<br/>SwiGLU]
+  FFN --> ADD2((add))
+  ADD1 --> ADD2
+  ADD2 --> MORE[... repeated for N layers ...]
+  MORE --> NF[Final RMSNorm]
+  NF --> HEAD[Output projection<br/>to vocabulary logits]
+```
+
+The sequence of hidden vectors, one per token, flowing through the model is the **residual stream**. Each sub-layer reads a normalised copy of it and **adds** its result back. Nothing overwrites the stream. Each layer makes incremental edits.
+
+This structure matters for two reasons:
+- **Trainability:** gradients flow straight back through the additions to early layers, so models with 100+ layers train stably. Without residual connections, deep networks suffer vanishing gradients.
+- **Interpretability:** the stream acts like a shared workspace. Attention heads write information gathered from other positions, FFNs write transformed features and recalled knowledge, and later layers read what earlier ones wrote.
+
+## 2. Inside one block
+
+### Normalisation: pre-norm and RMSNorm
+
+The **original** transformer applied LayerNorm **after** each residual addition (post-norm). Deep post-norm models are fragile, needing careful learning-rate warmup. Modern LLMs use **pre-norm**: normalise the **input** to each sub-layer, leaving the residual path untouched. That's much more stable at depth.
+
+**RMSNorm** replaces LayerNorm in most modern models:
+
+```text
+LayerNorm(x) = γ · (x − mean(x)) / std(x) + β
+RMSNorm(x)   = γ · x / sqrt(mean(x²) + ε)
+```
+
+It skips mean-centring and the bias. It's slightly cheaper and works just as well in practice.
+
+### Attention
+
+Causal multi-head (usually grouped-query) self-attention, with RoPE applied to queries and keys. This is the **only** place where information moves between positions. See [attention](/learn/genai/attention/).
+
+### Feed-forward network
+
+Applied to each position independently: expand to a larger hidden size, apply a non-linearity, project back.
+
+```text
+classic:  FFN(x) = W₂ · GELU(W₁ · x)                      hidden = 4 × d_model
+SwiGLU:   FFN(x) = W₂ · ( SiLU(W₁ · x)  ⊙  (W₃ · x) )      hidden ≈ (8/3) × d_model
+```
+
+**SwiGLU** adds a **gate**: one projection decides, element-wise, how much of the other passes through. It consistently trains better than plain GELU at the same compute. It has three matrices instead of two, so the hidden size is shrunk to about 8/3 × d_model to keep parameters comparable.
+
+**What FFNs do:** each position's vector is transformed by the same function. Research suggests FFN layers act partly like **key–value memories**: patterns in the input activate particular hidden units, which write associated information into the stream. That's one reason knowledge seems to be stored mainly in FFN weights.
+
+## 3. Counting parameters
+
+For a model with hidden size `d`, `L` layers and vocabulary `V`:
+
+| Component | Parameters per layer |
+|---|---|
+| Attention: W_Q, W_K, W_V, W_O | ~4d² (less with GQA, since K and V are smaller) |
+| FFN: classic 4d hidden, 2 matrices | 8d² (SwiGLU with 8d/3 hidden and 3 matrices is also ~8d²) |
+| Norms | ~2d, negligible |
+| **Per layer** | **~12d²** |
+
+Plus embeddings `V × d` (and the same again if the output head isn't tied).
+
+**Check against a 7B-class model** (d = 4,096, L = 32, V = 32,000):
+
+```text
+12 × 32 × 4,096² ≈ 6.4B   (layers)
++ 2 × 32,000 × 4,096 ≈ 0.26B   (input embedding + output head)
+≈ 6.7B parameters
+```
+
+That matches the published size closely. Being able to do this calculation is a strong interview signal.
+
+**Compute per token:** each parameter takes part in one multiply-add in the forward pass, so inference costs **~2N FLOPs per token** (plus attention's n-dependent term for long contexts). Training adds the backward pass (about twice the forward), so **~6N FLOPs per token**. A 7B model trained on 2T tokens needs about `6 × 7×10⁹ × 2×10¹²` ≈ 8.4 × 10²² FLOPs.
+
+## 4. Width, depth and other shape choices
+
+- **Hidden size (d_model)** and **number of layers** both grow with model size. Most designs keep depth and width balanced: very deep, narrow models train poorly, and very wide, shallow ones waste parameters.
+- **Head dimension** is usually 64–128, with heads = d_model / head_dim.
+- **KV heads** (GQA): typically 8 or fewer, to save cache memory.
+- **Vocabulary:** 32k–256k (see [tokenization](/learn/genai/tokenization/)).
+- **Context length:** set by the training data and positional scheme, then often extended (see [embeddings](/learn/genai/embeddings/)).
+
+## 5. Three families of transformer
+
+| Family | Attention | Training objective | Strengths | Examples |
+|---|---|---|---|---|
+| **Encoder-only** | Bidirectional: every token sees all others | **Masked language modelling**: predict hidden tokens | Understanding: classification, named entities, **embeddings**, reranking | BERT, RoBERTa, DeBERTa |
+| **Decoder-only** | Causal: tokens see only the past | **Next-token prediction** | Generation of any kind; scales very well; in-context learning | GPT family, Llama, Mistral, Claude-style assistants |
+| **Encoder–decoder** | Encoder bidirectional; decoder causal plus cross-attention to the encoder | Span corruption or seq-to-seq | Tasks with a clear input → output mapping: translation, summarisation | T5, BART, many speech models |
+
+**Why decoder-only won for general LLMs:**
+- **One objective, every token:** next-token prediction gives a training signal at **every position** of every document. Masked LM only learns from the ~15% of tokens that are masked.
+- **Generation is native:** chat, code and reasoning are all "continue the text".
+- **Simplicity at scale:** one stack, one attention type, an easy KV cache, and well-understood scaling.
+- **In-context learning** emerges strongly: any task can be framed as a prompt.
+
+Encoders aren't obsolete: for **embedding models, classifiers and rerankers**, a small bidirectional model is often cheaper and better than a large decoder.
+
+## 6. Mixture-of-experts layers
+
+An MoE layer replaces the single FFN with **E expert FFNs** (say 64) and a **router**:
+1. The router (a small linear layer) scores each token against each expert.
+2. The token goes to its **top-k** experts (often k = 2, sometimes more fine-grained experts with larger k).
+3. Their outputs are combined, weighted by the router's scores.
+
+| | Dense | MoE |
+|---|---|---|
+| Parameters used per token | All | Only the selected experts (**active** params) |
+| Compute per token | ~2N | ~2 × active params |
+| Memory | N | **All experts must be loaded** |
+| Training | Standard | Needs **load balancing** losses so tokens spread across experts; some instability |
+| Serving | Standard parallelism | **Expert parallelism**: experts on different GPUs, with all-to-all communication per layer |
+
+MoE gives more **capacity** (knowledge) for the same compute, which is why many frontier and open models use it. The costs are memory and systems complexity, and small-batch inference can be inefficient because each token's experts are scattered.
+
+## 7. What keeps very deep models trainable
+
+- **Residual connections** and **pre-norm**.
+- **Careful initialisation**, often scaling down the output projections of residual branches by depth, so the stream doesn't grow with each layer.
+- **Learning-rate warmup** then decay (usually cosine).
+- **Mixed precision** (BF16), with some operations kept in FP32, and techniques to avoid **loss spikes**: gradient clipping, QK-normalisation in attention, removing biases, and skipping or rewinding bad batches.
+- **Little or no dropout:** with one pass over trillions of tokens, overfitting is rarely the problem.
+
+See [pretraining](/learn/genai/pretraining/).
+
+## 8. Interview playbook
+
+- Sketch the block: pre-norm, attention, residual add, pre-norm, FFN, residual add.
+- Explain the **division of labour**: attention mixes across positions, FFN transforms within a position and stores knowledge.
+- Do the **parameter count** (12 L d²) and **FLOPs** (2N and 6N) quickly.
+- Compare the **three families**, and explain why decoder-only dominates general-purpose LLMs.
+- Mention **MoE**: active vs. total parameters, and what it saves and costs.
+
+<Callout type="warning" title="Common mistakes">
+- Thinking FFN layers mix information between tokens (only attention does).
+- Forgetting the residual stream, or describing layers as replacing their input.
+- Mixing up post-norm (original) and pre-norm (modern).
+- Saying MoE reduces memory requirements.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which sub-layer moves information between token positions?", options: ["The feed-forward network", "Attention", "RMSNorm", "The embedding table"], answer: 1, explanation: "FFNs act on each position independently; only attention mixes across positions." },
+  { q: "Roughly how many parameters does one transformer layer have, with hidden size d?", options: ["~d", "~4d", "~12d²", "~d³"], answer: 2, explanation: "About 4d² for attention and 8d² for the FFN." },
+  { q: "Why do modern LLMs use pre-norm instead of post-norm?", options: ["It's cheaper", "Normalising sub-layer inputs keeps the residual path clean, making deep models train stably", "It removes attention", "It increases context length"], answer: 1, explanation: "Post-norm deep stacks are fragile; pre-norm trains reliably at depth." },
+  { q: "Why did decoder-only models win for general-purpose LLMs?", options: ["They can't generate text", "Next-token prediction gives a training signal at every position and makes generation native, and it scales simply", "They use bidirectional attention", "They need no data"], answer: 1, explanation: "A simple, dense objective that matches the generation task." },
+  { q: "What does a mixture-of-experts layer save compared with a dense model of the same total size?", options: ["Memory", "Compute per token", "Training data", "Vocabulary size"], answer: 1, explanation: "Only selected experts run per token, but all must stay in memory." }
+]} />
+
+## Related
+
+- [Attention](/learn/genai/attention/) · [How LLMs work](/learn/genai/how-llms-work/) · [Pretraining & scaling laws](/learn/genai/pretraining/) · [Inference optimization](/learn/genai/inference-optimization/) · [Embeddings](/learn/genai/embeddings/)

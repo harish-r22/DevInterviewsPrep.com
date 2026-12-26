@@ -1,0 +1,180 @@
+---
+title: Pretraining & Scaling Laws
+description: How base models are pretrained, covering the data pipeline (sourcing, deduplication, quality filtering, mixtures, decontamination), the next-token objective and cross-entropy loss, compute estimates and MFU, Kaplan and Chinchilla scaling laws, training past compute-optimal for cheaper inference, distributed training (data, tensor, pipeline and expert parallelism, ZeRO/FSDP), memory budgets, stability and the final annealing stage.
+track: genai
+type: concept
+difficulty: hard
+tags: [pretraining, scaling-laws, chinchilla, distributed-training, data, fsdp]
+order: 60
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Pretraining teaches a model to **predict the next token** across **trillions of tokens** of text and code, minimising **cross-entropy loss**. It's where almost all knowledge and capability come from, and almost all the compute goes.
+- **Data quality matters as much as size.** Pipelines extract text, **deduplicate** (exact and near-duplicate), **filter** for quality and safety, remove personal data, **decontaminate** against benchmarks, and choose a **mixture** of sources.
+- **Compute ≈ 6 × parameters × tokens** FLOPs. **Scaling laws** show loss falls predictably as a power law in parameters, data and compute. **Chinchilla:** for a fixed compute budget, train with **~20 tokens per parameter**. Modern models train **far longer** than that (hundreds of tokens per parameter) because a smaller model trained longer is **cheaper to serve**.
+- Training at scale needs **several kinds of parallelism**: data parallel with sharded optimizer state (ZeRO/FSDP), **tensor** parallel within a layer, **pipeline** parallel across layers, plus sequence and expert parallelism.
+- Memory for full training with Adam is about **16 bytes per parameter** before activations. **Stability** (loss spikes), **hardware failures** and **checkpointing** are daily operational concerns.
+</TLDR>
+
+## 1. The objective
+
+For each position in a training sequence, the model outputs a distribution over the vocabulary. The loss is the **negative log-probability of the actual next token**, averaged over all positions:
+
+```text
+loss = − (1 / T) × Σ log P(token_t | token_1 … token_t−1)
+```
+
+- A model that assigns probability 0.5 to every correct token has loss ln 2 ≈ 0.69 nats per token.
+- **Perplexity** = e^loss: roughly "how many tokens the model is choosing between". It's useful for comparing models **on the same data with the same tokenizer**, and not across tokenizers.
+
+The causal mask means one forward pass over a 4,096-token sequence yields **4,096 predictions**, so every token in the corpus provides a training signal. Training runs for **one pass or slightly more** over the data: at this scale, each document is usually seen once or a few times, so overfitting is rare.
+
+## 2. The data pipeline
+
+Raw data (web crawls, books, papers, code, forums, maths) is mostly noise. A modern pipeline:
+
+```mermaid
+flowchart LR
+  RAW[Raw sources<br/>web crawl, code, books, papers] --> EX[Extract text<br/>HTML to clean text]
+  EX --> LANG[Language ID]
+  LANG --> DD[Deduplicate<br/>exact + MinHash near-dup]
+  DD --> QF[Quality filters<br/>heuristics + classifiers]
+  QF --> SAFE[Safety + PII removal]
+  SAFE --> DC[Decontaminate<br/>remove benchmark overlap]
+  DC --> MIX[Mixture + sampling weights]
+  MIX --> TOK[Tokenize + pack<br/>into fixed-length sequences]
+```
+
+- **Extraction:** turn HTML into clean text, dropping navigation, ads and boilerplate. Extraction quality alone measurably affects model quality.
+- **Deduplication:** the web is full of copies. Repeated text wastes compute and makes models **memorise** and regurgitate it. Use exact hashes plus **MinHash/LSH** for near-duplicates, at document and sometimes paragraph level. See [data structures for big data](/learn/hld/probabilistic-data-structures/).
+- **Quality filtering:**
+  - **Heuristics:** document length, symbol-to-word ratios, repeated lines, fraction of lines ending in punctuation, stop-word presence.
+  - **Model-based classifiers:** train a small classifier to score "educational" or "reference-like" text, and keep the top fraction. Aggressive quality filtering has been one of the biggest recent gains.
+- **Safety and privacy:** remove toxic content, malware and personal data (emails, phone numbers, IDs), and honour opt-outs and licensing constraints.
+- **Decontamination:** remove documents that overlap with **evaluation benchmarks**, or scores become meaningless. See [evaluation](/learn/genai/evaluation/).
+- **Mixture:** choose sampling weights per source (web, code, maths, multilingual, books). More code and maths improves reasoning. Upweight small high-quality sources, but don't repeat them too many times.
+- **Packing:** concatenate documents (with separator tokens) into fixed-length sequences, so no compute is wasted on padding. Mask attention across document boundaries where it matters.
+
+**Synthetic data** (text generated by stronger models, then filtered) is increasingly used, especially for reasoning, maths and instruction-like content, with care to avoid feedback loops that reduce diversity.
+
+## 3. How much compute?
+
+```text
+training FLOPs ≈ 6 × N (parameters) × D (training tokens)
+```
+
+Example: a 70B model trained on 15T tokens:
+
+```text
+6 × 70×10⁹ × 15×10¹² ≈ 6.3 × 10²⁴ FLOPs
+```
+
+At ~10¹⁵ FLOP/s peak BF16 per modern accelerator and **~40% model FLOPs utilisation (MFU)**, that's ~4 × 10¹⁴ useful FLOP/s per GPU:
+
+```text
+6.3 × 10²⁴ ÷ 4 × 10¹⁴ ≈ 1.6 × 10¹⁰ GPU-seconds ≈ 4.4 million GPU-hours
+≈ 2 months on ~3,000 GPUs
+```
+
+**MFU** (achieved useful FLOPs ÷ hardware peak) is the key efficiency metric for training. 35–55% is typical for well-tuned large runs. Communication, memory bandwidth, pipeline bubbles and failures eat the rest.
+
+## 4. Scaling laws
+
+Loss improves **predictably** with scale. Empirically, loss follows a **power law** in model size, data and compute, over many orders of magnitude:
+
+```text
+L(N, D) ≈ E + A / N^α + B / D^β
+E: irreducible loss of the data;  α, β: fitted exponents (roughly 0.3)
+```
+
+This predictability is what lets labs plan billion-dollar runs: train small models, fit the curves, and extrapolate.
+
+**Kaplan et al. (2020)** found larger models are more sample-efficient, and concluded you should grow model size faster than data. Many models of that era were **undertrained**: big, but trained on relatively few tokens.
+
+**Chinchilla (Hoffmann et al., 2022)** re-ran the analysis more carefully, and found that for a **fixed compute budget**, parameters and tokens should grow **in equal proportion**, at about **20 tokens per parameter**. A 70B model trained on 1.4T tokens beat a 280B model trained on 300B tokens, with the same compute.
+
+**Beyond compute-optimal.** Chinchilla minimises **training** compute for a given loss. But a model is trained once and **served** billions of times. Inference cost depends on model size, not training tokens. So it's often better to train a **smaller model for much longer**: an 8B model on 15T tokens is ~1,900 tokens per parameter, almost 100× past Chinchilla-optimal. Training costs more than the compute-optimal recipe, but every later inference is cheaper. Loss keeps improving with more data, just more slowly.
+
+<Callout type="interview">
+The precise framing: **Chinchilla is optimal for training cost; inference-aware scaling favours smaller models trained on more tokens.** If an interviewer asks why modern small models are trained on so much data, this is the answer.
+</Callout>
+
+**Limits and open questions:**
+- **Data walls:** high-quality human text is finite. Responses include better filtering, multilingual data, synthetic data, multiple epochs over high-quality subsets, and other modalities.
+- **Loss isn't capability:** lower loss correlates with better downstream ability, but specific skills can improve unevenly.
+- **Test-time compute** is a second scaling axis: letting models think longer at inference improves results on hard problems. See [reasoning models](/learn/genai/reasoning-models/).
+
+## 5. Memory: why one GPU isn't enough
+
+Training with mixed precision and the **Adam** optimizer stores, per parameter:
+
+| Item | Bytes |
+|---|---|
+| BF16 weights (forward/backward) | 2 |
+| BF16 gradients | 2 |
+| FP32 master weights | 4 |
+| Adam first moment (FP32) | 4 |
+| Adam second moment (FP32) | 4 |
+| **Total** | **~16 bytes** |
+
+A 70B model needs **~1.1 TB** just for this, before **activations** (which grow with batch size, sequence length and layers). An 80 GB GPU holds a tiny fraction. **Activation checkpointing** (recomputing activations in the backward pass instead of storing them) trades ~30% extra compute for much less memory.
+
+## 6. Distributed training
+
+| Parallelism | What's split | Communication | Notes |
+|---|---|---|---|
+| **Data parallel (DP)** | The batch: each GPU processes different examples with a full model copy | All-reduce gradients each step | Simplest, but each GPU must hold the whole model and optimizer state |
+| **ZeRO / FSDP** | Data parallel plus **sharding** optimizer states, gradients and even weights across GPUs | Gather weights per layer on demand, reduce-scatter gradients | Cuts per-GPU memory roughly by the number of GPUs; the default for many runs |
+| **Tensor parallel (TP)** | Each layer's matrices split across GPUs (for example, attention heads or FFN columns) | All-reduce inside every layer, so needs very fast links | Usually within one server (NVLink), 4–8 GPUs |
+| **Pipeline parallel (PP)** | Layers split into stages on different GPUs | Activations passed stage to stage | **Pipeline bubbles** (idle stages) are reduced with micro-batching |
+| **Sequence / context parallel** | Long sequences split across GPUs | Exchange keys and values for attention | Needed for very long-context training |
+| **Expert parallel (EP)** | MoE experts on different GPUs | All-to-all token routing per MoE layer | Specific to mixture-of-experts |
+
+Large runs combine them ("3D/4D parallelism"): tensor parallel inside a server, pipeline across a few servers, data parallel (sharded) across everything else. The design goal is to keep the heaviest communication on the fastest links.
+
+## 7. Stability and operations
+
+**Loss spikes:** sudden jumps in loss, sometimes unrecoverable. Mitigations:
+- Pre-norm and careful initialisation (see [transformer architecture](/learn/genai/transformer-architecture/)).
+- **Learning-rate warmup**, then cosine or similar decay. Peak learning rate is one of the most important and most tuned hyperparameters.
+- **Gradient clipping**, QK-normalisation, z-loss on logits, and removing problematic data batches.
+- Restart from the last good checkpoint and skip the offending batches.
+
+**Failures are routine:** with thousands of GPUs over months, hardware failures happen **daily**. Runs need frequent, fast **checkpointing** (often asynchronous and sharded), automatic detection of failed nodes, and quick restarts. Lost time from failures is a real cost in the compute budget.
+
+**Batch size:** large batches (millions of tokens per step) improve hardware efficiency. Beyond a "critical batch size", extra batch gives diminishing returns per token. Batch size is often **ramped up** during training.
+
+## 8. The end of pretraining: annealing and long context
+
+- **Annealing / mid-training:** in the final phase, decay the learning rate toward zero while **upweighting the highest-quality data** (curated maths, code, reasoning, instruction-like text). This stage has an outsized effect on benchmark ability.
+- **Long-context extension:** train briefly on long documents with rescaled positions to extend the context window (see [embeddings](/learn/genai/embeddings/) and [long context](/learn/genai/long-context/)).
+- The output is a **base model**, ready for [fine-tuning](/learn/genai/fine-tuning/) and [alignment](/learn/genai/alignment/).
+
+## 9. Interview playbook
+
+- Objective and loss in one sentence; perplexity as e^loss.
+- The data pipeline, emphasising **dedup, quality filtering and decontamination**.
+- **6ND** for compute, with a worked GPU-hours estimate.
+- Scaling laws: power laws; Chinchilla ~20 tokens/param; why modern models overtrain for inference.
+- **16 bytes per parameter** and the parallelism strategies.
+- Operational reality: loss spikes, failures, checkpointing.
+
+<Callout type="warning" title="Common mistakes">
+- Saying Chinchilla means "always use 20 tokens per parameter".
+- Comparing perplexity across different tokenizers.
+- Forgetting optimizer state when estimating training memory.
+- Ignoring data quality and contamination.
+</Callout>
+
+<Quiz questions={[
+  { q: "Approximately how many FLOPs does training a model with N parameters on D tokens require?", options: ["N × D", "2 × N × D", "6 × N × D", "N² × D"], answer: 2, explanation: "Forward (~2ND) plus backward (~4ND)." },
+  { q: "What did the Chinchilla paper find?", options: ["Bigger models are always better", "For a fixed compute budget, parameters and tokens should scale together, at about 20 tokens per parameter", "Data doesn't matter", "Models should train for many epochs"], answer: 1, explanation: "Many earlier models were undertrained for their size." },
+  { q: "Why do labs train small models far beyond Chinchilla-optimal token counts?", options: ["To use up data", "Inference cost depends on model size; a smaller model trained longer is cheaper to serve for similar quality", "Chinchilla was wrong", "Small models can't learn otherwise"], answer: 1, explanation: "Lifetime cost includes billions of inference calls." },
+  { q: "About how much memory per parameter does mixed-precision training with Adam need, before activations?", options: ["2 bytes", "4 bytes", "~16 bytes", "~64 bytes"], answer: 2, explanation: "Weights, gradients, FP32 master copy and two Adam moments." },
+  { q: "Why remove benchmark text from pretraining data?", options: ["To save storage", "Otherwise evaluation scores reflect memorisation instead of ability", "Benchmarks are toxic", "It speeds up training"], answer: 1, explanation: "Contamination makes benchmark results unreliable." }
+]} />
+
+## Related
+
+- [Transformer architecture](/learn/genai/transformer-architecture/) · [Fine-tuning](/learn/genai/fine-tuning/) · [Alignment](/learn/genai/alignment/) · [Evaluation](/learn/genai/evaluation/) · [Reasoning models](/learn/genai/reasoning-models/)

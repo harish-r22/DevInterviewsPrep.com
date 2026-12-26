@@ -1,0 +1,166 @@
+---
+title: Attention
+description: A deep guide to the attention mechanism, covering queries, keys and values, scaled dot-product attention and why it's scaled by √d, causal masking, multi-head attention, quadratic cost, the KV cache and its memory formula, multi-query and grouped-query attention, FlashAttention, sliding-window and sparse attention, and alternatives like state-space models.
+track: genai
+type: concept
+difficulty: medium
+tags: [attention, transformers, kv-cache, gqa, flashattention, complexity]
+order: 40
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Attention lets each token **gather information from other tokens**. Each position makes a **query**, every position offers a **key** and a **value**. Query–key similarity decides how much of each value to take.
+- Formula: **softmax(Q·Kᵀ / √d) · V**. Scaling by √d keeps dot products from growing with dimension, which would push softmax into near one-hot outputs and tiny gradients.
+- Decoder LLMs use a **causal mask**: a token can only attend to itself and earlier tokens, which makes next-token training possible on every position at once.
+- **Multi-head attention** runs many attentions in parallel on smaller subspaces, so different heads can track different relationships.
+- Cost is **quadratic** in sequence length for compute (and naive memory). During generation, the **KV cache** stores past keys and values. Its size, **2 × layers × KV heads × head dim × bytes per token**, often limits serving. **GQA/MQA** shrink it by sharing keys and values across heads, and **FlashAttention** makes attention fast and memory-efficient without approximating it.
+</TLDR>
+
+## 1. The intuition
+
+Consider: "The animal didn't cross the street because **it** was too tired." To represent "it" well, the model needs information from "animal". Attention gives every token a way to **look at other tokens and pull in what's relevant**.
+
+Each token's vector is projected into three roles:
+- **Query (Q):** "what am I looking for?"
+- **Key (K):** "what do I contain?", which is matched against queries
+- **Value (V):** "what do I give if I'm selected?"
+
+For each query, compute its similarity with every key, turn the similarities into weights that sum to 1, and output the **weighted average of the values**. "It" produces a query that matches the key of "animal" strongly, so the output for "it" contains a lot of "animal"'s value.
+
+These projections are learned matrices: `Q = X·W_Q`, `K = X·W_K`, `V = X·W_V`, where `X` holds the token vectors. The model learns what to look for and what to offer.
+
+## 2. Scaled dot-product attention
+
+```text
+Attention(Q, K, V) = softmax( Q · Kᵀ / √d_k  +  mask ) · V
+
+Q: n × d_k     K: n × d_k     V: n × d_v     scores: n × n     output: n × d_v
+```
+
+Step by step for a sequence of n tokens:
+1. **Scores:** `Q · Kᵀ` gives an n × n matrix. Entry (i, j) is how much token i's query matches token j's key.
+2. **Scale** by `1/√d_k`.
+3. **Mask:** for causal models, set scores where j > i (future tokens) to −∞.
+4. **Softmax** each row, so each token's weights over the others sum to 1.
+5. **Weighted sum:** multiply by V. Row i of the result is token i's new, context-aware vector.
+
+### Why divide by √d_k?
+
+If query and key components are roughly independent with variance 1, their dot product over d_k dimensions has variance **d_k**. With d_k = 128, typical scores would be around ±11. Softmax of numbers that large is nearly one-hot: one weight near 1, the rest near 0. Then:
+- the model attends to a single token almost arbitrarily, and
+- the **gradients through softmax become tiny**, so learning stalls.
+
+Dividing by √d_k brings the variance back to about 1, keeping softmax in a range where it's smooth and trainable. This is a favourite interview question.
+
+### The causal mask
+
+For a decoder-only LLM, token i must not see tokens after it, or next-token prediction would be trivial (it could just look at the answer). The mask sets those scores to −∞ before softmax, so their weights become exactly 0.
+
+The mask is also what makes training efficient: in one forward pass over a sequence of n tokens, the model makes **n predictions in parallel**, one per position, each seeing only its own past. **Encoder** models (like BERT) don't use the mask: every token sees the whole input, which is better for understanding tasks but can't generate text left to right.
+
+## 3. Multi-head attention
+
+One attention computes one weighting pattern per token. But a token has many relationships at once: the subject of the verb, the previous word, the matching bracket in code, the topic of the paragraph.
+
+**Multi-head attention** runs h attentions in parallel, each in a smaller subspace:
+
+```text
+d_model = 4,096,  h = 32 heads,  head dimension = 4,096 / 32 = 128
+each head: its own W_Q, W_K, W_V slice → attention over 128-dim vectors
+concatenate the 32 head outputs (32 × 128 = 4,096) → multiply by W_O
+```
+
+The total compute is about the same as one big attention, but heads can specialise. Interpretability research finds heads that track the previous token, copy repeated patterns (**induction heads**, central to in-context learning), follow syntax, and more. Many heads are redundant, which is part of why sharing keys and values (section 5) works.
+
+**Cross-attention** (in encoder–decoder models and many multimodal models): queries come from one sequence, keys and values from another. A decoder generating a translation attends to the encoder's representation of the source sentence. Decoder-only LLMs use **self-attention** only.
+
+## 4. The cost of attention
+
+For a sequence of n tokens with dimension d:
+- **Compute:** `Q·Kᵀ` and `(weights)·V` each take about **n² × d** operations. Doubling the context quadruples attention compute.
+- **Memory:** a naive implementation materialises the n × n score matrix per head. At n = 32k that's a billion entries per head per layer.
+
+For short sequences, the feed-forward layers dominate cost. Attention's quadratic term takes over at long contexts. This is the root of the [long context](/learn/genai/long-context/) challenge, and of a decade of research into cheaper attention.
+
+## 5. The KV cache
+
+During generation, token t+1 needs attention against **all** previous tokens' keys and values. Those don't change (thanks to the causal mask, earlier tokens never see later ones). So instead of recomputing them every step, **cache them**:
+- **Prefill:** process the prompt in parallel, storing K and V for every prompt token in every layer.
+- **Decode:** for each new token, compute only its own Q, K and V, append the K and V to the cache, and attend against the whole cache.
+
+This turns each decode step from recomputing everything into **constant work per layer plus one pass over the cache**. It's the single most important inference optimisation.
+
+**The cost is memory:**
+
+```text
+KV cache bytes per token = 2 (K and V) × layers × KV heads × head dim × bytes per value
+```
+
+Example: a 7B-class model with 32 layers, 32 KV heads, head dim 128, FP16 (2 bytes):
+
+```text
+2 × 32 × 32 × 128 × 2 = 524,288 bytes ≈ 0.5 MB per token
+a 4,096-token sequence ≈ 2 GB;  a batch of 32 such sequences ≈ 64 GB
+```
+
+That's more than the model's own 14 GB of weights. **KV cache memory is usually what limits batch size and context length in serving**, and so what limits throughput.
+
+### Shrinking the cache: MQA and GQA
+
+- **Multi-query attention (MQA):** all query heads share **one** key head and **one** value head. The cache shrinks by the number of heads (32× in the example). Quality drops a little.
+- **Grouped-query attention (GQA):** query heads are split into groups, and each group shares one K/V head. With 32 query heads and **8** KV heads, the cache shrinks **4×**, with quality very close to full multi-head attention. It's now the standard in most open models.
+- **Multi-head latent attention (MLA)**, used in some recent models, compresses keys and values into a small latent vector per token, which is cached instead, cutting memory further.
+
+Other ways to reduce KV memory: **quantizing the cache** (to 8 or 4 bits), **paged allocation** to avoid fragmentation (see [inference optimization](/learn/genai/inference-optimization/)), and **sliding-window** attention (below).
+
+## 6. FlashAttention
+
+Attention on a GPU is often limited by **memory bandwidth**, not arithmetic. A naive implementation writes the n × n score matrix to the GPU's large but slow memory (HBM), reads it back for softmax, writes again, and reads again to multiply by V.
+
+**FlashAttention** reorganises the computation:
+- Split Q, K and V into **tiles** that fit in the GPU's small, fast on-chip memory (SRAM).
+- Compute scores, softmax and the weighted sum **tile by tile**, using an **online softmax** that keeps running maxima and sums, so the full score matrix is **never stored**.
+- In the backward pass, **recompute** scores rather than storing them.
+
+The result is **exact** attention (not an approximation), with memory **linear** in sequence length and much faster wall-clock time, because far fewer bytes move to and from HBM. Later versions improved parallelism and hardware use further. It's a great example of an **IO-aware** algorithm: same maths, better data movement.
+
+## 7. Cheaper attention patterns
+
+| Approach | Idea | Trade-off |
+|---|---|---|
+| **Sliding-window (local) attention** | Each token attends only to the previous W tokens (say 4,096) | Linear cost and bounded KV cache; information beyond the window must flow through stacked layers. Often mixed with some full-attention layers |
+| **Sparse attention** | Fixed patterns: local windows plus strided or global tokens | Cheaper, but patterns must suit the data |
+| **Linear attention** | Replace softmax with a kernel so attention can be computed in O(n) | Usually weaker on recall-heavy tasks |
+| **State-space models and recurrent layers** (Mamba and relatives) | Keep a fixed-size state updated per token instead of attending to all past tokens | Constant memory per token at inference; weaker at exact recall over long contexts. **Hybrids** mix them with attention layers |
+
+Full attention remains the default for quality. Hybrids and sliding windows are common where long contexts and cost matter.
+
+**Attention sinks:** models put large attention weights on the first few tokens even when they're not meaningful, as a place to "park" attention. Streaming approaches that evict old KV entries must **keep the first tokens** or quality collapses, which is a useful detail if asked about infinite-length generation.
+
+## 8. Interview playbook
+
+1. Intuition: queries, keys, values, weighted average.
+2. Formula, with why √d and why the causal mask.
+3. Multi-head: different subspaces and relationships.
+4. Cost: quadratic in length; KV cache for generation, with the memory formula and a number.
+5. Optimisations: GQA for memory, FlashAttention for speed, sliding windows for length.
+
+<Callout type="warning" title="Common mistakes">
+- Saying the √d scaling is "for normalisation" without explaining softmax saturation and gradients.
+- Forgetting the causal mask, or saying it's only for inference.
+- Claiming FlashAttention is approximate.
+- Computing KV cache size with query heads instead of **KV heads** for a GQA model.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why are attention scores divided by √d_k?", options: ["To make them positive", "Dot products grow with dimension; without scaling, softmax saturates to near one-hot and gradients vanish", "To reduce memory", "To apply the causal mask"], answer: 1, explanation: "Scaling keeps score variance around 1, so softmax stays smooth and trainable." },
+  { q: "What does the causal mask enable during training?", options: ["Faster tokenization", "Predicting every next token in a sequence in parallel, each position seeing only its past", "Bidirectional context", "Smaller KV cache"], answer: 1, explanation: "Masking future positions lets one forward pass train n predictions." },
+  { q: "A model has 32 layers, 8 KV heads, head dim 128, FP16. How large is its KV cache per token?", options: ["~32 KB", "~128 KB", "~512 KB", "~2 MB"], answer: 1, explanation: "2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes ≈ 128 KB." },
+  { q: "What does grouped-query attention change?", options: ["It removes softmax", "Groups of query heads share key and value heads, shrinking the KV cache with little quality loss", "It doubles the context", "It only works for encoders"], answer: 1, explanation: "Fewer KV heads means proportionally less cache memory." },
+  { q: "How does FlashAttention speed up attention?", options: ["It approximates attention", "It tiles the computation in fast on-chip memory with an online softmax, never materialising the full score matrix", "It skips the softmax", "It uses fewer heads"], answer: 1, explanation: "It's exact; the gain comes from far less memory traffic." }
+]} />
+
+## Related
+
+- [Transformer architecture](/learn/genai/transformer-architecture/) · [Embeddings & positions](/learn/genai/embeddings/) · [Inference optimization](/learn/genai/inference-optimization/) · [Long context](/learn/genai/long-context/) · [How LLMs work](/learn/genai/how-llms-work/)
