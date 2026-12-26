@@ -1,0 +1,230 @@
+---
+title: Design a Flash Sale System
+description: Design a flash sale where millions of users compete for a few thousand discounted items at a set time, covering static pages and edge rejection, a virtual waiting room, atomic stock decrements in Redis, splitting a hot counter, reservations with payment deadlines, one-per-customer limits, bots and reconciliation.
+track: hld
+type: problem
+difficulty: hard
+tags: [contention, redis, queues, waiting-room, rate-limiting, cdn, inventory]
+order: 123
+prompt: |
+  Design a flash sale system for an e-commerce site. At 12:00 exactly, 10,000 units of a popular product go on sale at a large discount, limited to one per customer. About 10 million users are waiting on the product page and will try to buy at the same moment. The system must never sell more than 10,000 units, must stay up for the rest of the site, and should be as fair as possible to real customers.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The core problem is **10 million requests for 10,000 units**: 99.9% of requests must fail, and they should fail **cheaply and early**, never reaching the database.
+- Serve the product page as **static content from a CDN**, with a client countdown synced to **server time**. Before 12:00, the "Buy" endpoint doesn't exist from the client's point of view.
+- Put a **virtual waiting room** in front of the purchase path. It admits users at the rate the backend can handle, in **random order** for those who arrived before the start, and issues **signed admission tokens**.
+- Decrement stock **atomically in Redis** (a Lua script that checks stock and the one-per-customer rule together). Split the single hot counter into **several sub-counters** on different nodes if one key can't keep up.
+- A successful decrement creates a **reservation** with a payment deadline. Orders are written **asynchronously through a queue** at a rate the database can absorb. Unpaid reservations return to the pool. **Reconcile** Redis against the database afterwards.
+</TLDR>
+
+A flash sale is the most extreme form of the contention problems in [ticket booking](/learn/hld/ticket-booking/) and [local delivery](/learn/hld/local-delivery/). Normal e-commerce design scales the happy path. Here the design is about the **unhappy path**: turning away millions of people quickly, fairly, and without taking down the rest of the site.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Users see a **product page with a countdown** to the sale start.
+2. At the start time, users can **attempt to buy**. Up to 10,000 succeed; everyone else is told it's sold out.
+3. **One unit per customer.**
+4. Successful buyers **pay within a time limit** (say 10 minutes). Unpaid units go back on sale.
+
+**Out of scope**
+- Payment processing internals, shipping, general catalog and search, recommendations.
+
+## 2. Non-functional requirements
+
+- **No overselling, ever.** Selling 10,050 discounted units you don't have means cancellations and angry customers. Underselling slightly (because of a crashed reservation, say) is much less bad, and recoverable.
+- **Isolation:** the sale must not take down the rest of the site. Normal shopping, search and checkout keep working.
+- **Fairness:** real customers should have a reasonable chance. Bots shouldn't win every unit, and someone with a faster connection shouldn't win just by milliseconds.
+- **Responsiveness:** every user gets a clear answer (you're in, you're in the queue, sold out) within seconds, not a spinning page or an error.
+- **Scale:** ~10M users, most of them clicking within a second or two of 12:00.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Users at start | Given | **10M** |
+| Requests at 12:00 | 10M users, many clicking several times and retrying | **~1–5M requests/s** for a few seconds |
+| Page loads before start | 10M users refreshing the page | Millions of requests/s, so it must be **cacheable** |
+| Units | Given | **10,000** |
+| Success rate | 10k ÷ 10M | **0.1%** |
+| Order writes | 10k orders over a minute or two | **~100–200/s**, trivial if spread out |
+
+**Takeaways:**
+- The order volume is tiny. The **request volume** is enormous. Everything is about where you reject requests.
+- No database handles millions of transactions a second on one row. Even Redis needs care at that rate on one key.
+- If the 10,000 orders are written over two minutes instead of two seconds, any database copes.
+
+## 4. Core entities and API
+
+- `Sale` (sale_id, sku, start_at, total_units, per_customer_limit, status)
+- `Reservation` (reservation_id, sale_id, user_id, expires_at, status: held | paid | expired)
+- `Order` (order_id, user_id, sku, price, status)
+
+```http
+GET  /v1/sales/{id}                    → product, startAt, serverTime   (static, CDN-cached)
+POST /v1/sales/{id}/queue              → { queueToken, position? }       (waiting room)
+GET  /v1/sales/{id}/queue/status       → waiting | admitted { admissionToken } | sold_out
+POST /v1/sales/{id}/reserve   { admissionToken }  → { reservationId, expiresAt } | sold_out
+POST /v1/orders               { reservationId, paymentToken }  → { orderId }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[10M users] --> CDN[CDN<br/>static product page<br/>sold-out flag]
+  U --> EDGE[Edge / gateway<br/>rate limits, bot checks]
+  EDGE --> WR[Waiting room<br/>queue tokens, admission rate]
+  WR --> RS[Reservation service]
+  RS --> R[(Redis<br/>stock counters,<br/>buyers set)]
+  RS --> Q[[Order queue]]
+  Q --> OS[Order service] --> DB[(Orders DB)]
+  OS --> PAY[Payment]
+  EXP[Expiry sweeper] --> R
+  EXP --> DB
+  RS -- stock hits zero --> CDN
+```
+
+**Before the sale.** The product page and its countdown are **static**, served by the CDN, with the server time embedded so clients compute an accurate countdown. Millions of refreshes cost the origin nothing.
+
+**At 12:00.**
+1. Clients call the **waiting room**, which issues a queue token. It's a lightweight service that doesn't touch stock.
+2. The waiting room **admits** users at a fixed rate (say 5,000 a second) by issuing signed **admission tokens**.
+3. Admitted users call **reserve**. The reservation service runs an **atomic Lua script** in Redis: check the user hasn't already bought, check stock is above zero, decrement, record the user.
+4. On success it creates a **reservation** (10-minute payment deadline) and pushes an order-creation message onto a **queue**. The order service writes orders to the database at its own pace.
+5. When stock hits zero, a **sold-out flag** is published to the CDN and the waiting room, so everyone still waiting gets "sold out" immediately, without reaching the reservation service.
+
+## 6. Deep dives
+
+### Deep dive 1: Rejecting traffic early and cheaply
+
+Think of the system as a **funnel**, where each layer is cheaper per request than the one behind it and rejects as much as it can:
+
+| Layer | Handles | Rejects |
+|---|---|---|
+| **CDN** | Page views, countdown, sold-out flag | All page traffic; everything after sell-out |
+| **Edge / gateway** | Every API request | Requests before 12:00, bots, more than ~1 request/s per user |
+| **Waiting room** | Users who want to buy | Everyone beyond the admission rate (they wait) |
+| **Reservation service + Redis** | Admitted users | Everyone after stock reaches zero |
+| **Database** | ~10,000 orders | Nothing; it only sees winners |
+
+Key techniques:
+- **Static everything.** The page, images and the countdown script are pre-rendered and cached. The only dynamic piece is a tiny sold-out flag, which is also cacheable with a TTL of a few seconds.
+- **The buy button turns on at 12:00 on the client**, using server time. The gateway also **rejects early requests** with server-side time checks, because people will call the API directly.
+- **Rate-limit per user and per IP** at the edge: a client retrying 50 times a second gets throttled, not served. See [rate limiter](/learn/hld/rate-limiter/).
+- **Isolate the sale.** Run the flash-sale services on their own capacity, with their own Redis and their own queue, so a melt-down there can't starve the normal storefront. This is the bulkhead pattern.
+
+### Deep dive 2: The virtual waiting room
+
+Without one, 5M requests a second hit the reservation service in the first second. Whoever's request arrives first wins, which rewards bots and fast connections, and even a big Redis cluster is under severe strain.
+
+**How the waiting room works:**
+1. **Before 12:00**, users who open the page get a **queue token** (signed, with user ID and arrival time). Everyone who joins before the start goes into the **same initial pool**.
+2. **At 12:00**, the waiting room **randomly orders** the initial pool, a lottery. Arriving at 11:58 or 11:59:59 doesn't matter, which removes the incentive to hammer the endpoint at 11:59:59.999. People who arrive after 12:00 join the back of the queue in arrival order.
+3. It **admits** users at a fixed, safe rate (say 5,000 per second), issuing each a short-lived, signed **admission token** bound to the user ID.
+4. Clients poll their status (cheaply, from a cache) or keep an SSE connection. They see their approximate position, and "sold out" the moment stock runs out.
+
+**Why admit only 5,000 a second when there are only 10,000 units?** Because not everyone admitted buys: some fail the one-per-customer check, some abandon checkout. The admission rate is tuned so the reservation service is never overloaded and stock runs out within seconds or minutes, not in one burst.
+
+**Stateless validation.** The reservation service verifies the admission token's **signature and expiry** locally, with no lookup. A forged or replayed token is rejected without touching Redis. Mark each token as used in Redis to prevent reuse (it's part of the reserve script).
+
+<Callout type="tip">
+A waiting room is also a **user-experience** feature. "You're number 41,203 in line" with a moving bar is far better than a page that hangs and then shows a 503. Many large retailers and ticket sellers use hosted waiting-room products for exactly this.
+</Callout>
+
+### Deep dive 3: Decrementing stock without overselling
+
+**Bad: a database row.** `UPDATE stock SET qty = qty - 1 WHERE sku = ? AND qty > 0` is correct, but every request serialises on **one row lock**. A relational database might do a few thousand of these a second on one row, with latency climbing as the queue grows. At tens of thousands a second it falls over.
+
+**Good: an atomic Redis decrement.** Redis is single-threaded per shard, so operations on one key are naturally serialised and take microseconds. Combine every check in one Lua script, so they run atomically:
+
+```lua
+-- KEYS[1] = stock:{sale}   KEYS[2] = buyers:{sale}   ARGV[1] = user_id
+if redis.call("SISMEMBER", KEYS[2], ARGV[1]) == 1 then
+  return -2                                   -- already bought: one per customer
+end
+local left = tonumber(redis.call("GET", KEYS[1]))
+if left <= 0 then
+  return -1                                   -- sold out
+end
+redis.call("DECR", KEYS[1])
+redis.call("SADD", KEYS[2], ARGV[1])
+return left - 1                               -- reserved; units remaining
+```
+
+The `{sale}` hash tag keeps both keys on the same Redis shard, so the script is valid in Redis Cluster. One shard handles **~100k+ script calls a second**, enough when the waiting room limits admission.
+
+**Great: split the hot counter when one key isn't enough.** If you skip the waiting room, or the admission rate is very high, one key on one shard becomes the bottleneck. Split the stock into **N sub-counters**:
+- `stock:{sale}:0 … stock:{sale}:9`, each with 1,000 units, on **different shards**, each with its own buyers set (or route each user to one bucket by `hash(user_id)`, so the per-customer check stays local to that bucket).
+- A request goes to its bucket. If the bucket is empty, it tries one or two others before reporting sold out.
+- Throughput scales with N, at the cost of a little complexity at the end of the sale, when some buckets empty before others.
+
+**An alternative: pre-generated tokens.** Put 10,000 "purchase tokens" in a list (`RPUSH`), and have each buyer `LPOP` one. Getting a token means you've got a unit. It's naturally impossible to hand out more than 10,000. The same splitting idea applies across several lists.
+
+See [dealing with contention](/learn/hld/dealing-with-contention/) and [Redis](/learn/hld/redis/).
+
+### Deep dive 4: From reservation to paid order
+
+A successful decrement is a **reservation**, not a sale. The buyer still has to pay.
+
+1. The reserve script succeeds. The reservation service creates a `Reservation` with `expires_at = now + 10 min` and pushes `CreateOrder(reservation)` onto a durable **queue**. It returns immediately: "You got one! Complete payment within 10 minutes."
+2. The **order service** consumes the queue and writes orders to the database at a controlled rate, ~10,000 rows over a minute or two. The database never sees the burst. See [scaling writes](/learn/hld/scaling-writes/).
+3. The buyer pays. The order moves to `paid`.
+4. **Unpaid reservations:** a sweeper finds reservations past `expires_at`. For each one, it marks it `expired` (a conditional update, so a payment and an expiry racing each other can't both succeed) and **returns the unit to Redis** (`INCR`, and remove the user from the buyers set if you want to allow a retry).
+5. Returned units go back to people still in the waiting room, so they don't see "sold out" too early. Keep a few people in the queue until the sale is truly final.
+
+**Idempotency** throughout: the order message carries the reservation ID, the order insert uses it as a unique key, and payment uses an idempotency key. Redelivered messages or double clicks never create two orders. See [payment system](/learn/hld/payment-system/).
+
+### Deep dive 5: Bots and fairness
+
+Bots are the main reason fairness fails. They watch for the start, send thousands of requests, and use many accounts.
+
+- **Account requirements:** only accounts created before the sale was announced, or with a purchase history or a verified phone, can join. This alone defeats most mass-account farms.
+- **One per customer, enforced on identity**, not just session: account, payment card and shipping address. The Redis buyers set covers the account. The order service also checks card and address before confirming.
+- **Challenge suspicious clients** at the waiting room: a CAPTCHA, or a small **proof-of-work** puzzle that's trivial for one person and expensive for a bot farm sending a million requests.
+- **Random ordering of early arrivals** (deep dive 2) removes the speed advantage that bots buy with low-latency infrastructure.
+- **Detect and cancel after the fact:** look for clusters of orders sharing devices, addresses or cards, and cancel them before shipping. The units go back to waiting customers.
+
+### Deep dive 6: Failure modes and reconciliation
+
+**Redis is now the source of truth for stock during the sale**, so its failure modes matter:
+- **Primary fails, replica promoted.** Replication is asynchronous, so the last few decrements may be lost on the new primary. That can mean **overselling** by a handful of units. Mitigations:
+  - Use `WAIT 1 <timeout>` after the script, so each decrement is acknowledged by a replica before you confirm the reservation. It costs a little latency and closes most of the gap.
+  - Or hold back a **small buffer**: put 9,980 units into Redis and release the last 20 only after reconciliation.
+- **Redis is completely unavailable:** **fail closed**. Stop selling and show "temporarily unavailable" rather than falling back to an unprotected path.
+
+**Reconciliation.** After the sale, and continuously during it, compare **Redis's count** of reservations with **the database's** reservations and orders. Any difference, from a crashed request between the Redis decrement and the queue write, say, is fixed: release orphaned units, or contact the handful of affected buyers. Make the gap rare by writing the reservation to the queue **inside** the same request, before responding to the user.
+
+**Rest of the site.** Because the sale runs on isolated capacity (deep dive 1), the worst case is that the sale itself degrades. Normal shopping continues.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Recognises the database can't take the load; uses a cache or Redis to decrement stock atomically; prevents overselling. |
+| Senior | Layered rejection (CDN, edge, service), atomic Lua script combining stock and one-per-customer checks, a queue to write orders asynchronously, reservations with expiry, rate limiting and basic bot defences, isolation from the main site. |
+| Staff | Virtual waiting room with randomised admission and signed tokens, splitting the hot counter, Redis failover and oversell analysis (WAIT, buffers), reconciliation, fairness as an explicit design goal, returning expired units to people still waiting. |
+
+## Common mistakes
+
+- Letting the sale traffic reach the **database**.
+- Separate "check stock" and "decrement" calls, which oversell under concurrency.
+- Checking one-per-customer **outside** the atomic step.
+- Writing orders synchronously during the burst.
+- Treating a decrement as a sale: no **payment deadline** and no returning unpaid units.
+- Running the sale on **shared infrastructure**, so it takes the whole site down.
+- First-come-first-served at millisecond precision, which **hands the sale to bots**.
+
+<Quiz questions={[
+  { q: "What's the main design goal for the 99.9% of requests that won't get a unit?", options: ["Retry them until they succeed", "Reject them as early and cheaply as possible: CDN, edge, waiting room, before any database", "Queue them all in the database", "Send them to a slower server"], answer: 1, explanation: "Order volume is tiny; request volume is huge. Cheap early rejection protects everything behind it." },
+  { q: "Why combine the stock check, decrement and one-per-customer check in one Lua script?", options: ["Lua is faster than SQL", "Redis runs the script atomically, so no other request can interleave between the checks and the update", "Scripts are cached by the CDN", "To avoid needing Redis"], answer: 1, explanation: "Separate calls reopen the race; one script makes the whole decision atomic." },
+  { q: "Why randomise the order of users who joined the waiting room before 12:00?", options: ["To confuse users", "It removes the advantage of millisecond-fast clients and bots, and the incentive to hammer the endpoint", "Random is faster to compute", "It increases stock"], answer: 1, explanation: "A lottery among early arrivals is fairer than a race decided by latency." },
+  { q: "A Redis primary fails and the replica lacks the last few decrements. What's the risk and a mitigation?", options: ["Underselling; ignore it", "Overselling a few units; use WAIT for replica acknowledgement or hold back a small buffer and reconcile", "Nothing can go wrong", "Losing the product page"], answer: 1, explanation: "Asynchronous replication can lose recent writes; acknowledge or buffer to stay safe." },
+  { q: "What happens to a reserved unit whose buyer never pays?", options: ["It's lost", "A sweeper expires the reservation with a conditional update and returns the unit to the Redis counter", "It's shipped anyway", "The buyer is charged later"], answer: 1, explanation: "Reservations with deadlines keep stock from being locked by abandoned checkouts." }
+]} />
+
+## Related
+
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Ticket booking](/learn/hld/ticket-booking/) · [Local delivery](/learn/hld/local-delivery/) · [Rate limiter](/learn/hld/rate-limiter/) · [Redis](/learn/hld/redis/) · [Scaling writes](/learn/hld/scaling-writes/) · [Online auction](/learn/hld/online-auction/)
