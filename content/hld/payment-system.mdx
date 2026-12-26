@@ -1,0 +1,274 @@
+---
+title: Design a Payment System (Stripe)
+description: Design a payment processing platform like Stripe, covering idempotent payment APIs, the payment state machine, calling external card processors when outcomes are unknown, card tokenisation and PCI scope, a double-entry ledger, the transactional outbox, reliable merchant webhooks, reconciliation with settlement files, processor routing and failover.
+track: hld
+type: problem
+difficulty: hard
+tags: [payments, idempotency, ledger, state-machine, outbox, webhooks, reconciliation, security]
+order: 127
+prompt: |
+  Design a payment platform like Stripe that lets online merchants accept card payments. Merchants call an API to charge a customer's card, refund payments, and receive webhook notifications when a payment succeeds or fails. The platform talks to external card processors and banks to authorise and capture payments, keeps an accurate record of every money movement, and pays out merchants' balances. Assume 50 million payments a day, with peaks of around 5,000 payments a second on big shopping days.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Correctness beats everything.** A payment is never charged twice, never lost, and every cent is accounted for. Latency and cost come second.
+- **Idempotency keys** on every mutating API call: the first request's result is stored and replayed for retries with the same key, and concurrent duplicates are serialised.
+- Model payments as an explicit **state machine**. Calls to external processors can **time out with an unknown outcome**: never blindly retry a charge. Mark it `unknown`, **query the processor's status** using your own unique reference, and resolve it.
+- Never store raw card numbers in the main system. A small, isolated **vault** tokenises cards, keeping most of the platform **out of PCI scope**.
+- Record money in an append-only **double-entry ledger**, where every transaction's entries sum to zero. Balances are derived from it. Use a **transactional outbox** for events and **at-least-once, signed webhooks** to merchants. **Reconcile** daily against processor settlement files.
+</TLDR>
+
+Payment systems show up in interviews because they punish hand-waving. "Just retry it" double-charges a customer. "Just update the balance" loses money in a race. Interviewers want to see that you know **which failures are possible at every step**, and have a mechanism that makes each one safe.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Merchants **create a payment**: charge a customer's card for an amount, synchronously returning success or failure.
+2. **Authorise and capture** separately (hold funds now, capture when the order ships) or in one step.
+3. **Refund** all or part of a captured payment.
+4. **Webhooks:** notify merchants of payment events (succeeded, failed, refunded, disputed).
+5. Keep an accurate **ledger** of all money movements and **pay out** merchant balances to their bank accounts.
+
+**Out of scope**
+- Building card networks or issuing banks, detailed fraud models (we'll place them), multi-currency FX, subscriptions and invoicing, dispute evidence workflows.
+
+## 2. Non-functional requirements
+
+- **Exactly-once effects:** a customer is never charged twice for one intent, whatever retries or failures happen.
+- **Durability and auditability:** every money movement is recorded permanently and explainable years later.
+- **Consistency:** balances are correct. Money is never created or destroyed by a bug.
+- **Availability:** high. A payment outage means merchants lose sales immediately. But correctness wins any conflict: refuse a payment rather than risk a double charge.
+- **Security:** card data is protected and the platform meets PCI DSS requirements.
+- **Scale:** 50M payments a day, peaks of ~5,000/s.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Payments | 50M/day ÷ 86,400 s | **~580/s** average, **~5,000/s** peak |
+| API calls per payment | Create, confirm, capture, retrieve, plus retries | ~3–5, so **~20k API requests/s** at peak |
+| Ledger entries | ~4 entries per payment (authorise, capture, fees), more for refunds | **~200M entries/day** |
+| Ledger storage | 200M × ~200 bytes | **~40 GB/day, ~15 TB/year**, kept for many years |
+| Processor latency | External authorisation calls | **~200 ms–2 s**, sometimes much longer |
+| Webhooks | ~2–3 events per payment | **~150M/day** outbound |
+
+**Takeaways:**
+- Volume is moderate. A sharded relational database handles it, and its transactions are exactly what we need.
+- **External calls are slow and unreliable**, so the design is dominated by handling their failure modes, not by throughput.
+- The ledger grows without bound and is never edited, so plan partitioning and archiving.
+
+## 4. Core entities and API
+
+- `Payment` (payment_id, merchant_id, amount, currency, status, payment_method_token, processor, processor_reference, idempotency_key, created_at, version)
+- `Refund` (refund_id, payment_id, amount, status)
+- `IdempotencyRecord` (merchant_id, key, request_hash, status: in_progress | done, response, expires_at)
+- `LedgerEntry` (entry_id, transaction_id, account_id, amount (signed), currency, created_at): append-only
+- `LedgerAccount` (account_id, type: customer_funds | merchant_balance | fees | processor_receivable | payouts)
+- `OutboxEvent` (event_id, type, payload, created_at, published_at)
+
+```http
+POST /v1/payments          Idempotency-Key: k1
+     { amount: 4999, currency: "usd", paymentMethod: "pm_tok_…", capture: true }
+     → 200 { id, status: "succeeded" | "requires_action" | "failed" | "processing" }
+POST /v1/payments/{id}/capture     Idempotency-Key: k2   { amount? }
+POST /v1/refunds           Idempotency-Key: k3   { paymentId, amount }
+GET  /v1/payments/{id}
+POST <merchant webhook URL>   { type: "payment.succeeded", data, id, created }  (signed)
+```
+
+Amounts are **integers in the smallest currency unit** (cents). Never use floating point for money.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  CB[Customer browser<br/>hosted card fields] --> VAULT[Card vault<br/>tokenisation, PCI zone]
+  M[Merchant server] --> GW[API gateway<br/>auth, rate limits]
+  GW --> PAY[Payment service<br/>idempotency, state machine]
+  PAY --> RISK[Risk scoring]
+  PAY --> PDB[(Payments + idempotency<br/>PostgreSQL, sharded by merchant)]
+  PAY --> RT[Processor router]
+  RT --> VAULT
+  VAULT --> P1[Processor A]
+  VAULT --> P2[Processor B]
+  PAY --> LED[(Ledger<br/>double-entry, append-only)]
+  PDB -- outbox --> EV[[Event stream]]
+  EV --> WH[Webhook dispatcher] --> M
+  EV --> PO[Payouts]
+  SET[Processor settlement files] --> REC[Reconciliation] --> LED
+```
+
+**Collecting card details.** The customer types their card into **hosted fields** served by our vault, not into the merchant's page. The vault returns a **token** (`pm_tok_…`). The merchant, and most of our platform, never sees the card number.
+
+**Creating a payment.**
+1. The merchant's server calls `POST /payments` with an `Idempotency-Key`.
+2. The payment service checks the **idempotency record**. A replay gets the stored response.
+3. It creates the `Payment` (`created`), runs **risk scoring**, and moves it to `processing`.
+4. The **processor router** chooses a processor and sends the authorisation through the vault, which swaps the token for the real card number at the last moment.
+5. The processor responds (approved or declined). The service updates the payment, writes **ledger entries**, writes an **outbox event**, and stores the idempotency response, all in **one transaction**.
+6. The webhook dispatcher delivers `payment.succeeded` to the merchant.
+
+## 6. Deep dives
+
+### Deep dive 1: Idempotency
+
+The merchant's request times out. Did the charge happen? The merchant can't tell, so they retry. Without idempotency, the customer is charged twice.
+
+**Bad: rely on merchants not retrying.** They will retry, and they should, because networks fail.
+
+**Good: dedupe by a unique key per request.** The merchant sends an `Idempotency-Key` with each mutating request. The server stores `(merchant_id, key) → response`. A repeat request returns the stored response without re-executing.
+
+**Great: handle concurrency, mismatches and in-flight requests properly.**
+1. **Insert the idempotency record first**, with `status = in_progress`, in its own transaction. The unique constraint on `(merchant_id, key)` means only one of two concurrent identical requests can insert it.
+2. If the insert hits a conflict:
+   - Record is `done`: return the stored response, the same status code and body.
+   - Record is `in_progress`: another request with this key is running. Return `409 Conflict` ("retry shortly"), or wait briefly for it to finish.
+   - **Request body differs** from the stored `request_hash`: return `422`. The same key with different parameters is a client bug, and silently returning the old result would hide it.
+3. When the operation finishes, store the **response with the result** in the same transaction as the payment's state change, so "charge recorded" and "response stored" can't diverge.
+4. Expire records after ~24 hours. That's longer than any reasonable retry window.
+
+Idempotency applies **internally** too. Every call we make to a processor carries our own unique reference, so our retries are safe on their side. See [multi-step processes](/learn/hld/multi-step-processes/).
+
+### Deep dive 2: The payment state machine and unknown outcomes
+
+```mermaid
+stateDiagram-v2
+  [*] --> Created
+  Created --> Processing: risk passed, sent to processor
+  Created --> Failed: risk declined
+  Processing --> Authorized: approved, capture later
+  Processing --> Succeeded: approved and captured
+  Processing --> Failed: declined
+  Processing --> Unknown: timeout or error
+  Unknown --> Succeeded: status query says captured
+  Unknown --> Failed: status query says no charge
+  Authorized --> Succeeded: captured
+  Authorized --> Canceled: voided or expired
+  Succeeded --> PartiallyRefunded: refund
+  Succeeded --> Refunded: full refund
+  PartiallyRefunded --> Refunded: remaining refunded
+```
+
+**The hardest case: the processor call times out.** We sent the authorisation. Either the processor never received it, or it charged the card and its response was lost. We can't tell which.
+
+**Bad: retry the charge.** If the first attempt succeeded, the customer is charged twice.
+
+**Bad: mark it failed.** If it succeeded, the customer paid and the merchant thinks they didn't. The merchant doesn't ship, and the customer is angry.
+
+**Great: an explicit `Unknown` state with active resolution.**
+- Every processor request carries **our unique reference** (derived from `payment_id` and attempt). Processors that support idempotency treat a resend with the same reference as the same request.
+- On timeout, move to `Unknown`, and tell the merchant `processing`, not success or failure. Then **query the processor** for that reference's status, with backoff, until it answers definitively.
+- A background **resolver** sweeps payments stuck in `Unknown` and keeps querying. If a processor can't say, the daily **settlement file** (deep dive 6) will.
+- Only after resolution do you send the final webhook: `payment.succeeded` or `payment.failed`.
+
+**State changes are conditional updates** on `(payment_id, version)`, so two workers can't apply conflicting transitions, and impossible transitions (refunding a failed payment) are rejected in code.
+
+<Callout type="interview">
+Say the key sentence: **"A timeout is not a failure. It's an unknown, and we resolve unknowns by asking, never by retrying a non-idempotent charge."** That single idea separates strong payment answers from weak ones.
+</Callout>
+
+### Deep dive 3: Card data and PCI scope
+
+Storing card numbers makes every system that touches them subject to **PCI DSS**: strict network segmentation, audits, key management, access logging. You want as few systems as possible in that zone.
+
+- **Tokenise at the edge.** The customer's browser sends the card number directly to the **vault** through hosted fields or a client SDK. The vault encrypts and stores it, and returns a **token**. The merchant's servers never see the card number, which is a big benefit for merchants too.
+- **The vault is small and isolated:** its own network segment, its own database with encryption keys held in an HSM or a managed KMS, minimal staff access, heavy audit logging.
+- **Detokenise only at the processor boundary.** The vault itself forwards requests to processors, substituting the real number. The payment service, ledger, webhooks and analytics only ever see tokens.
+- Store only what's needed elsewhere: last four digits, brand, expiry month and year, for display.
+
+### Deep dive 4: The double-entry ledger
+
+**Bad: a `balance` column you update.** `UPDATE merchants SET balance = balance + 49.99`. If two updates race, or a bug double-applies one, the balance is silently wrong, and nothing records how it got that way.
+
+**Good: an append-only transactions log.** Record each movement and compute balances by summing. It's auditable, but nothing structurally guarantees that money is conserved.
+
+**Great: double-entry bookkeeping.** Every money movement is a **transaction of two or more entries that sum to zero**: money leaves one account and enters another.
+
+A $50.00 card payment with a $1.75 fee:
+
+| Account | Entry |
+|---|---|
+| processor_receivable (money the processor owes us) | **+5,000** |
+| merchant_balance:acme | **−4,825** |
+| platform_fees | **−175** |
+| **Sum** | **0** |
+
+(The signs follow one consistent convention, debits positive and credits negative. What matters is that every transaction sums to zero.)
+
+Properties that make this robust:
+- **Invariant:** every transaction sums to zero, checked when it's written and by periodic audits. Money can't appear or vanish because of a bug.
+- **Append-only:** entries are never updated or deleted. A mistake is fixed with a **reversing transaction**, so history shows both the error and the correction.
+- **Balances are derived:** `SUM(amount) WHERE account_id = X`. For speed, maintain a **balance snapshot** per account, updated in the same transaction as the entries, and verified against the sum periodically.
+- **Same transaction as the payment state change:** the payment moving to `Succeeded` and its ledger entries commit together, or not at all.
+- **Scale:** partition entries by account and time. Old partitions are archived but kept for years for audit and regulators.
+
+### Deep dive 5: Events, outbox and merchant webhooks
+
+Merchants depend on webhooks to fulfil orders, so a lost `payment.succeeded` means a customer paid and got nothing.
+
+**Bad: call the webhook inside the payment transaction.** The merchant's endpoint is slow or down, and our payment transaction hangs. If we call it **after** committing and then crash, the event is lost.
+
+**Great: transactional outbox plus an at-least-once dispatcher.**
+1. In the **same transaction** as the state change, insert an `OutboxEvent`. If the payment committed, the event exists.
+2. A relay publishes outbox rows to the event stream (polling or [change data capture](/learn/hld/change-data-capture/)) and marks them published.
+3. The **webhook dispatcher** sends each event to the merchant's URL:
+   - **Sign** the payload (HMAC with a per-merchant secret, plus a timestamp) so merchants can verify it came from us and reject replays.
+   - **Retry** with exponential backoff for up to ~3 days on non-2xx responses or timeouts.
+   - **Per-merchant isolation:** a merchant whose endpoint is down gets its own retry queue, so it can't block deliveries to other merchants.
+4. **At-least-once** means merchants can receive duplicates. Each event has a unique `id`, and the docs tell merchants to dedupe. **Ordering isn't guaranteed** either: include the object's current state and a version, so merchants can ignore stale events, or fetch the latest state via the API.
+
+### Deep dive 6: Reconciliation
+
+Our ledger says what **we think** happened. Processors and banks send **settlement files** each day listing what **actually** settled: each transaction, fees and net amounts.
+
+- A **reconciliation job** matches every line of the settlement file with our records, by processor reference.
+- **Matches** are marked reconciled.
+- **Breaks** are classified and handled:
+  - In the file but not in our records: often a payment we thought failed or left `Unknown`. Fix the payment state and post ledger entries.
+  - In our records but not in the file: the charge didn't settle. Investigate, and possibly reverse it.
+  - Amount or fee mismatch: post an adjustment transaction to the ledger with a clear reason.
+- Every adjustment is an **explicit ledger transaction**. Nothing is ever edited in place.
+- **Payouts** to merchants are computed from **reconciled** balances, minus a reserve for refunds and disputes. That way we never pay out money we haven't received.
+
+Reconciliation is the safety net that catches every edge case the online system missed. A payment system without it is incomplete.
+
+### Deep dive 7: Availability, routing and scale
+
+- **Shard by merchant.** A merchant's payments, idempotency records and webhooks live on one shard, so transactions stay local. Very large merchants may need their own shards.
+- **Multiple processors.** The router can send a payment to processor A or B based on card type, region, cost and **current health**. If A starts timing out, a **circuit breaker** routes new payments to B. But a payment already sent to A and now `Unknown` must be **resolved with A**, never re-sent to B, or the customer could be charged by both.
+- **Timeouts and bulkheads:** each processor gets its own connection pool and timeout budget, so a slow processor can't exhaust threads used for others.
+- **Risk scoring** runs synchronously with a strict time budget (say 100 ms). If the risk service is slow, apply a conservative default rule rather than blocking all payments.
+- **Multi-region:** run active-active across regions with each merchant's data **homed** in one region (and replicated for disaster recovery). Avoid writing the same payment in two regions at once. Strong consistency matters more here than global write availability. See [CAP theorem](/learn/hld/cap-theorem/).
+- **Peaks:** big shopping days are known in advance. Pre-scale, and talk to processors about expected volume.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Payments table with statuses, calls a processor, stores results, sends webhooks, mentions idempotency. |
+| Senior | Full idempotency-key design (including concurrent duplicates), explicit state machine, handling processor timeouts as unknown with status queries, tokenisation, double-entry ledger in the same transaction, outbox for events, retried and signed webhooks. |
+| Staff | PCI scope minimisation with an isolated vault, ledger invariants and reversing entries, reconciliation and break handling feeding payouts, processor routing with circuit breakers that never re-route unknown payments, per-merchant webhook isolation, regional homing and correctness-over-availability trade-offs. |
+
+## Common mistakes
+
+- **Retrying a charge after a timeout**, which double-charges customers.
+- Treating timeouts as failures.
+- Idempotency keys without handling **concurrent** duplicates or mismatched request bodies.
+- Floating-point amounts.
+- A mutable **balance column** instead of a ledger.
+- Storing card numbers in the main database.
+- Sending webhooks inside the transaction, or without retries and signatures.
+- No reconciliation.
+
+<Quiz questions={[
+  { q: "A call to the card processor times out. What should the payment service do?", options: ["Retry the charge immediately", "Mark the payment unknown, then query the processor using our unique reference until the outcome is known", "Mark it failed", "Mark it succeeded"], answer: 1, explanation: "The charge may have happened; only asking resolves it without risking a double charge." },
+  { q: "Two identical requests with the same idempotency key arrive at the same moment. What prevents double execution?", options: ["Hoping they don't", "A unique constraint on (merchant, key) for an in_progress record inserted first, so only one proceeds", "Processing them in alphabetical order", "Client-side dedupe"], answer: 1, explanation: "The database guarantees only one insert succeeds; the other sees in_progress." },
+  { q: "In a double-entry ledger, what invariant must every transaction satisfy?", options: ["It has exactly one entry", "Its entries sum to zero", "It updates a balance column", "It's deleted after payout"], answer: 1, explanation: "Money moves between accounts; it's never created or destroyed." },
+  { q: "Why use a transactional outbox for payment events?", options: ["It's faster than Kafka", "The event is written in the same transaction as the state change, so a committed payment always produces its event", "Webhooks require it", "To avoid signing payloads"], answer: 1, explanation: "It closes the gap between 'committed' and 'published'." },
+  { q: "Processor A is timing out. A payment sent to A is now unknown. What should the router do with that payment?", options: ["Re-send it to processor B", "Resolve it with A; route only new payments to B", "Cancel it at both", "Charge the customer again"], answer: 1, explanation: "Re-sending an unknown payment elsewhere could charge the customer twice." }
+]} />
+
+## Related
+
+- [Multi-step processes](/learn/hld/multi-step-processes/) · [Change data capture](/learn/hld/change-data-capture/) · [Stock trading app](/learn/hld/stock-trading/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Notification system](/learn/hld/notification-system/) · [CAP theorem](/learn/hld/cap-theorem/) · [PostgreSQL](/learn/hld/postgresql/)
