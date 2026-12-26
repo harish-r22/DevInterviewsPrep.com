@@ -1,0 +1,167 @@
+---
+title: Design an Ad Click Aggregator
+description: Design a system that records ad clicks, redirects users, and gives advertisers near-real-time and billing-accurate click metrics, covering the redirect path, Kafka ingestion, deduplication, event-time windowed aggregation, idempotent sinks, OLAP serving, hot ads, fraud filtering and batch reconciliation.
+track: hld
+type: problem
+difficulty: hard
+tags: [stream-processing, kafka, flink, olap, deduplication, analytics]
+order: 114
+prompt: |
+  Design an ad click aggregation system. When a user clicks an ad, they are redirected to the advertiser's site and the click is recorded. Advertisers view click counts per ad and campaign over time (minute granularity), broken down by dimensions such as country and device, with data fresh within about a minute. Counts are also used for billing, so they must be accurate. Assume around 1 billion clicks per day with peaks of 50,000 clicks per second.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Redirect fast, record durably:** the click endpoint writes the event to **Kafka** and returns a **302** immediately; nothing heavy sits on the user's path.
+- A **stream processor** (Flink) **deduplicates** by click ID, assigns clicks to **event-time minute windows**, and writes **one row per (ad, minute, dimensions)** to an **OLAP store** (Druid, Pinot or ClickHouse) via **idempotent upserts**.
+- Raw clicks also land in **object storage**; a **batch job reconciles** the streaming numbers with full fraud filtering. **Batch is the source of truth for billing**; streaming is for freshness.
+- **Hot ads** get pre-aggregation and key salting; **late events** are handled with watermarks and allowed lateness.
+- Dashboards query **pre-aggregated rollups** (minute → hour → day), so queries stay fast over long ranges.
+</TLDR>
+
+This is the classic **streaming analytics** question. It checks whether you separate the latency-sensitive redirect from the analytics pipeline, and whether you can make counts both **fresh** and **correct**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. When a user clicks an ad, **redirect** them to the advertiser's landing page and **record the click**.
+2. Advertisers **query click counts** per ad and campaign over time ranges at **minute granularity**.
+3. **Break down** metrics by dimensions (country, device, placement).
+4. Provide **billing-grade** totals (deduplicated, fraud-filtered).
+
+**Out of scope**
+- Ad serving, targeting and auctions; impression tracking (same pipeline shape, mention it); conversion attribution.
+
+## 2. Non-functional requirements
+
+- **Redirect latency:** the click → redirect adds only a few milliseconds; a pipeline outage must **never** break redirects.
+- **Freshness:** dashboards reflect clicks within ~1 minute.
+- **Accuracy:** no lost clicks, no double counting; fraud filtered for billing.
+- **Scale:** ~1B clicks/day (~12k/s average), **peaks of 50k/s**; millions of active ads.
+- **Query latency:** dashboard queries return in under a second, even over months of data.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Click rate | 1B/day ÷ 86,400 | ~12k/s average, **50k/s** peak |
+| Raw event size | click ID, ad ID, campaign, user/device hints, country, timestamp ≈ 200–300 B | ~50 MB/s at peak; **~250 GB/day** raw |
+| Kafka partitions | 50 MB/s at ~5–10 MB/s per partition, plus consumer parallelism | **32–64 partitions** |
+| Aggregated rows | Active (ad, minute, country, device) combinations with clicks | Far fewer than raw events: tens of millions of rows/day |
+| Retention | Raw: months to years for audits; aggregates: years | Object storage for raw, OLAP for aggregates |
+
+**Takeaway:** the raw write rate is moderate for Kafka; **aggregation** shrinks what the query store must hold, and **reconciliation** needs the raw events.
+
+## 4. Core entities and API
+
+- `ClickEvent` (click_id, impression_id, ad_id, campaign_id, advertiser_id, ts, country, device, placement, ip_hash, user_agent_hash)
+- `ClickAggregate` (ad_id, minute, country, device, clicks, unique_clicks): OLAP
+- `BillingTotal` (ad_id, day, billable_clicks): from batch reconciliation
+
+```http
+GET /c?d={signed_click_payload}                 → 302 Location: https://advertiser.example/landing?...
+     (payload contains ad_id, impression_id, click_id, timestamp, signature)
+
+GET /v1/ads/{adId}/metrics?from=…&to=…&granularity=minute|hour|day&groupBy=country,device
+GET /v1/campaigns/{campaignId}/metrics?from=…&to=…&granularity=hour
+→ 200 { "series": [ { "ts": "...", "country": "US", "clicks": 1834 }, ... ], "freshAsOf": "..." }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[User clicks ad] --> CS[Click service<br/>verify signature, build event]
+  CS -- produce --> K[[Kafka 'clicks'<br/>keyed by ad_id]]
+  CS -- 302 redirect --> ADV[Advertiser site]
+  K --> F[Flink<br/>dedupe, filter, window by minute]
+  F -- idempotent upserts --> OLAP[(OLAP store<br/>Druid / Pinot / ClickHouse)]
+  K --> ARC[Archiver] --> S3[(Raw clicks<br/>object storage, Parquet)]
+  S3 --> B[Batch reconciliation<br/>full dedupe + fraud models]
+  B --> OLAP
+  B --> BILL[(Billing totals)]
+  ADV2[Advertiser dashboard] --> Q[Query service<br/>cache, auth] --> OLAP
+```
+
+1. The **click service** verifies the signed click URL, builds the event and **produces it to Kafka**, then returns a **302**.
+2. **Flink** consumes, **deduplicates**, applies real-time filters, aggregates into **event-time minute windows**, and **upserts** aggregates into the OLAP store.
+3. An **archiver** writes raw events to object storage (Parquet, partitioned by hour).
+4. A **batch job** recomputes daily (or hourly) totals with full fraud detection and **overwrites** streaming results for closed periods, which produces billing totals.
+5. The **query service** serves dashboards from the OLAP store, with caching.
+
+## 6. Deep dives
+
+### Deep dive 1: The redirect path
+
+- The ad server embeds a **signed** click URL (HMAC over ad ID, impression ID, click ID and timestamp), so clicks can't be forged or tampered with, and each click has a unique ID for dedupe.
+- The click service does minimal work: verify the signature, enrich (country from IP, device from user agent), produce to Kafka **asynchronously with a local buffer**, and redirect.
+- **Durability vs. latency:** waiting for Kafka `acks=all` adds a few milliseconds. Acceptable here, or buffer locally (disk-backed) and redirect immediately, flushing in the background. Either way, **never fail the redirect** because the pipeline is down: buffer and replay.
+- Alternative: the browser goes straight to the advertiser while a **beacon** reports the click separately. It's faster, but loses clicks when the beacon fails, so server-side redirects are standard for billing.
+
+### Deep dive 2: Deduplication and idempotency
+
+Duplicates come from double clicks, browser retries, producer retries and consumer replays.
+- **Click ID** (unique per click URL) → Flink keyed state "seen click IDs" with a **TTL** (e.g. 1 hour) drops repeats within the window. See [stream processing (Flink)](/learn/hld/flink/).
+- **Same impression clicked twice** in a short period: count as one billable click (business rule).
+- **Idempotent sink:** each aggregate row has a deterministic key `(ad_id, minute, country, device)`; Flink writes **upserts** of the full window value (not increments), so replays after a failure overwrite with the same value instead of double counting. Combine with **checkpoints** for exactly-once state.
+
+### Deep dive 3: Event-time windows and late data
+
+- Aggregate by **event time** (when the click happened), not processing time, so delayed or replayed events land in the right minute.
+- **Watermarks** with bounded out-of-orderness (e.g. 30 s) close windows; **allowed lateness** (e.g. 10 minutes) lets late clicks update the already-emitted window (another upsert).
+- Very late events (hours) go to a **side output** and are picked up by batch reconciliation.
+
+### Deep dive 4: Hot ads
+
+A Super Bowl ad can receive a large fraction of all clicks in one minute.
+- Kafka is keyed by `ad_id`, so a hot ad concentrates on one partition and one Flink task.
+- **Pre-aggregate at the click service** (count per ad per second in memory, emit partial counts), or **salt the key** (`ad_id#0..15`) for the first aggregation stage and combine in a second stage. See [scaling writes](/learn/hld/scaling-writes/).
+- Note the trade-off: per-click dedupe needs the click ID, so do dedupe in the first (salted) stage, keyed by click ID.
+
+### Deep dive 5: The query layer
+
+- **OLAP stores** (Druid, Pinot, ClickHouse) are built for this: columnar storage, fast group-by on dimensions, real-time ingestion from Kafka, and time-partitioned segments.
+- **Rollups:** keep minute-level data for recent days; roll up to hourly and daily for older data. A 90-day dashboard query reads ~90 daily rows per ad, not 130k minute rows.
+- **Pre-aggregation by common dimensions** (ad, campaign, country, device) keeps queries cheap; rare dimension combinations can be computed from raw data in a warehouse.
+- **Cache** dashboard responses for a minute (freshness target), keyed by query parameters; enforce **advertiser-level authorisation** (advertisers see only their ads).
+
+### Deep dive 6: Fraud and invalid traffic
+
+- **Real-time filters** in Flink: known bot user agents, IP rate limits (too many clicks per IP per minute), data-centre IP ranges, impossible click timing (a click before the impression rendered).
+- **Batch models** with fuller context (device graphs, click farms, conversion anomalies) run over raw data.
+- Streaming dashboards may show **raw and filtered** counts; billing uses the batch-filtered numbers.
+
+### Deep dive 7: Reconciliation (lambda architecture)
+
+- Streaming gives freshness; batch gives correctness. A daily (or hourly) **batch job** over the raw Parquet data recomputes exact, fraud-filtered counts per (ad, minute or hour, dimensions).
+- It **overwrites** the OLAP rows for that closed period and writes **billing totals**. Advertisers may see small adjustments after reconciliation; that's expected and documented.
+- Compare streaming vs. batch totals and **alert on drift** above a threshold: it catches pipeline bugs.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Click endpoint → queue → aggregation → database; redirect separated from analytics |
+| Senior | Kafka keyed by ad; Flink dedupe with TTL state; event-time windows and watermarks; idempotent upserts; OLAP store for queries; hot-ad handling |
+| Staff | Lambda reconciliation as billing truth, fraud pipeline, signed click URLs, durability on the redirect path, rollup strategy and retention economics |
+
+## Common mistakes
+
+- Writing every click synchronously to a relational database.
+- Incrementing counters in the sink (replays double count).
+- Processing-time windows (late or replayed events land in the wrong minute).
+- No dedupe, so double clicks are double billed.
+- Blocking the redirect on downstream systems.
+- Querying raw events for dashboards.
+
+<Quiz questions={[
+  { q: "Why does the click service produce to Kafka and redirect immediately instead of updating counts?", options: ["Kafka is cheaper", "It keeps the user-facing redirect fast and decouples it from aggregation, which can lag or fail without breaking clicks", "Databases can't count", "Advertisers require it"], answer: 1, explanation: "The redirect path must stay fast and resilient; aggregation happens asynchronously." },
+  { q: "After a Flink failure, events are replayed. What prevents double counting in the OLAP store?", options: ["Nothing", "Idempotent upserts of full window values keyed by (ad, minute, dimensions), plus checkpointed state", "Longer retention", "Processing-time windows"], answer: 1, explanation: "Overwriting the same key with the same value makes replays harmless." },
+  { q: "Why aggregate by event time rather than processing time?", options: ["It's faster", "Late or replayed clicks are attributed to the minute they actually happened", "Processing time isn't available", "It removes duplicates"], answer: 1, explanation: "Event time gives correct, reproducible windows." },
+  { q: "Which numbers should be used for billing?", options: ["Real-time streaming counts", "Batch-reconciled, fully deduplicated and fraud-filtered counts from raw events", "Client-side counts", "Estimated counts"], answer: 1, explanation: "Streaming is for freshness; batch is the source of truth." },
+  { q: "How do you keep a 90-day dashboard query fast?", options: ["Scan raw events", "Roll up minute data into hourly and daily aggregates, and query the coarsest suitable level", "Use offset pagination", "Cache forever"], answer: 1, explanation: "Rollups bound the number of rows a long-range query reads." }
+]} />
+
+## Related
+
+- [Stream processing (Flink)](/learn/hld/flink/) · [Kafka](/learn/hld/kafka/) · [Scaling writes](/learn/hld/scaling-writes/) · [Time-series databases](/learn/hld/time-series-databases/) · [Top-K / trending](/learn/hld/top-k/)

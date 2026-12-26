@@ -1,0 +1,178 @@
+---
+title: Design a Coding Judge (LeetCode)
+description: Design an online coding judge that runs untrusted code against test cases, covering secure sandboxing, the submission queue and worker fleet, fair resource measurement, contest-scale autoscaling, warm pools, result delivery, live leaderboards and plagiarism detection.
+track: hld
+type: problem
+difficulty: medium
+tags: [sandboxing, queues, workers, autoscaling, leaderboard, security]
+order: 116
+prompt: |
+  Design an online coding platform like LeetCode. Users browse programming problems, write solutions in languages such as Python, Java and C++, submit them, and see whether they pass hidden test cases, along with runtime and memory usage. The platform runs weekly contests where about 100,000 users compete simultaneously and watch a live leaderboard.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Untrusted code is the core risk.** Run every submission in a **strongly isolated sandbox** (gVisor or Firecracker microVMs, or hardened containers), with **no network**, a read-only filesystem, and strict **CPU, memory, time, process and output limits**.
+- Submissions are **asynchronous**: `POST` returns a submission ID; a **queue** feeds an **autoscaled worker fleet**; results come back via polling or SSE.
+- **Contests** create predictable spikes: **pre-warm** capacity, give contest submissions **priority**, rate-limit per user, and keep **warm sandbox pools** per language to cut start-up time.
+- Measure runtime with **CPU time on dedicated cores** for fairness; run tests in a fixed order and **stop at the first failure**.
+- The **leaderboard** is a Redis sorted set with a composite score (problems solved, then penalty time).
+</TLDR>
+
+The coding judge looks like a CRUD app with a queue, but interviewers care most about **safely executing arbitrary code**, handling **contest spikes**, and keeping results **fair**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Browse** problems (description, examples, constraints).
+2. **Submit** code in several languages; it runs against **hidden test cases**.
+3. See **results**: accepted / wrong answer / time limit exceeded / memory limit exceeded / runtime error / compile error, plus runtime and memory.
+4. **Contests:** timed events with a **live leaderboard**.
+
+**Out of scope**
+- Discussions, editorials, IDE features, paid plans, interview mode.
+
+## 2. Non-functional requirements
+
+- **Security:** user code must never escape its sandbox, reach the network, read other users' code or test data, or harm the host.
+- **Latency:** results within a few seconds normally; slightly longer during contest peaks is acceptable.
+- **Fairness:** runtime measurements should be consistent across runs and machines.
+- **Scale:** steady practice traffic, plus contests with **100k concurrent users**.
+- **Reliability:** an infrastructure failure must not be reported as a wrong answer; it's retried.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Contest submissions | 100k users × 4 problems × ~3 attempts over 90 minutes | ~1.2M submissions ≈ **~220/s** average |
+| Peak | Bursts near the start and end of the contest | **~1,000/s** |
+| Execution time | ~2–5 s of CPU per submission (compile + all tests) | Peak needs **~2,000–5,000 cores** busy |
+| Practice traffic | Millions of submissions/day, smoother | Hundreds per second |
+| Test data | Per problem, MBs to tens of MBs | Cached on workers |
+
+**Takeaways:** execution capacity is the bottleneck; contests need planned elastic capacity; everything else is ordinary web scale.
+
+## 4. Core entities and API
+
+- `Problem` (id, title, statement, limits: time and memory per language, test_set_version)
+- `TestCase` (problem_id, input, expected_output): stored in object storage, never sent to clients
+- `Submission` (id, user_id, problem_id, contest_id?, language, code_ref, status, verdict, runtime_ms, memory_kb, failed_test_index, created_at)
+- `Contest` (id, start, end, problems, scoring rules), `ContestScore` (contest_id, user_id, solved, penalty)
+
+```http
+GET  /v1/problems?cursor=…                      GET /v1/problems/{id}
+POST /v1/submissions     { problemId, language, code, contestId? }   → 202 { submissionId, status: "queued" }
+GET  /v1/submissions/{id}                                             → { status, verdict, runtimeMs, memoryKb }
+GET  /v1/submissions/{id}/stream   (SSE: queued → running → verdict)
+GET  /v1/contests/{id}/leaderboard?cursor=…                           → ranked rows
+GET  /v1/contests/{id}/leaderboard/me                                 → my rank
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[User] --> GW[API gateway<br/>auth, rate limits]
+  GW --> SS[Submission service] --> SDB[(Submissions DB)]
+  SS --> CODE[(Code blobs<br/>object storage)]
+  SS --> Q[[Queues<br/>per language, contest vs practice]]
+  Q --> W[Judge workers<br/>autoscaled fleet]
+  W --> SB[Sandbox pool<br/>gVisor / Firecracker]
+  W --> TC[(Test data cache<br/>from object storage)]
+  W -- verdict --> SS
+  SS -- events --> RT[SSE / notifications] --> U
+  SS -- accepted in contest --> LB[(Leaderboard<br/>Redis sorted sets)]
+  U --> PS[Problem service] --> PDB[(Problems DB)] --> CDN[CDN-cached problem pages]
+```
+
+1. The **submission service** validates the request (size limits, language), stores the code and a `Submission` row (`queued`), and enqueues a job on the right queue.
+2. **Judge workers** pull jobs, fetch the code and (cached) test data, and run them in a **fresh sandbox**: compile, then run each test with limits.
+3. The worker reports the **verdict**; the service updates the row, pushes the result to the user, and, for contest submissions, updates the **leaderboard**.
+
+## 6. Deep dives
+
+### Deep dive 1: Sandboxing untrusted code
+
+Users will try to: read the test data, open network connections, fork-bomb, fill the disk, allocate unbounded memory, spin forever, or exploit the kernel.
+
+| Isolation option | Strength | Start-up | Notes |
+|---|---|---|---|
+| Plain containers (namespaces + cgroups) | Moderate: shares the host kernel | Fast (~100 ms) | Needs seccomp, dropped capabilities, no privileged mode; kernel exploits are the risk |
+| **gVisor** (user-space kernel) | Strong: syscalls are intercepted by a user-space kernel | Fast | Some syscall compatibility and performance overhead |
+| **Firecracker microVMs** | Very strong: hardware virtualisation per sandbox | ~100–200 ms | Used by AWS Lambda; small memory overhead per VM |
+| Full VMs | Strongest | Slow | Too expensive per submission |
+
+**Defence in depth inside the sandbox:**
+- **No network** (no network interface, or deny-all rules).
+- **Read-only filesystem**, except a small, size-limited temp directory; test data mounted read-only, and expected outputs never inside the sandbox (compare outside).
+- **cgroups limits:** CPU (a pinned core), memory (hard limit → MLE verdict), **pids** (stop fork bombs), file size, open files.
+- **seccomp** syscall filtering; run as an unprivileged user; drop capabilities.
+- **Wall-clock and CPU time limits** enforced from outside; kill the whole sandbox on timeout.
+- **Output size limits** (truncate massive output).
+- **Fresh sandbox per submission** (or a fully reset snapshot), and run the judge fleet on **separate, isolated infrastructure** with no access to internal systems.
+
+### Deep dive 2: Fair and reliable execution
+
+- **Dedicated cores:** pin each sandbox to cores so noisy neighbours don't distort runtimes; measure **CPU time** (user + sys), not wall time.
+- **Per-language limits:** time multipliers for slower languages (e.g. Python gets more time than C++).
+- **Run tests in order and stop at the first failure** (report which test failed, not its hidden contents).
+- **Compare outputs** with exact match or a problem-specific **checker** (floating-point tolerance, multiple valid answers).
+- **Infrastructure failures** (worker crash, sandbox start failure) are **retried** transparently; only genuine program failures produce user-facing verdicts. Jobs must be idempotent, keyed by submission ID.
+
+### Deep dive 3: Queues, autoscaling and contests
+
+- **Separate queues** (or priorities) for **contest** and **practice** submissions, and per **language** (different worker images).
+- **Autoscale on queue depth and wait time**, but contests start at a known time: **pre-scale** the fleet before the contest begins, since cold capacity (new VMs or nodes) takes minutes.
+- **Warm sandbox pools:** keep pre-started sandboxes per language with the runtime loaded, so a submission skips start-up cost.
+- **Per-user rate limits** (e.g. one submission in flight, and N per minute) to stop spam resubmissions during contests.
+- **Back-pressure:** if the backlog grows, show queue position and ETA; practice traffic yields to contest traffic.
+- The "**Run**" button (custom input, not graded) uses a separate, lower-priority queue with tighter limits.
+
+### Deep dive 4: Delivering results
+
+- The client subscribes to **SSE** (or polls `GET /submissions/{id}` with backoff) after submitting.
+- Status transitions: `queued → compiling → running (test 7/40) → verdict`.
+- Results are stored, so the user's submission history and the contest scoring use the same source of truth.
+
+### Deep dive 5: The contest leaderboard
+
+- **Scoring:** rank by problems solved (descending), then total **penalty time** (time of each accepted submission + a penalty per wrong attempt, ascending).
+- **Redis sorted set** per contest, with a composite score such as `solved × 10^10 − penalty_seconds`, so a single `ZREVRANGE` gives the ranking and `ZREVRANK` gives a user's rank. See [Redis](/learn/hld/redis/).
+- Update on each **accepted** submission (idempotently: only the first accept per problem counts).
+- 100k users polling the leaderboard: cache the **top pages** for a few seconds (or push updates periodically); "my rank" is a cheap `ZREVRANK`.
+- Persist final standings to the database after the contest; optionally **freeze** the public leaderboard in the final minutes.
+
+### Deep dive 6: Integrity
+
+- **Plagiarism detection** after contests: normalise code (strip names and whitespace, tokenise) and compare fingerprints (MinHash / winnowing) across submissions; flag clusters for review. See [data structures for big data](/learn/hld/probabilistic-data-structures/).
+- **Test data protection:** never expose hidden tests; rate-limit and detect probing patterns (submissions that print inputs or exploit error messages).
+- **Version test sets:** rejudging after a test fix creates new verdicts tied to a test-set version.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Async submission queue, workers running code in containers, results stored and returned |
+| Senior | Sandbox hardening (no network, resource limits, seccomp, microVMs vs. containers), queue separation and autoscaling for contests, fair timing, leaderboard design |
+| Staff | Defence-in-depth threat model, warm pools and pre-scaling economics, infrastructure-failure vs. user-failure handling, rejudging and test versioning, plagiarism pipeline |
+
+## Common mistakes
+
+- Running user code on the API servers, or in containers with network access.
+- No limits on processes, memory or output.
+- Synchronous HTTP requests that wait for execution to finish.
+- Measuring wall-clock time on shared, noisy machines.
+- Reporting infrastructure errors as wrong answers.
+- A leaderboard computed by SQL `ORDER BY` on every poll.
+
+<Quiz questions={[
+  { q: "Which is the most important requirement when running submitted code?", options: ["Fast compilation", "Strong isolation: no network, restricted filesystem and syscalls, strict resource limits, and ideally microVMs or gVisor", "Using Python only", "Running on the API servers"], answer: 1, explanation: "Untrusted code must not escape, exfiltrate data or harm the host." },
+  { q: "How do you stop a fork bomb inside the sandbox?", options: ["Ask users nicely", "A cgroups pids limit (and killing the sandbox on timeout)", "More RAM", "Longer time limits"], answer: 1, explanation: "Process-count limits stop runaway forking." },
+  { q: "Why pre-scale workers before a contest instead of relying only on autoscaling?", options: ["Autoscaling is illegal", "Contests start at a known time with a sharp spike, and new capacity takes minutes to come online", "Workers are free", "To reduce security"], answer: 1, explanation: "Predictable spikes are best met with capacity that's already warm." },
+  { q: "A worker crashes mid-run. What should the user see?", options: ["Wrong answer", "Nothing unusual: the job is retried transparently, and only real program failures produce verdicts", "Compile error", "Time limit exceeded"], answer: 1, explanation: "Infrastructure failures aren't the user's fault." },
+  { q: "How can a single Redis sorted set rank by problems solved, then by penalty time?", options: ["Two separate sets", "A composite score like solved × 10^10 − penalty_seconds", "Sort in the client", "Use a list"], answer: 1, explanation: "Encoding both keys into one score gives the correct order with one query." }
+]} />
+
+## Related
+
+- [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Redis](/learn/hld/redis/) · [Rate limiter](/learn/hld/rate-limiter/) · [Real-time updates](/learn/hld/real-time-updates/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/)

@@ -1,0 +1,168 @@
+---
+title: Design Post Search
+description: Design keyword search over billions of social posts, covering the indexing pipeline, inverted index sharding, time-tiered indexes, freshness, sorting by recency vs. popularity when like counts change constantly, multi-term queries, caching, privacy filtering and cost.
+track: hld
+type: problem
+difficulty: hard
+tags: [search, inverted-index, elasticsearch, kafka, sharding, ranking]
+order: 115
+prompt: |
+  Design search for posts on a social network. Users can create text posts and like posts. Search lets users find posts containing keywords, sorted by either recency or number of likes. New posts should be searchable within about a minute. There are about 1 billion users creating 500 million posts per day, and likes happen far more often than posts.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Build an **inverted index** (term → posting list of post IDs) fed by an **asynchronous indexing pipeline** (posts → Kafka → indexers) so posts become searchable within about a minute.
+- **Shard by document** (post ID) and **tier by time**: a hot index for recent posts and colder indexes for older ones. Queries scatter-gather across shards and merge.
+- Sorting by **recency** is natural (posting lists ordered by time-sortable IDs). Sorting by **likes** is hard because counts change constantly: don't reindex on every like; index **bucketed popularity** and **rerank candidates with fresh counts** from a counter store.
+- **Cache** popular queries, and keep **privacy checks** at query time (filter by visibility).
+- The scale (hundreds of billions of posts) makes **storage cost and tiering** a first-class concern.
+</TLDR>
+
+Post search tests understanding of **inverted indexes at scale**, **write-heavy index updates** (likes), and **fan-out query execution**. It's often posed with the twist that "sort by likes" must be handled cleverly.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Users **create posts** (text) and **like** posts.
+2. Users **search** posts by one or more **keywords**.
+3. Results can be sorted by **recency** or by **like count**.
+4. New posts are **searchable within ~1 minute**.
+
+**Out of scope**
+- Fuzzy matching, typo correction, personalisation, images and video, complex privacy graphs (we'll cover public posts plus simple visibility filtering).
+
+## 2. Non-functional requirements
+
+- **Query latency:** about 500 ms at p99.
+- **Freshness:** new posts searchable within ~1 minute; like-based ordering can lag by minutes.
+- **Scale:** 500M posts/day, billions of likes per day, years of history.
+- **Availability:** search degrades gracefully (e.g. omit older tiers) rather than failing.
+- **Cost-efficiency:** an index of hundreds of billions of documents must not sit entirely on expensive hardware.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Post writes | 500M/day ÷ 86,400 | **~6k posts/s** |
+| Like writes | ~5B/day ÷ 86,400 | **~58k likes/s** |
+| Searches | ~1B users × 1 search/day ÷ 86,400 | **~12k searches/s** (peaks higher) |
+| Corpus | 500M/day × 365 × 5 years | **~900B posts** |
+| Index size | ~900B posts × ~100–200 B of index per post | **~100+ TB** of index (plus stored fields) |
+
+**Takeaways:** likes outnumber posts 10:1, so indexing likes directly is a non-starter; the corpus is enormous, so tiering is essential; query volume is moderate but each query fans out.
+
+## 4. Core entities and API
+
+- `Post` (id: time-sortable, author_id, text, visibility, created_at)
+- `LikeCount` (post_id, count): in a fast counter store
+- Index document: (post_id, terms, created_at, like_bucket, visibility)
+
+```http
+POST /v1/posts                 { text }                  → 201 { postId }
+POST /v1/posts/{id}/like                                 → 204
+GET  /v1/search?q=world+cup&sort=recent|likes&cursor=…  → 200 { results: [ { postId, snippet, likes, createdAt } ], nextCursor }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  APP[Clients] --> PS[Post service] --> PDB[(Posts DB)]
+  PS -- PostCreated --> K[[Kafka]]
+  APP --> LS[Like service] --> LC[(Like counters<br/>sharded KV)]
+  LS -- like events --> K2[[Kafka 'likes']]
+  K --> IDX[Indexers<br/>tokenise, build docs]
+  K2 --> LB[Like-bucket updater<br/>only on threshold crossings]
+  IDX --> HOT[(Hot index<br/>last ~7 days)]
+  LB --> HOT
+  HOT -- roll over --> WARM[(Warm / cold indexes<br/>older posts, cheaper storage)]
+  APP --> SS[Search service<br/>parse, cache, fan-out, merge, rerank] --> HOT
+  SS --> WARM
+  SS --> LC
+  SS --> QC[(Query cache)]
+```
+
+1. **Posts** are stored in the posts DB and emitted to Kafka; **indexers** tokenise the text and add documents to the **hot index**.
+2. **Likes** update a **counter store** immediately; a separate updater only touches the index when a post's like count crosses a **bucket threshold**.
+3. The **search service** parses the query, checks the cache, fans out to index shards (hot first, then older tiers as needed), merges candidates, **reranks** with fresh like counts if sorting by likes, filters by visibility, and paginates.
+
+## 6. Deep dives
+
+### Deep dive 1: The inverted index and sharding
+
+- **Inverted index:** each term maps to a **posting list** of post IDs. Multi-keyword AND queries **intersect** posting lists (start from the rarest term).
+- **Document-partitioned sharding** (each shard indexes a subset of posts, by post ID hash): writes go to one shard; queries **scatter to all shards** and merge top results. Standard in Elasticsearch and most engines.
+- **Term-partitioned sharding** (each shard owns some terms): a query touches only the shards for its terms, but multi-term intersections need cross-shard data, and popular terms create hot shards. Rarely used for general search.
+- Use **replicas** for query throughput and availability; keep shard counts reasonable to limit [tail latency](/learn/hld/sharding/).
+
+### Deep dive 2: Time-tiered indexes
+
+Most searches care about **recent** posts, and the corpus grows forever:
+- **Hot tier:** the last ~7 days, on fast machines with plenty of memory and many replicas.
+- **Warm / cold tiers:** older posts in larger, compacted indexes on cheaper storage (or searchable snapshots on object storage), with fewer replicas.
+- **Recency-sorted queries** search the hot tier first and only go older if they need more results (early termination).
+- Index-per-time-period (daily or weekly) makes rollover, compaction and retention simple. See [Elasticsearch](/learn/hld/elasticsearch/).
+
+### Deep dive 3: Freshness
+
+- The post write emits an event (outbox / CDC) → Kafka → indexers batch documents and refresh the index every few seconds. End-to-end lag is well under a minute.
+- **Read-your-writes:** an author searching for their own just-created post can be served by merging a small "recent posts by me" lookup, if needed.
+
+### Deep dive 4: Sorting by likes without reindexing on every like
+
+58k likes/s would mean 58k document updates per second, constantly rewriting segments. Instead:
+
+| Approach | How | Trade-off |
+|---|---|---|
+| **Bucketed popularity in the index** ✅ | Store `like_bucket` (e.g. 0, 10+, 100+, 1k+, 10k+, 100k+) and update it only when a post **crosses** a threshold; most posts never get past the first buckets | Index updates drop by orders of magnitude; ordering within a bucket is approximate |
+| **Rerank with fresh counts** ✅ | Retrieve the top N candidates (e.g. 500–1,000) by bucket, then fetch exact counts from the counter store and sort | Exact ordering for the results shown; extra lookups per query |
+| Periodic batch reindexing | Recompute popularity hourly | Simple, but stale |
+| Separate popularity index | Precompute "top posts for term X" lists | Great for very popular terms; expensive to maintain broadly |
+
+The common answer combines both: **coarse buckets in the index for candidate selection, exact counts for final ranking**.
+
+### Deep dive 5: Query execution and caching
+
+- Normalise queries (lowercase, tokenise, stem consistently with indexing).
+- **AND semantics** for multi-keyword queries: intersect posting lists from the rarest term; shards return their local top N; the coordinator merges.
+- **Cache** results for popular queries (news events, trending topics) for ~30–60 s in Redis or at the edge; the long tail goes to the index.
+- **Pagination:** cursor-based (last post ID for recency; last (bucket, count, ID) for likes).
+
+### Deep dive 6: Privacy and visibility
+
+- Index a `visibility` field and filter at query time (public, friends-only, deleted).
+- For friends-only posts, post-filter candidates by checking the viewer's relationship to each author (via a cached social graph lookup), and retrieve more candidates to compensate.
+- **Deletes** must take effect quickly: mark deleted in a fast store checked at query time, and remove from the index asynchronously.
+
+### Deep dive 7: Cost
+
+- Hundreds of TB of index is costly in RAM-heavy clusters. Tier aggressively, compress posting lists, keep stored fields minimal (fetch post text from the posts DB or cache for snippets), and drop very old content from search if the product allows.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Inverted index, an indexing pipeline from posts, a search service that queries the index |
+| Senior | Document-partitioned shards with scatter-gather; freshness via Kafka; the like-count problem with bucketing + reranking; caching |
+| Staff | Time tiering and early termination, cost modelling, privacy filtering strategies, term vs. document partitioning trade-offs, failure and degradation behaviour |
+
+## Common mistakes
+
+- Running `LIKE '%keyword%'` on the posts database.
+- Updating the search index on every like.
+- One giant index with no time tiering.
+- Ignoring deletes and visibility at query time.
+- Term-partitioned shards without addressing hot terms.
+
+<Quiz questions={[
+  { q: "Why not update the search index on every like?", options: ["Likes aren't important", "At ~58k likes/s, constant document updates would overwhelm indexing; bucket popularity and rerank with fresh counts instead", "Search engines can't store numbers", "Likes are private"], answer: 1, explanation: "Threshold-based bucket updates plus reranking cut index writes dramatically." },
+  { q: "What does document-partitioned sharding mean for queries?", options: ["Queries hit one shard", "Each query scatters to all shards, which return local top results to merge", "Queries hit only term shards", "No merging is needed"], answer: 1, explanation: "Each shard holds a subset of posts, so every shard must be asked." },
+  { q: "Why tier indexes by time?", options: ["For security", "Most searches want recent posts; older data can live on cheaper storage with fewer replicas", "To avoid sharding", "Elasticsearch requires it"], answer: 1, explanation: "Tiering aligns cost with access patterns and enables early termination." },
+  { q: "How should a multi-keyword AND query be executed?", options: ["Scan all posts", "Intersect the terms' posting lists, starting from the rarest term", "Union all posting lists", "Query each term on a different day"], answer: 1, explanation: "Starting from the shortest list minimises intersection work." },
+  { q: "A post is deleted. How do you keep it out of results immediately?", options: ["Wait for reindexing", "Check a fast deleted/visibility store at query time and remove it from the index asynchronously", "Restart the cluster", "Ask users to refresh"], answer: 1, explanation: "Query-time filtering covers the window before the index catches up." }
+]} />
+
+## Related
+
+- [Elasticsearch](/learn/hld/elasticsearch/) · [Database indexing](/learn/hld/database-indexing/) · [Sharding](/learn/hld/sharding/) · [Kafka](/learn/hld/kafka/) · [Scaling writes](/learn/hld/scaling-writes/)
