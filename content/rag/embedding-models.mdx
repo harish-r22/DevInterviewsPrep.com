@@ -1,0 +1,128 @@
+---
+title: Embedding Models
+description: Choosing and using text embedding models for RAG, covering how they're trained, what to evaluate (domain, language, length, dimensions, cost), benchmark caveats, query vs. document prefixes, normalisation and similarity metrics, dimension reduction with Matryoshka and vector quantization, fine-tuning embeddings with synthetic queries and hard negatives, multilingual retrieval, and migrating to a new model.
+track: rag
+type: concept
+difficulty: medium
+tags: [embeddings, retrieval, fine-tuning, matryoshka, multilingual, vectors]
+order: 40
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An embedding model maps text to a vector so that **semantically related texts are close**. It's trained **contrastively** on pairs (query and relevant passage) with negatives. See [embeddings](/learn/genai/embeddings/) for the fundamentals.
+- Choose by **your data**, not just leaderboards: retrieval quality on your domain and languages, **max input length**, **dimensions** (storage and speed), latency, cost, and hosting constraints.
+- Use models correctly: apply the expected **query and document prefixes or instructions**, **normalise** vectors for cosine similarity, and never mix vectors from different models.
+- Cut storage with **Matryoshka** truncation (use the first N dimensions) and **quantization** (int8 or binary vectors), and rescore with full vectors when needed.
+- **Fine-tune** the embedding model on domain pairs, generated synthetically by an LLM, with **hard negatives**, when off-the-shelf recall is weak. Changing models means **re-embedding everything**, so plan migrations.
+</TLDR>
+
+## 1. What an embedding model does
+
+```text
+"How do I reset my password?"         → [0.021, -0.113, 0.087, …]   (e.g. 1,024 numbers)
+"Steps to change your login password" → [0.019, -0.108, 0.091, …]   close: cosine ≈ 0.86
+"Quarterly revenue grew 12%"          → [-0.140, 0.052, -0.033, …]  far:   cosine ≈ 0.05
+```
+
+Retrieval embeds every chunk once (offline), embeds each query at request time, and finds the chunks whose vectors are nearest to the query's.
+
+**How they're trained (briefly).** Most are transformer encoders (or adapted LLMs) with a pooling step, trained with a **contrastive loss**: for each (query, relevant passage) pair, the passage should score higher than other passages in the batch, especially **hard negatives** (passages that look relevant but aren't). Training uses large weakly supervised datasets (titles and bodies, questions and answers) followed by curated relevance data.
+
+## 2. What to evaluate when choosing
+
+| Factor | Why it matters |
+|---|---|
+| **Retrieval quality on your data** | The only number that really counts; domain vocabulary (legal, medical, code) changes rankings a lot |
+| **Languages** | Multilingual and cross-lingual queries need models trained for them |
+| **Max input length** | Must cover your chunk size; longer limits allow bigger chunks |
+| **Dimensions** | 384–3,072. Storage and search cost grow linearly with dimension |
+| **Latency and throughput** | Query embedding is on the request path; indexing needs throughput |
+| **Cost** | Hosted APIs charge per token; self-hosted needs GPUs |
+| **Hosting and privacy** | Some data can't leave your infrastructure, which rules out external APIs |
+| **Stability** | Hosted models can be deprecated, forcing a re-embed |
+
+**Public leaderboards** (like MTEB, the Massive Text Embedding Benchmark) are useful for shortlisting, with caveats: aggregate scores mix many task types (classification, clustering, retrieval), some models are tuned toward the benchmark, and your domain may differ. Look at the **retrieval** subset, and test your top 2–3 candidates on **your own** query set (see [RAG evaluation](/learn/rag/rag-evaluation/)).
+
+**Sizing the indexing job:** 10M chunks × 500 tokens = **5 billion tokens** to embed. That's affordable with batching, but not free, and it has to be repeated whenever you change the model or chunking.
+
+## 3. Using models correctly
+
+- **Query vs. document prefixes.** Many models are **asymmetric**: they expect an instruction or prefix like "query: " for searches and "passage: " for documents, or a task instruction ("Represent this question for retrieving relevant documents"). Skipping it can cost several points of recall. Check the model card.
+- **Normalise vectors** (unit length) if using cosine similarity. Then cosine similarity equals the dot product, and many indexes are faster with dot product.
+- **Same model, same version** for queries and documents. Vectors from different models (or versions) live in different spaces and can't be compared.
+- **Truncation:** text beyond the max length is silently cut off. Make sure chunks fit, title and section path included.
+- **Batching** at indexing time for throughput; **caching** query embeddings for repeated queries.
+
+## 4. Reducing dimensions and storage
+
+Vectors get big: 10M chunks × 1,024 dimensions × 4 bytes (float32) = **41 GB**, before index overhead.
+
+| Technique | Saving | Quality impact |
+|---|---|---|
+| **float16** | 2× | Negligible |
+| **Matryoshka truncation** (keep first 256 of 1,024 dims) | 4× | Small, if the model was trained with Matryoshka loss |
+| **int8 scalar quantization** | 4× | Small |
+| **Binary quantization** (1 bit per dimension) | 32× | Larger; rescore candidates with full vectors to recover most of it |
+| **Product quantization** (in the index) | 10–60× | Moderate; tunable. See [vector search](/learn/rag/vector-search/) |
+
+A common pattern is **two-stage search**: search compact vectors (binary or truncated) to get the top few hundred candidates fast, then **rescore** them with full-precision vectors.
+
+**Matryoshka embeddings** are trained so the **first N dimensions** form a useful embedding by themselves, like nested dolls. You can choose a dimension per use case (64 for a fast first pass, 1,024 for precise ranking) from one model.
+
+## 5. Fine-tuning embedding models
+
+Off-the-shelf models may struggle with specialised vocabulary (internal product names, medical codes, legal terms) or with your query style. Fine-tuning often gives **large recall gains** on domain data.
+
+**Getting training pairs:**
+1. **Real data:** search logs with clicks, support tickets linked to the articles that resolved them, questions matched to FAQ answers.
+2. **Synthetic queries:** for each chunk, ask an LLM to write a few questions it answers. Filter out bad ones (for example, keep only questions where the source chunk ranks highly under a strong model).
+3. **Hard negatives:** for each query, retrieve the top results with the current model and take ones that **aren't** relevant, verified by an LLM judge or labels. Hard negatives teach fine distinctions. Random negatives teach little.
+
+**Training:** a contrastive loss (multiple negatives ranking loss, InfoNCE) for a few epochs on thousands to tens of thousands of pairs, starting from a strong base model.
+
+**Evaluate** on a held-out set of **real** queries, not synthetic ones from the same generator, and check you haven't lost general retrieval ability.
+
+**Alternatives** if you can't fine-tune: **hybrid search** to catch exact terms (see [hybrid search](/learn/rag/hybrid-search/)), a **reranker** (see [reranking](/learn/rag/reranking/)), or **query rewriting** to match document vocabulary.
+
+## 6. Multilingual and cross-lingual retrieval
+
+- **Multilingual models** map text in many languages into a **shared space**, so a Spanish query can retrieve an English document (cross-lingual retrieval).
+- Quality varies a lot by language. Test on the languages your users actually use.
+- **Keyword search** needs per-language analysers (stemming, tokenization for languages without spaces).
+- Alternatives: translate queries (or documents) into one pivot language, at the cost of latency or ingestion work.
+
+## 7. Migrating to a new model
+
+New, better embedding models appear regularly, and hosted models get deprecated. Since you can't compare old and new vectors:
+1. **Re-embed the whole corpus** with the new model into a **new index**, alongside the old one.
+2. **Evaluate** both on your eval set.
+3. **Shadow traffic** or A/B test the new index.
+4. **Switch** reads, then retire the old index.
+5. Store **model name and version** with every vector, so you always know what's where.
+
+Budget the re-embedding cost and time. For very large corpora, that can be days of compute.
+
+<Callout type="interview">
+Good signals in an interview: **"I'd shortlist models from the retrieval leaderboard, then pick by recall@k on our own queries. I'd use the model's query/passage prefixes, normalise vectors, consider Matryoshka or int8 to control storage, and if domain recall is weak, fine-tune with synthetic queries and hard negatives."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Choosing purely by overall leaderboard rank.
+- Forgetting query/document prefixes.
+- Comparing vectors from different models or versions.
+- Chunks longer than the model's max input, silently truncated.
+- Fine-tuning with random negatives only, and evaluating on synthetic queries.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why test embedding models on your own queries instead of relying on leaderboards?", options: ["Leaderboards are always wrong", "Domain vocabulary, languages and query styles change rankings; aggregate scores mix many tasks", "Your queries are shorter", "Leaderboards only measure speed"], answer: 1, explanation: "Shortlist with benchmarks; decide with your own recall@k." },
+  { q: "What happens if you forget a model's 'query:' and 'passage:' prefixes?", options: ["Nothing", "Retrieval quality often drops, because the model expects them to embed each role correctly", "The index crashes", "Vectors get longer"], answer: 1, explanation: "Asymmetric models encode queries and documents differently." },
+  { q: "What's a Matryoshka embedding?", options: ["An embedding for Russian text", "An embedding whose first N dimensions are useful on their own, allowing truncation to trade accuracy for cost", "A binary vector", "A multi-model ensemble"], answer: 1, explanation: "Nested training makes prefixes of the vector meaningful." },
+  { q: "What makes hard negatives valuable for fine-tuning embeddings?", options: ["They're cheap", "They look relevant but aren't, teaching the model fine distinctions that random negatives don't", "They increase dimensions", "They replace positives"], answer: 1, explanation: "Difficult contrasts drive the most useful learning." },
+  { q: "What must you do when switching to a new embedding model?", options: ["Nothing; vectors are compatible", "Re-embed the whole corpus into a new index, evaluate, then switch traffic", "Only embed new documents", "Average old and new vectors"], answer: 1, explanation: "Different models produce incomparable vector spaces." }
+]} />
+
+## Related
+
+- [Embeddings & positional encoding](/learn/genai/embeddings/) · [Vector search](/learn/rag/vector-search/) · [Hybrid search](/learn/rag/hybrid-search/) · [Reranking](/learn/rag/reranking/) · [Chunking](/learn/rag/chunking/) · [RAG evaluation](/learn/rag/rag-evaluation/)

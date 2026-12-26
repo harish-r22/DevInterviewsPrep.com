@@ -1,0 +1,143 @@
+---
+title: Hybrid Search (BM25 + Dense)
+description: Why RAG should combine keyword and semantic search, covering what dense retrieval misses, how BM25 works (term frequency saturation, length normalisation, IDF), learned sparse retrieval like SPLADE, fusion with reciprocal rank fusion and weighted scores, tuning the balance, query-dependent weighting, and implementation patterns.
+track: rag
+type: concept
+difficulty: medium
+tags: [hybrid-search, bm25, keyword-search, rrf, splade, retrieval]
+order: 60
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Dense (vector) search** matches **meaning** ("reset password" ≈ "change login credentials") but often misses **exact terms**: product codes, error messages, names, acronyms, version numbers, rare words.
+- **Keyword search (BM25)** matches **exact terms** reliably and explains itself, but misses synonyms and paraphrases.
+- **Hybrid search** runs both and **fuses** the results. It consistently beats either alone, and is the default recommendation for production RAG.
+- **Reciprocal rank fusion (RRF)**, score = Σ 1/(k + rank) with k ≈ 60, merges ranked lists without needing comparable scores. **Weighted score fusion** needs normalisation but allows tuning.
+- **Learned sparse** models (SPLADE-style) add expansion terms to keyword search, a middle ground. Follow hybrid retrieval with a **reranker** for the final order.
+</TLDR>
+
+## 1. What dense retrieval misses
+
+Embedding similarity is about overall meaning. Specific strings can get lost:
+
+| Query | Problem for dense search |
+|---|---|
+| "Error ERR_CONN_RESET in v4.2.1" | The exact error code and version matter; semantically similar error discussions rank first |
+| "SKU 88-1042-B warranty" | Part numbers are nearly meaningless to an embedding model |
+| "What did Priya Raman say about the Q3 launch?" | Rare names may be poorly represented |
+| "HIPAA BAA requirements" | Acronyms and domain jargon |
+| "pgvector ivfflat lists parameter" | Specific technical identifiers |
+
+Meanwhile, keyword search fails on:
+- "How do I change my login credentials?" when the doc says "reset your password".
+- Typos, synonyms, other languages, and conceptual questions.
+
+They fail in **complementary** ways, which is why combining them works.
+
+## 2. How BM25 works
+
+BM25 scores a document for a query by summing, over the query's terms:
+
+```text
+score(D, Q) = Σ over terms t in Q of   IDF(t) × ( tf(t, D) × (k1 + 1) ) / ( tf(t, D) + k1 × (1 − b + b × |D| / avgdl) )
+```
+
+Three ideas:
+- **IDF (inverse document frequency):** rare terms count more. "ERR_CONN_RESET" appearing in 3 documents is far more informative than "the".
+- **Term frequency with saturation (k1 ≈ 1.2–2):** more occurrences help, but with diminishing returns. The 10th mention adds little.
+- **Length normalisation (b ≈ 0.75):** long documents naturally contain more terms, so their scores are dampened relative to the average document length.
+
+BM25 runs on an **inverted index** (term → documents), so it's fast at scale and needs no GPU or model. Text analysis matters: **tokenization**, lower-casing, **stemming** (run/running), and handling of codes and punctuation. Configure analysers so identifiers like `ERR_CONN_RESET` or `88-1042-B` aren't mangled into useless pieces. See [Elasticsearch](/learn/hld/elasticsearch/).
+
+## 3. Learned sparse retrieval
+
+Models such as **SPLADE** produce **sparse vectors over the vocabulary**: weights for the terms in the text **plus related terms** the model adds (expansion). "reset password" might also activate "credentials", "login" and "account".
+- Searchable with an inverted index, like BM25, so it's fast and interpretable.
+- Captures some semantics while keeping exact-term strength.
+- Needs a model at indexing and query time, and works best in the domain and language it was trained for.
+
+It's a good option alongside, or instead of, BM25 in a hybrid setup.
+
+## 4. Fusing the results
+
+Run dense and keyword retrieval **in parallel** (each returning, say, the top 50), then merge them.
+
+### Reciprocal rank fusion (RRF)
+
+```text
+RRF_score(d) = Σ over result lists L of   1 / (k + rank_L(d))        k ≈ 60
+```
+
+Worked example with k = 60:
+
+| Document | Dense rank | BM25 rank | RRF score |
+|---|---|---|---|
+| A | 1 | 8 | 1/61 + 1/68 = 0.0311 |
+| B | 3 | 1 | 1/63 + 1/61 = **0.0323** |
+| C | 2 | not in top 50 | 1/62 = 0.0161 |
+| D | not in top 50 | 2 | 1/62 = 0.0161 |
+
+B ranks first: it's near the top of **both** lists. Documents found by only one method still appear, lower down.
+
+Why RRF is popular:
+- **Uses only ranks**, so there's no need to make BM25 scores and cosine similarities comparable (they're on completely different scales).
+- Robust, parameter-light, and hard to get badly wrong.
+- Easy to extend to more retrievers (several query variants, or several indexes).
+
+### Weighted score fusion
+
+```text
+score(d) = α × norm(dense_score) + (1 − α) × norm(bm25_score)
+```
+
+- Requires **normalising** scores (min-max per query, or z-scores), since raw scales differ.
+- α lets you tune the balance on your eval set. For example, α = 0.7 favours semantic matching.
+- More sensitive to score distributions per query, but can outperform RRF when well tuned.
+
+## 5. Tuning the balance
+
+- **Evaluate** recall@k for dense only, BM25 only, and hybrid on your query set. Hybrid usually wins, but by how much depends on the corpus: technical documentation and support tickets (full of codes) benefit hugely; conversational content less so.
+- **Query-dependent weighting:** queries containing codes, quotes or IDs lean toward keyword search; natural-language questions lean dense. A simple classifier or heuristics (does the query contain a pattern like a SKU or error code?) can set α per query.
+- **Candidate depth:** retrieve enough from each (50–100) so the fusion and reranker have good candidates.
+- **Field boosts** in BM25: matches in titles and headings can be weighted higher than body text.
+
+## 6. Implementation patterns
+
+- **One engine with both:** Elasticsearch/OpenSearch (BM25 plus kNN vectors, with built-in RRF in recent versions), vector databases with sparse/hybrid support, or Postgres with full-text search plus pgvector. Simplest to operate, with one place for filters and permissions.
+- **Two engines:** a keyword search engine plus a vector database, fused in your application. More flexible, but filters and permissions must be enforced consistently in both.
+- **Apply the same filters to both retrievers** (tenant, permissions, date). A permission bug in one path leaks documents. See [access control](/learn/rag/access-control/).
+- After fusion, **rerank** the merged top ~50 with a cross-encoder. See [reranking](/learn/rag/reranking/).
+
+```mermaid
+flowchart LR
+  Q[Query + filters] --> D[Dense search<br/>top 50]
+  Q --> K[BM25 search<br/>top 50]
+  D --> F[Fusion<br/>RRF]
+  K --> F
+  F --> R[Reranker<br/>top 50 to top 8]
+  R --> LLM[LLM context]
+```
+
+<Callout type="interview">
+Say why, not just what: **"Dense retrieval is great at paraphrase but weak on exact identifiers; BM25 is the opposite. I'd run both with the same filters, fuse with RRF because it only needs ranks, then rerank the merged candidates."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Vector-only search on corpora full of codes, names and identifiers.
+- Adding raw BM25 scores to cosine similarities without normalising.
+- Text analysers that split identifiers into useless fragments.
+- Applying permission filters in one retriever but not the other.
+- Retrieving too few candidates from each method before fusion.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which query is most likely to need keyword search?", options: ["How can I feel more productive?", "What does error code ERR_CONN_RESET mean in v4.2.1?", "Explain the benefits of exercise", "Summarise our mission"], answer: 1, explanation: "Exact identifiers are BM25's strength and dense retrieval's weakness." },
+  { q: "In BM25, what does IDF do?", options: ["Penalises long queries", "Gives rare terms more weight than common ones", "Counts documents", "Normalises vectors"], answer: 1, explanation: "Rare terms are more informative." },
+  { q: "Why is reciprocal rank fusion convenient?", options: ["It needs a GPU", "It combines lists using only ranks, so incompatible score scales don't matter", "It's always the most accurate", "It removes the need for retrieval"], answer: 1, explanation: "BM25 and cosine scores aren't comparable; ranks are." },
+  { q: "With RRF and k = 60, a document ranked 1st by BM25 and 3rd by dense scores about what?", options: ["0.016", "0.032", "0.5", "1.0"], answer: 1, explanation: "1/61 + 1/63 ≈ 0.0323." }
+]} />
+
+## Related
+
+- [Vector search](/learn/rag/vector-search/) · [Reranking](/learn/rag/reranking/) · [Embedding models](/learn/rag/embedding-models/) · [Query transformation](/learn/rag/query-transformation/) · [Elasticsearch](/learn/hld/elasticsearch/)

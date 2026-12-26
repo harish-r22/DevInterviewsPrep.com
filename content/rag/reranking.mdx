@@ -1,0 +1,129 @@
+---
+title: Reranking
+description: How reranking improves RAG precision, covering bi-encoders vs. cross-encoders, the retrieve-then-rerank pattern, candidate counts and latency, LLM-based rerankers (pointwise, pairwise, listwise), late-interaction models like ColBERT, score thresholds and adaptive top-k, diversity with MMR, combining relevance with recency and authority, and evaluating rerankers.
+track: rag
+type: concept
+difficulty: medium
+tags: [reranking, cross-encoder, colbert, retrieval, precision, mmr]
+order: 70
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- First-stage retrieval (vector and keyword search) is built for **recall at speed**: it finds candidates quickly but orders them roughly. A **reranker** re-scores the top candidates with a more accurate model, so the **best few** go to the LLM.
+- **Cross-encoders** read the query and passage **together** in one transformer pass, capturing fine-grained interactions. They're much more accurate than comparing separately computed embeddings, but too slow to run over the whole corpus.
+- Pattern: **retrieve ~50–100 → rerank → keep ~5–10**. Reranking is often the **largest single precision gain** in a RAG pipeline, for ~50–200 ms of latency.
+- **LLM rerankers** (asking an LLM to judge or order passages) are flexible and strong, but slower and costlier. **Late interaction** (ColBERT) sits between bi- and cross-encoders.
+- Use **score thresholds** to drop irrelevant passages (and to trigger "I don't know"), **MMR** for diversity, and blend in **recency or authority** where they matter.
+</TLDR>
+
+## 1. Why rerank?
+
+First-stage retrievers compress each passage into a single vector (or a bag of terms) **before** seeing the query. That's what makes them fast, but it limits accuracy: the passage representation can't adapt to what the query is asking.
+
+Typical symptoms without reranking:
+- The right passage is retrieved, but at rank 14, so it falls outside the top 5 sent to the LLM.
+- The top results are **topically similar** but don't answer the question.
+- Several near-duplicates crowd the top slots.
+
+## 2. Bi-encoders vs. cross-encoders
+
+| | Bi-encoder (embedding model) | Cross-encoder (reranker) |
+|---|---|---|
+| Input | Query and passage encoded **separately** | Query and passage **concatenated**, encoded together |
+| Output | Two vectors; similarity = dot product | One relevance score |
+| Interaction | None until the final dot product | Full attention between every query and passage token |
+| Precompute | Passage vectors computed once, offline | Nothing can be precomputed; runs per (query, passage) pair |
+| Speed | Millions of passages in milliseconds (with ANN) | ~Tens to hundreds of pairs per request |
+| Accuracy | Good | **Much better** at fine relevance judgments |
+
+The cross-encoder can notice that a passage discusses "password reset for **admins**" when the query is about **regular users**, or that it mentions the right product but the wrong version: the kind of distinction single vectors blur.
+
+## 3. Retrieve-then-rerank
+
+```mermaid
+flowchart LR
+  Q[Query] --> R1[Hybrid retrieval<br/>fast, high recall<br/>top 100]
+  R1 --> R2[Cross-encoder reranker<br/>slow, high precision]
+  R2 --> T[Top 5–10 passages]
+  T --> LLM[LLM]
+```
+
+**Choosing the numbers:**
+- **Candidates to rerank:** enough that the right passage is usually among them (check **recall@50** or **recall@100** of the first stage), but each extra pair costs latency. 30–100 is typical.
+- **Passages kept:** enough to cover the answer, few enough to keep the prompt focused and cheap. 3–10 is typical. Measure answer quality at a few values.
+
+**Latency:** cross-encoders score pairs in batches on a GPU (or via a hosted rerank API). 50 pairs of ~300 tokens typically take tens to a couple of hundred milliseconds. Small reranker models are faster with modest quality loss.
+
+## 4. LLM-based rerankers
+
+Use a general LLM to judge relevance:
+- **Pointwise:** "Rate how relevant this passage is to the question, from 0 to 3." One call per passage (parallelisable), or batched in one prompt.
+- **Pairwise:** "Which of these two passages better answers the question?" Accurate, but many comparisons.
+- **Listwise:** give the LLM the query and 10–20 passages, and ask it to return them in order of relevance. Strong, but sensitive to position and limited by context. Use sliding windows for longer lists.
+
+**Pros:** flexible (it can follow instructions like "prefer official policy documents", or reason about multi-part questions), strong out of the box, no training needed.
+**Cons:** slower and more expensive than a dedicated cross-encoder, and outputs need careful parsing. It's a good fit when quality matters more than latency, or for offline evaluation and generating training labels for a cheaper reranker.
+
+## 5. Late interaction: ColBERT
+
+**ColBERT**-style models keep **one vector per token** for passages (precomputed) and queries. Relevance is computed by matching each query token to its most similar passage token and summing ("MaxSim").
+- More accurate than single-vector bi-encoders, because token-level matching survives.
+- Faster than cross-encoders, because passage token vectors are precomputed.
+- Costs much more storage (a vector per token), mitigated by compression.
+
+It can serve as a first-stage retriever or a reranker, and is a good middle ground for large corpora.
+
+## 6. Using reranker scores
+
+**Thresholds.** Reranker scores are more meaningful than raw vector similarities. Use them to:
+- **Drop** passages below a relevance threshold instead of always sending the top k. That keeps irrelevant text out of the prompt.
+- **Detect "no good answer"**: if even the best passage scores low, have the system say it couldn't find relevant information, or try a fallback (query rewrite, different index). That reduces [hallucination](/learn/genai/hallucinations/).
+- Calibrate thresholds on your eval set: scores aren't probabilities, and they vary by model.
+
+**Adaptive top-k:** send more passages for broad questions and fewer for specific ones, based on the score distribution (for example, keep passages within some margin of the top score).
+
+## 7. Diversity, recency and authority
+
+Relevance alone isn't always the right objective.
+- **Diversity (MMR, maximal marginal relevance):** pick passages one at a time, scoring each by `λ × relevance − (1 − λ) × max similarity to passages already picked`. That avoids five near-identical chunks and covers more aspects of the question.
+- **Recency:** for news, tickets or changing policies, blend in a freshness boost, or filter to recent documents. Make sure the newest **version** of a document wins.
+- **Authority:** prefer official documentation over forum posts, or reviewed articles over drafts, using a source-quality weight.
+- **Deduplicate by document:** cap chunks per source document if one long document dominates the results.
+
+Combine these as a final scoring step after the reranker, with weights tuned on your evaluation set.
+
+## 8. Fine-tuning rerankers
+
+Off-the-shelf rerankers are strong in general domains. For specialised content:
+- Collect (query, passage, relevance) labels from search logs, user feedback, or **LLM judges**.
+- Fine-tune a cross-encoder on them. Domain rerankers often give large precision gains.
+- **Distil** an expensive LLM reranker into a fast cross-encoder: label many pairs with the LLM, then train the small model on those labels.
+
+## 9. Evaluating a reranker
+
+- Measure **precision@k**, **MRR** and **nDCG@k** of the final list, compared with the first-stage order, on labelled queries. See [RAG evaluation](/learn/rag/rag-evaluation/).
+- Check **end-to-end answer quality**: better ranking should mean better, more faithful answers.
+- Track **latency** at p50 and p95 under realistic candidate counts.
+
+<Callout type="interview">
+The classic framing: **"Bi-encoders give recall cheaply because passage vectors are precomputed; cross-encoders give precision because they read query and passage together. So retrieve broadly with hybrid search, rerank the top 50 with a cross-encoder, and send the best five or so to the LLM, using reranker scores to drop irrelevant passages."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- No reranker, with 20 loosely ordered chunks stuffed into the prompt instead.
+- Reranking too few candidates (the right passage isn't among them), or too many (latency).
+- Always sending a fixed top-k, even when nothing relevant was found.
+- Ignoring duplicates and stale versions in the final list.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why are cross-encoders more accurate than bi-encoders?", options: ["They're bigger", "They process query and passage together, so attention captures fine-grained interactions", "They use BM25", "They precompute everything"], answer: 1, explanation: "Joint encoding lets the model compare specific details." },
+  { q: "Why not use a cross-encoder for first-stage retrieval over millions of passages?", options: ["It's inaccurate", "It must run once per query–passage pair, so scoring a whole corpus per query is far too slow", "It can't handle text", "It needs labels"], answer: 1, explanation: "Nothing can be precomputed for cross-encoders." },
+  { q: "What's a useful way to use reranker scores beyond ordering?", options: ["Ignore them", "Drop passages below a threshold, and trigger 'not found' when even the best score is low", "Increase temperature", "Delete documents"], answer: 1, explanation: "Calibrated thresholds keep irrelevant context out and reduce hallucinations." },
+  { q: "What does MMR optimise?", options: ["Speed only", "A balance of relevance and diversity, avoiding near-duplicate passages", "Recency only", "Token count"], answer: 1, explanation: "It penalises similarity to already selected passages." }
+]} />
+
+## Related
+
+- [Hybrid search](/learn/rag/hybrid-search/) · [Embedding models](/learn/rag/embedding-models/) · [Grounded generation](/learn/rag/grounded-generation/) · [RAG evaluation](/learn/rag/rag-evaluation/) · [Vector search](/learn/rag/vector-search/)
