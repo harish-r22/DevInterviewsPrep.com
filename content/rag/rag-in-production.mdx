@@ -1,0 +1,163 @@
+---
+title: RAG in Production
+description: Running RAG at scale, covering ingestion architecture with connectors, queues and incremental sync, change detection and deletes, re-indexing and blue-green index migrations, scaling the index, latency budgets and caching layers, cost control, multi-tenancy, observability and monitoring, reliability and fallbacks, security and compliance, and a launch checklist.
+track: rag
+type: concept
+difficulty: hard
+tags: [production, ingestion, caching, observability, scaling, cost, reliability]
+order: 140
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Production RAG is mostly a **data pipeline**: connectors, queues and workers that keep the index **fresh**, handle **updates and deletes**, and sync **permissions**, with retries and idempotency.
+- Use **content hashes** to re-embed only what changed. Run big changes (new embedding model, new chunking) as **blue-green re-indexes**: build a new index alongside, evaluate, switch, retire.
+- Hit a **latency budget** with parallel retrieval, small fast models for rewriting, tuned reranker candidate counts, streaming, and **caches** (query embeddings, retrieval results, answers for repeated public questions, and provider **prompt caching**).
+- **Cost** is dominated by LLM tokens: fewer, better chunks, smaller models for easy steps, routing, and caching. Embedding and storage are usually secondary but grow with re-indexes.
+- **Observe** everything (traces, retrieval health, quality judges on samples, feedback), plan **fallbacks** for each dependency, and meet **security and compliance** needs: permissions, deletion, data residency, audit logs.
+</TLDR>
+
+## 1. Ingestion architecture
+
+```mermaid
+flowchart LR
+  SRC[Source systems<br/>wikis, drives, tickets, DBs] --> CON[Connectors<br/>scheduled sync + webhooks]
+  CON --> Q[[Ingestion queue]]
+  Q --> W[Workers<br/>parse, chunk, enrich]
+  W --> EQ[[Embedding queue<br/>batched]]
+  EQ --> EMB[Embedding service]
+  EMB --> IDX[(Vector + keyword index)]
+  W --> DS[(Document + chunk store<br/>raw files kept)]
+  CON --> ACL[Permission sync] --> IDX
+  W --> DLQ[[Dead-letter queue<br/>failed documents]]
+```
+
+- **Connectors** per source: a full initial crawl, then **incremental** syncs using change feeds, modified timestamps, or webhooks. Respect source API rate limits.
+- **Queues decouple stages**, so a slow embedding service doesn't block parsing, and spikes (a 50,000-document initial import) are absorbed. See [Kafka](/learn/hld/kafka/).
+- **Idempotent workers:** processing the same document twice gives the same result (chunk IDs derived from document ID and position, upserts not inserts).
+- **Retries with backoff**, then a **dead-letter queue** for documents that keep failing (corrupt files, parser crashes), with alerting and a way to reprocess.
+- **Keep raw files** and parsed output, so you can re-parse or re-chunk without re-crawling sources.
+
+## 2. Freshness, changes and deletes
+
+- **Change detection:** hash each document's content. If unchanged, skip it. If changed, re-parse and re-chunk, and **diff chunk hashes**, re-embedding only changed chunks.
+- **Deletes:** when a document is deleted or access is revoked at the source, remove its chunks **promptly**. Stale content and stale permissions are both correctness and security bugs. See [access control](/learn/rag/access-control/).
+- **Freshness targets:** define them per source, such as "wiki edits searchable within 5 minutes; nightly for the archive". Measure the lag from source change to searchable.
+- **Periodic reconciliation:** a full comparison of source and index catches missed events.
+
+## 3. Re-indexing and migrations
+
+Some changes require re-processing everything: a new embedding model, new chunking, a new parser, or new enrichment.
+- **Blue-green indexes:** build the new index **alongside** the live one, populate it fully, run the **evaluation suite** against it, optionally **shadow** live traffic to compare, then switch reads with an alias, and keep the old index briefly for rollback.
+- **Cost and time:** 10M chunks × 500 tokens = 5B tokens to re-embed. Plan GPU or API capacity, and run in the background with throttling.
+- **Incremental updates during migration:** write new changes to **both** indexes until the switch.
+- **Record versions** (parser, chunker, embedding model) on every chunk, so you always know how it was produced.
+
+## 4. Scaling the index
+
+- **Vector memory:** N × dimensions × bytes, plus index overhead. Use int8, PQ or Matryoshka truncation to cut memory, and shard when one node isn't enough. See [vector search](/learn/rag/vector-search/).
+- **Query throughput:** add **replicas**. Sharding increases capacity but adds fan-out to every query.
+- **Tenancy:** per-tenant indexes or namespaces for isolation, and shared indexes with mandatory filters for many small tenants.
+- **Hot spots:** a large tenant or a popular corpus may need dedicated resources.
+
+## 5. Latency
+
+Typical budget for an interactive answer (see [RAG architecture](/learn/rag/rag-architecture/)): retrieval and reranking in **~100–300 ms**, time to first token in **~1 s**, then streaming.
+
+Techniques:
+- **Parallelise** dense and keyword search, and multi-query variants.
+- **Small, fast models** for query rewriting, routing and filter extraction, combined into **one** call.
+- **Skip steps** when not needed: no rewriting for standalone queries, no retrieval for chit-chat.
+- **Tune reranking:** fewer candidates or a smaller reranker if latency-bound.
+- **Stream** the answer, and show sources early.
+- **Co-locate** services (index, reranker, LLM endpoint) in the same region.
+
+## 6. Caching layers
+
+| Cache | Key | Benefit | Caution |
+|---|---|---|---|
+| **Query embedding** | Normalised query text + model version | Saves embedding calls for repeated queries | Invalidate on model change |
+| **Retrieval results** | Query + filters + **permission set** + index version | Skips search and rerank | Must include permissions; invalidate on index updates |
+| **Full answers** | Query + permission set + index version | Big savings for repeated FAQs | Only for stable, non-personalised content; risk of stale answers |
+| **Semantic cache** | Embedding similarity to previous queries | Catches paraphrases | False hits on similar-but-different questions; use high thresholds |
+| **Prompt / prefix caching** (provider-side) | Identical prompt prefix | Cheaper, faster input processing | Put stable instructions first, variable context last |
+
+**Permissions in cache keys** are non-negotiable: never serve a cached result computed for one user to another with different access.
+
+## 7. Cost control
+
+Cost per answer ≈ (query processing calls) + (embedding) + (search) + (rerank) + **(LLM input tokens × price) + (output tokens × price)**. The LLM part usually dominates.
+- **Send fewer, better chunks:** reranking and thresholds cut input tokens **and** improve quality.
+- **Route by difficulty:** a small model for simple questions, a large one for hard ones, and a reasoning model only where needed.
+- **Cap output length** with instructions and max tokens.
+- **Cache** (above), and use provider **prompt caching** for stable prefixes.
+- **Batch** offline work (ingestion, enrichment, evaluation) using cheaper batch APIs where available.
+- **Monitor cost per query** and per tenant, and alert on spikes (runaway agent loops, abusive usage).
+
+## 8. Observability
+
+- **Traces** for every request: query, rewrite, filters, retrieved IDs and scores, context, answer, citations, latency per stage, token counts. See [debugging RAG](/learn/rag/debugging-rag/).
+- **Retrieval health metrics:** the rate of empty results, the distribution of top reranker scores (low scores signal coverage gaps), and the share of answers that abstain.
+- **Quality monitoring:** daily LLM-judge scoring of a traffic sample for faithfulness and relevance. Track trends, and alert on drops.
+- **Feedback:** thumbs up/down, rephrasing rate, citation clicks, escalations.
+- **Ingestion metrics:** sync lag per source, failure rates, dead-letter queue size, index size.
+- **Content gap reports:** frequent questions with low retrieval scores tell content teams what documentation is missing.
+
+## 9. Reliability and fallbacks
+
+| Dependency fails | Fallback |
+|---|---|
+| Reranker | Use fused retrieval order (slightly worse quality) |
+| Query rewriter | Use the raw query, plus conversation-aware heuristics |
+| Vector index | Keyword-only search, or a clear "search unavailable" message |
+| Primary LLM provider | Secondary model or provider, with tested prompts |
+| ACL service | **Fail closed**: no restricted results |
+| Ingestion pipeline | Serve the existing index; alert on growing freshness lag |
+
+Set **timeouts** per stage, use **circuit breakers**, and make sure degraded modes are **tested**, not theoretical.
+
+## 10. Security and compliance
+
+- **Permissions** enforced at retrieval, with prompt revocation and deletion (see [access control](/learn/rag/access-control/)).
+- **Prompt injection** in indexed content: documents from untrusted sources (public web pages, inbound emails) can contain instructions. Mark source trust levels, and limit tools available when such content is in context. See [LLM security](/learn/genai/llm-security/).
+- **Data residency:** keep indexes, logs and LLM processing in required regions, and choose providers and settings accordingly.
+- **PII:** detect and redact where needed, during ingestion or in logs.
+- **Audit logs** of who asked what and which documents were used.
+- **Retention:** expire logs and cached answers by policy.
+
+## 11. Launch checklist
+
+- [ ] Evaluation suite with retrieval and generation metrics, including unanswerable and permission-sensitive cases
+- [ ] Hybrid retrieval + reranking + grounded, cited prompting
+- [ ] Permission filters in every retriever, with leak tests
+- [ ] Incremental sync, deletes and permission updates, with freshness targets
+- [ ] Tracing and dashboards for latency, cost, retrieval health and feedback
+- [ ] Caches with permission-aware keys
+- [ ] Timeouts, fallbacks and fail-closed behaviour
+- [ ] Blue-green re-index process documented and tested
+- [ ] Feedback loop from production failures into the test set
+
+<Callout type="interview">
+For a "design an enterprise RAG system" question, interviewers look for the **operational** layer: "Ingestion is queue-based with incremental sync, content-hash diffs and prompt deletes; re-indexes are blue-green with evaluation gates; caches include permissions in their keys; every stage is traced; and each dependency has a fallback, with access control failing closed."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- A one-off ingestion script with no incremental updates or deletes.
+- Re-embedding the whole corpus on every sync.
+- Switching embedding models in place, mixing incompatible vectors.
+- Caches that ignore permissions.
+- No monitoring of retrieval quality, only uptime.
+- Untested fallbacks.
+</Callout>
+
+<Quiz questions={[
+  { q: "How do you avoid re-embedding unchanged content on each sync?", options: ["Re-embed everything nightly", "Compare content hashes of documents and chunks, re-processing only what changed", "Skip updates", "Use a bigger index"], answer: 1, explanation: "Hash diffs make incremental indexing cheap." },
+  { q: "What's a blue-green re-index?", options: ["Colour-coding documents", "Building a new index alongside the live one, evaluating it, switching traffic, and keeping the old one for rollback", "Deleting the index and rebuilding in place", "Indexing only half the documents"], answer: 1, explanation: "It allows safe migrations of models or chunking." },
+  { q: "What must a retrieval or answer cache key include in a multi-user system?", options: ["Only the query text", "The user's permission set (and index version), so results aren't shared across different access levels", "The time of day", "The model temperature"], answer: 1, explanation: "Otherwise cached results can leak restricted content." },
+  { q: "What usually dominates the cost of a RAG answer?", options: ["Vector search", "LLM input and output tokens", "Query embedding", "Storage"], answer: 1, explanation: "Generation costs dwarf retrieval for most systems." },
+  { q: "If the ACL service is down, what should retrieval do?", options: ["Return everything", "Fail closed: return no restricted results", "Guess permissions", "Use yesterday's cache for everyone"], answer: 1, explanation: "Unavailability must never widen access." }
+]} />
+
+## Related
+
+- [RAG architecture](/learn/rag/rag-architecture/) · [Access control](/learn/rag/access-control/) · [Debugging RAG](/learn/rag/debugging-rag/) · [Vector search](/learn/rag/vector-search/) · [Caching](/learn/hld/caching/) · [Change data capture](/learn/hld/change-data-capture/)

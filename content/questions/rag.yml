@@ -53,3 +53,178 @@
     - Keep permissions in sync with the source system (event-driven updates, plus periodic reconciliation), and fail closed when in doubt.
 
     Telling the model "don't reveal restricted documents" is not a control: once text is in the context, assume it can leak.
+
+- id: what-is-rag
+  q: What is RAG, and what problems does it solve?
+  difficulty: easy
+  tags: [rag, fundamentals]
+  answer: |
+    Retrieval-augmented generation retrieves relevant passages from an external index at query time and puts them in the model's context, so the answer is grounded in sources.
+
+    It addresses:
+    - **Stale knowledge** (training cutoff).
+    - **Missing private knowledge** (internal docs).
+    - **Hallucination** on rare facts.
+    - **No citations.**
+    - **Per-user access control.**
+
+    Updating knowledge means re-indexing, not retraining. The hard part is making retrieval reliable.
+
+- id: rag-pipeline
+  q: Walk through the components of a production RAG system.
+  difficulty: medium
+  tags: [rag, architecture]
+  answer: |
+    **Indexing pipeline:** connectors (full + incremental sync), parsing (layout, tables, OCR), cleaning and dedup, chunking, metadata and permission enrichment, embedding, and storage in vector and keyword indexes.
+
+    **Query pipeline:** query understanding (conversational rewrite, filter extraction, routing), hybrid retrieval with a mandatory permission filter, fusion (RRF), cross-encoder reranking, context assembly (expand, dedup, order, budget), grounded generation with citations, then post-processing (citation verification, safety).
+
+    Around it: tracing, evaluation, caching and fallbacks.
+
+- id: dense-vs-sparse
+  q: Why combine dense retrieval with BM25?
+  difficulty: medium
+  tags: [hybrid-search, bm25]
+  answer: |
+    They fail in complementary ways:
+    - **Dense embeddings** capture meaning and paraphrase, but miss exact identifiers: error codes, SKUs, names, acronyms.
+    - **BM25** matches exact terms (with IDF weighting rare terms highly), but misses synonyms.
+
+    Run both with the same filters, fuse with reciprocal rank fusion (which uses only ranks, so incompatible score scales don't matter), then rerank. Hybrid consistently beats either alone, especially on technical content.
+  followups:
+    - How does reciprocal rank fusion work?
+
+- id: rrf
+  q: How does reciprocal rank fusion work?
+  difficulty: easy
+  tags: [hybrid-search, fusion]
+  answer: |
+    Each document's fused score is the sum over result lists of 1 / (k + rank), usually with k ≈ 60. A document ranked 1st in one list and 3rd in another scores 1/61 + 1/63 ≈ 0.032, beating one ranked 2nd in only one list (1/62 ≈ 0.016).
+
+    It only needs ranks, so you don't have to normalise BM25 scores against cosine similarities, and it's robust with little tuning.
+
+- id: cross-encoder-reranking
+  q: What does a reranker add, and why not use it for first-stage retrieval?
+  difficulty: medium
+  tags: [reranking]
+  answer: |
+    A cross-encoder reads the query and a passage **together**, so attention can compare specific details. It's far more precise than comparing separately computed embeddings.
+
+    It can't be precomputed, though: it must run once per (query, passage) pair, so scoring millions of passages per query is impossible. Hence: retrieve ~50–100 candidates quickly with hybrid search, rerank them, and keep the top 5–10.
+
+    Reranker scores are also useful thresholds for dropping irrelevant passages and triggering "not found".
+
+- id: hnsw
+  q: How does HNSW work, and what are its trade-offs?
+  difficulty: hard
+  tags: [vector-search, ann]
+  answer: |
+    HNSW builds a multi-layer proximity graph: every vector links to approximate nearest neighbours (up to M links), and higher layers hold fewer nodes with long-range links. Search starts at the top, greedily descends, then does a best-first search at the bottom layer with a candidate list of size ef_search.
+
+    **Pros:** excellent recall and latency, incremental inserts, no training step.
+
+    **Cons:** memory-hungry (vectors plus graph in RAM), slow builds, awkward deletes.
+
+    Tune ef_search for the recall/latency trade-off, and use quantization or disk-based indexes when memory is the constraint.
+
+- id: filtered-vector-search
+  q: Why is filtered vector search tricky, and how do you handle it?
+  difficulty: hard
+  tags: [vector-search, access-control]
+  answer: |
+    **Post-filtering** (ANN top-k, then drop non-matching results) breaks with selective filters: most results are dropped, leaving few or none. **Pre-filtering** (restrict to matching vectors first) is great for very selective filters (do exact search on the small set), but slow for broad ones.
+
+    Prefer **filter-aware ANN** in the engine (checking filters during graph traversal), **partition** by coarse dimensions such as tenant, and test with realistic permission distributions.
+
+- id: query-rewriting
+  q: Why rewrite queries in conversational RAG?
+  difficulty: easy
+  tags: [query-transformation]
+  answer: |
+    Follow-ups like "what about contractors?" lack the context retrieval needs. A small LLM call rewrites them into standalone questions ("What is the parental leave policy for contractors?") using recent history.
+
+    It's often the highest-value query transformation in chat. You can combine it with filter extraction and routing in one structured-output call. Retrieve with the rewrite, but answer with the full conversation in view.
+
+- id: hyde
+  q: What is HyDE, and when does it help?
+  difficulty: medium
+  tags: [query-transformation, hyde]
+  answer: |
+    Hypothetical document embeddings: an LLM writes a plausible answer to the query (without retrieval), and you embed **that** to search. The hypothetical answer resembles real documents in style and vocabulary, so it lands near them in embedding space, even if its facts are wrong.
+
+    It helps for short queries over long technical documents. It costs an LLM call and can drift toward the model's assumptions. Never show the hypothetical text to users.
+
+- id: faithfulness-vs-correctness
+  q: What's the difference between faithfulness and correctness in RAG evaluation?
+  difficulty: medium
+  tags: [evaluation]
+  answer: |
+    **Faithfulness (groundedness):** every claim is supported by the retrieved context. **Correctness:** the answer is actually right.
+
+    They diverge: an answer can be faithful to an outdated document but wrong today, or correct from model memory but unsupported by the sources. Low faithfulness points at prompting and the model. Faithful-but-wrong usually points at retrieval or stale content.
+
+- id: retrieval-metrics
+  q: Which retrieval metrics would you track for RAG?
+  difficulty: medium
+  tags: [evaluation, retrieval]
+  answer: |
+    - **Recall@k:** did the relevant passage make the top k? Check it at the reranker's input (k = 50) and at the context size (k = 5–8).
+    - **Precision@k.**
+    - **MRR:** 1 / rank of the first relevant result.
+    - **nDCG@k:** graded relevance, rewarding relevant results near the top.
+
+    Track them per question category, using a test set of real and synthetic questions labelled with relevant passages.
+
+- id: debug-wrong-answers
+  q: Users say the RAG bot gives wrong answers. How do you debug it?
+  difficulty: hard
+  tags: [debugging, rag]
+  answer: |
+    Sample 50–100 bad answers and trace each through the pipeline:
+    1. Is the answer in the corpus (current version)?
+    2. Was it parsed correctly (tables, scans)?
+    3. Is it in a sensible, self-contained chunk?
+    4. Did permissions or filters exclude it?
+    5. Was it retrieved (top 50)?
+    6. Was it ranked into the context?
+    7. Did the model use it correctly?
+
+    Label the failing stage, fix the biggest category first (often parsing, chunking or retrieval rather than the prompt), and add each case to the regression suite. This needs per-request tracing of queries, filters, retrieved IDs and scores, and context.
+
+- id: rag-freshness
+  q: How do you keep a RAG index fresh and consistent with its sources?
+  difficulty: medium
+  tags: [production, ingestion]
+  answer: |
+    - Use connectors with **incremental sync** (change feeds, webhooks, modified timestamps) feeding a **queue** of idempotent workers.
+    - **Hash** document and chunk content, and re-embed only what changed.
+    - Propagate **deletes and permission changes** promptly, and run periodic full reconciliation.
+    - Track freshness lag per source against targets.
+    - For model or chunking changes, use **blue-green re-indexing** with evaluation before switching.
+
+- id: rag-caching
+  q: What caching would you use in a RAG system, and what's the main risk?
+  difficulty: medium
+  tags: [production, caching]
+  answer: |
+    Options:
+    - Query-embedding caches.
+    - Retrieval-result caches.
+    - Full-answer caches for repeated public FAQs.
+    - Semantic caches (match paraphrases, with high thresholds).
+    - Provider prompt caching for stable prompt prefixes.
+
+    The main risk is **leaking data across permission boundaries**: cache keys must include the user's permission set (and the index version), and answer caches should be limited to non-personalised content. Also invalidate on index or model changes.
+
+- id: when-not-rag
+  q: When wouldn't you use RAG?
+  difficulty: medium
+  tags: [rag, design]
+  answer: |
+    - The task is about **behaviour**, not knowledge (format, tone, a narrow skill): use prompting or fine-tuning.
+    - The data is **structured and numeric** (metrics, transactions): use text-to-SQL or APIs.
+    - The whole input is **one long document** used each time: long context with prefix caching may be simpler.
+    - The model's general knowledge suffices and freshness doesn't matter.
+    - **Latency or cost** budgets can't absorb retrieval and longer prompts.
+
+    Hybrids are common, such as RAG plus SQL tools, or retrieving whole documents into a long context.

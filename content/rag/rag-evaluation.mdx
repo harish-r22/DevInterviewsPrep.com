@@ -1,0 +1,134 @@
+---
+title: Evaluating RAG
+description: How to measure RAG quality, covering why retrieval and generation must be evaluated separately, building a test set (real queries, synthetic questions, unanswerable cases), relevance labels, retrieval metrics (recall@k, precision@k, MRR, nDCG) with worked examples, generation metrics (faithfulness, answer correctness, relevance, citation accuracy, abstention), LLM judges, end-to-end and component experiments, regression testing and online signals.
+track: rag
+type: concept
+difficulty: medium
+tags: [evaluation, rag, recall, ndcg, faithfulness, llm-as-judge]
+order: 120
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Evaluate **retrieval** and **generation** separately. A wrong answer is either a **retrieval failure** (the right passage wasn't found) or a **generation failure** (it was found but misused), and the fixes are completely different.
+- Build a **test set** of real (and some synthetic) questions, each with **relevant passages** and a **reference answer** or grading criteria. Include **unanswerable** questions.
+- **Retrieval metrics:** **recall@k** (did the right passage make the top k?), precision@k, **MRR** (how high is the first relevant result?), **nDCG** (graded ranking quality).
+- **Generation metrics:** **faithfulness / groundedness** (claims supported by the context), **answer correctness**, **relevance**, **citation accuracy**, and **abstention** when the answer isn't available. Most are scored with **calibrated LLM judges**.
+- Run it as a **regression suite** on every change (chunking, embeddings, prompts, models), compare **paired** results with confidence intervals, and add **online** signals and production failures continuously.
+</TLDR>
+
+## 1. Why separate retrieval and generation
+
+```mermaid
+flowchart LR
+  Q[Question] --> R{Was the right passage<br/>retrieved?}
+  R -- no --> RF[Retrieval failure<br/>fix parsing, chunking,<br/>search, rewriting]
+  R -- yes --> G{Is the answer correct<br/>and faithful?}
+  G -- no --> GF[Generation failure<br/>fix context assembly,<br/>prompt, model]
+  G -- yes --> OK[Success]
+```
+
+Measuring only the final answer tells you **that** something is wrong, not **where**. Teams that skip retrieval evaluation often spend weeks tuning prompts for what's actually a chunking or search problem.
+
+## 2. Building the test set
+
+1. **Real questions:** from logs, support tickets, user interviews or pilot users. They have real vocabulary, ambiguity and difficulty.
+2. **Synthetic questions:** for coverage, have an LLM generate questions from sampled chunks (the chunk becomes the known relevant passage). Filter for quality, and vary the style: short keyword queries, conversational ones, multi-part ones. Synthetic questions tend to reuse document wording, so they **overestimate** retrieval quality. Don't rely on them alone.
+3. **Unanswerable questions:** questions the corpus doesn't answer, to test **abstention**.
+4. **Hard cases:** multi-hop, comparison, ambiguous, recency-sensitive ("current policy"), and permission-sensitive questions.
+5. **Labels per question:** the relevant passage(s) or document(s), and a reference answer or a list of required facts.
+
+Start with **100–300** questions. That's enough to catch big regressions and compare configurations. Grow it with every production failure.
+
+**Relevance labelling** can be done by domain experts (best), by an LLM judge validated against a human-labelled sample, or from implicit signals (clicked or cited documents).
+
+## 3. Retrieval metrics
+
+Example: a question has one relevant passage, P. Retrieval returns `[X, Y, P, Z, W]`.
+
+| Metric | Definition | Example value |
+|---|---|---|
+| **Recall@k** | Share of relevant passages found in the top k | Recall@2 = 0; **Recall@5 = 1** |
+| **Precision@k** | Share of the top k that are relevant | Precision@5 = 1/5 = 0.2 |
+| **Hit rate@k** | Share of questions with at least one relevant passage in the top k | Counts this question as a hit at k = 5 |
+| **MRR** (mean reciprocal rank) | Average of 1/rank of the first relevant result | 1/3 ≈ 0.33 |
+| **nDCG@k** | Rewards relevant results near the top, supports graded relevance (highly / somewhat relevant) | Lower than if P were first |
+
+Which matters most?
+- **Recall@k at the reranker's input** (say k = 50): if the passage isn't in the candidate set, nothing later can fix it.
+- **Recall@k and nDCG at the context size** (say k = 5–8): what the LLM actually sees.
+- Track metrics **per category** (question type, source, language) to find weak spots.
+
+## 4. Generation metrics
+
+| Metric | Question it answers | How it's measured |
+|---|---|---|
+| **Faithfulness / groundedness** | Is every claim supported by the provided context? | LLM judge or NLI model checking claims against context |
+| **Answer correctness** | Does it match the reference answer or required facts? | Judge comparison to the reference; exact match for short facts |
+| **Answer relevance** | Does it actually address the question? | Judge rating |
+| **Completeness** | Are all parts of a multi-part question answered? | Checklist of required facts |
+| **Citation accuracy** | Do citations point to passages that support the claims? | Deterministic ID checks plus judge entailment checks |
+| **Abstention** | Does it say "not found" on unanswerable questions, and **not** on answerable ones? | Accuracy on the unanswerable subset; false-abstention rate on the rest |
+| **Context utilisation** | Did it use the relevant passage it was given? | Judge comparison of answer with the relevant passage |
+
+**Faithfulness vs. correctness:** an answer can be faithful to outdated context but wrong today, or correct from model memory but unfaithful to the documents. Measure both. Faithfulness failures point to prompting or model issues. Correctness failures with good faithfulness often point back to **retrieval** or **stale content**.
+
+## 5. LLM judges for RAG
+
+Most generation metrics need a judge (see [evaluating LLMs](/learn/genai/evaluation/)). For RAG specifically:
+- Give the judge the **question, the retrieved context, the answer** and, for correctness, the **reference**.
+- Use **specific criteria**: "List each claim. For each, is it supported by the context: yes/no?", rather than "rate faithfulness 1–10".
+- **Calibrate** against human labels on 50–100 examples, and check agreement before trusting scores.
+- Open-source evaluation frameworks provide ready-made RAG metrics (faithfulness, context precision and recall, answer relevance). They're useful starting points, but still calibrate them on your data.
+
+## 6. Running experiments
+
+Typical experiments, each run against the **same** test set:
+- **Chunking:** size, overlap, structure-aware vs. recursive, contextual headers. Measure retrieval metrics (re-index a sample if needed).
+- **Embedding model** and **hybrid weighting.**
+- **Reranker** on/off, candidate count, final top-k.
+- **Query transformations:** rewriting, multi-query, HyDE.
+- **Prompt and model** changes: generation metrics.
+
+Practice:
+- Change **one thing at a time**, and compare **paired** results (the same questions), with confidence intervals or bootstrap tests. Small test sets make small differences noisy.
+- Look at **per-question diffs**: which questions got better, which got worse, and why.
+- Track **latency and cost** alongside quality.
+
+## 7. Regression testing
+
+- Run the suite in **CI** for every change to ingestion, retrieval config, prompts or models.
+- Set **thresholds** on key metrics (recall@k, faithfulness, abstention accuracy) and block regressions.
+- **Model and provider upgrades** need a full run: a new LLM or embedding model can shift behaviour.
+- **Corpus changes:** when content changes, some reference answers go stale. Review and update the test set periodically.
+
+## 8. Online evaluation
+
+- **Explicit feedback:** thumbs up/down with optional reasons ("wrong", "outdated", "didn't answer").
+- **Implicit signals:** follow-up rephrasings (the first answer missed), clicks on citations, escalation to a human, copy events.
+- **Sampled judging:** run faithfulness and relevance judges on a sample of production traffic daily.
+- **Retrieval health:** the share of queries with low top reranker scores (likely coverage gaps), and empty results after filtering.
+- **Feed failures back** into the offline test set.
+
+<Callout type="interview">
+The answer interviewers want: **"I'd evaluate retrieval and generation separately: recall@k and nDCG for retrieval, faithfulness, correctness, citation accuracy and abstention for generation. The test set combines real and synthetic questions, including unanswerable ones. Judges are calibrated on human labels, it runs as a regression suite, and production feedback grows it."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Measuring only end-to-end answer quality.
+- Test sets made entirely of synthetic questions that copy document wording.
+- No unanswerable questions, so abstention is never tested.
+- Trusting judge scores without human calibration.
+- Declaring improvements from small, unpaired differences.
+</Callout>
+
+<Quiz questions={[
+  { q: "The right passage is in the top 5 retrieved, but the answer is wrong. What kind of failure is it?", options: ["Retrieval failure", "Generation failure: the context was available but misused", "Parsing failure", "Not a failure"], answer: 1, explanation: "Fix context assembly, prompting or the model, not search." },
+  { q: "Retrieval returns [X, Y, P, Z, W] and only P is relevant. What's the reciprocal rank?", options: ["1", "1/3", "1/5", "0"], answer: 1, explanation: "P is at rank 3, so 1/3." },
+  { q: "Why include unanswerable questions in a RAG test set?", options: ["To lower scores", "To test that the system abstains instead of hallucinating when the corpus lacks the answer", "They're easier", "To test speed"], answer: 1, explanation: "Abstention is a key behaviour that's invisible without such cases." },
+  { q: "Why do purely synthetic questions overestimate retrieval quality?", options: ["They're too hard", "They tend to reuse the source passage's wording, making matches easier than real user queries", "They're always unanswerable", "They lack labels"], answer: 1, explanation: "Real users phrase things differently from documents." }
+]} />
+
+## Related
+
+- [Evaluating LLMs](/learn/genai/evaluation/) · [Debugging RAG](/learn/rag/debugging-rag/) · [Reranking](/learn/rag/reranking/) · [Chunking](/learn/rag/chunking/) · [Grounded generation](/learn/rag/grounded-generation/)

@@ -1,0 +1,129 @@
+---
+title: Debugging RAG Failures
+description: A systematic method for diagnosing bad RAG answers, covering tracing every stage, a failure taxonomy (missing content, parsing, chunking, retrieval, ranking, filtering, context assembly, generation, staleness), symptoms and fixes for each, a step-by-step debugging walkthrough, worked examples, and turning failures into tests.
+track: rag
+type: concept
+difficulty: medium
+tags: [debugging, rag, observability, failure-modes, retrieval, troubleshooting]
+order: 130
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Debug RAG **stage by stage**, following the data: **Is the answer in the corpus? Was it parsed correctly? Is it in a sensible chunk? Was the chunk retrieved? Was it ranked into the context? Did the model use it correctly?**
+- You can only do this with **tracing**: log the rewritten query, filters, retrieved chunk IDs and scores at each stage, the final context and the answer.
+- Most failures are **upstream of the LLM**: missing or stale content, broken parsing (tables, scans), chunks without context, vocabulary mismatch, missing keyword search, over-strict filters, or the right chunk ranked just outside the top k.
+- Generation failures include ignoring context, blending in outside knowledge, dropping conditions, picking the wrong one of two conflicting sources, and failing to abstain.
+- **Categorise** failures over a batch of bad answers, fix the **biggest category first**, and turn each fixed failure into a **regression test**.
+</TLDR>
+
+## 1. Trace everything
+
+You can't debug what you can't see. For every request, log:
+
+```json
+{
+  "request_id": "r_91c2",
+  "user_query": "and for contractors?",
+  "rewritten_query": "parental leave policy for contractors",
+  "filters": { "tenant": "acme", "groups": ["eng", "all-employees"] },
+  "dense_results":  [["doc_12#c4", 0.81], ["doc_88#c2", 0.79]],
+  "bm25_results":   [["doc_88#c2", 12.4], ["doc_31#c9", 9.8]],
+  "fused":          ["doc_88#c2", "doc_12#c4", "doc_31#c9"],
+  "reranked":       [["doc_88#c2", 0.93], ["doc_12#c4", 0.41]],
+  "context_ids":    ["doc_88#c2", "doc_12#c4"],
+  "answer": "Contractors aren't eligible for company-paid parental leave [S1]...",
+  "citations": ["doc_88#c2"],
+  "latency_ms": { "rewrite": 210, "retrieve": 64, "rerank": 120, "generate": 1840 }
+}
+```
+
+With this, any bad answer can be replayed and pinned to a stage. Build a small internal tool that shows a trace side by side with the source documents. It pays for itself quickly.
+
+## 2. The failure taxonomy
+
+| Stage | Failure | Symptom | Typical fix |
+|---|---|---|---|
+| **Content** | The answer isn't in the corpus | Nothing relevant in any retrieval list | Add the source; or make the system abstain clearly |
+| **Content** | Stale or duplicate versions | Answer cites an old policy | Version handling; prefer latest; remove superseded docs |
+| **Parsing** | Text missing or scrambled | Relevant document retrieved, but the chunk text is garbled or the table is flattened | Better parser, OCR, table extraction |
+| **Chunking** | Answer split across chunks, or chunk lacks context | Retrieved chunk has half the answer; or the right chunk is ambiguous ("it is 5%") | Structure-aware chunking, overlap, prepended titles and section paths, small-to-big |
+| **Retrieval** | Vocabulary mismatch | Users' words differ from docs' words; relevant chunk not in the top 50 | Hybrid search, query rewriting, multi-query, fine-tuned embeddings |
+| **Retrieval** | Exact identifiers missed | Codes, SKUs, error messages not found by dense search | Add BM25, fix analysers |
+| **Retrieval** | Conversational query | Follow-ups retrieve nonsense | Conversational rewriting |
+| **Filtering** | Over-strict or wrong filters | Zero or few results; right doc excluded by a filter | Fix filter extraction, ACL sync, fallbacks for relevance filters |
+| **Ranking** | Right chunk retrieved but ranked low | It's at rank 12; context gets ranks 1–5 | Reranker, more candidates, tuned top-k |
+| **Context assembly** | Too much noise, or truncation | Context full of near-duplicates; relevant chunk cut by the token budget | Dedup, thresholds, MMR, budget management |
+| **Generation** | Ignores or misreads context | Right passage present, answer wrong | Prompt for grounding, quote-then-answer, better model |
+| **Generation** | Uses outside knowledge | Answer contains facts not in the sources | Stricter grounding instructions, faithfulness checks |
+| **Generation** | Drops conditions | "16 weeks" without "after 6 months of service" | Instructions to keep conditions; checklist evaluation |
+| **Generation** | Doesn't abstain | Confident answer when nothing relevant was found | Abstention instructions, reranker-score threshold |
+| **Generation** | Conflicting sources mishandled | Picks the outdated document | Dates in context, instructions to prefer recent and authoritative sources |
+
+## 3. A step-by-step walkthrough
+
+For a bad answer:
+
+1. **Find the ground truth.** Locate the document and passage that **should** answer it. If none exists, it's a **content gap**.
+2. **Check the index.** Is the document indexed? Is it the current version? Look at its **chunks**: is the answer text there, intact and readable? If not, it's a **parsing or chunking** problem.
+3. **Check permissions and filters.** Does this user have access? Did the filters exclude it? If so, check the **ACL or filter** logic.
+4. **Check retrieval.** Is the chunk in the dense or BM25 results (top 50–100)? If not, it's a **retrieval** problem. Compare the query wording with the chunk wording: is it vocabulary mismatch, a missing keyword match, or a conversational query?
+5. **Check ranking.** It was retrieved, but did it reach the final context? If not, it's a **ranking or context-assembly** problem.
+6. **Check generation.** It was in the context, but the answer is wrong. Read the prompt as the model saw it. Is the passage clear? Was there conflicting information? Did the model ignore it? That's a **generation** problem.
+
+## 4. Worked examples
+
+**Example 1: "What's the warranty on part 88-1042-B?" gets a generic warranty answer.**
+- The trace shows dense results full of general warranty pages, and no BM25 path.
+- The part number is only matched exactly by keyword search.
+- **Fix:** add hybrid search with an analyser that keeps `88-1042-B` as one token. Add the query to the test set.
+
+**Example 2: "Can I expense a home office chair?" gets "Yes, up to $500", but the policy says $300.**
+- The trace shows two chunks retrieved: the 2023 policy ($500) and the 2026 policy ($300). The model picked the first one listed.
+- **Fix:** mark superseded documents and exclude them, include `updated` dates in the context, and instruct the model to prefer the most recent policy.
+
+**Example 3: "How many days of PTO do new hires get?" gets "I couldn't find this", but the answer is in a table.**
+- The relevant PDF was indexed, but the chunk text reads "Tenure Days 0-2 15 3-5 20…", a flattened table.
+- **Fix:** layout-aware table extraction, so rows keep their headers ("Tenure 0–2 years: 15 days").
+
+**Example 4: In chat, "what about the EU office?" retrieves irrelevant results.**
+- The raw follow-up was searched without the conversation context.
+- **Fix:** conversational rewriting into "What is the PTO policy for the EU office?".
+
+## 5. Working on a batch of failures
+
+Individual debugging is slow. To prioritise:
+1. Collect **50–100 bad answers** (from feedback, evaluation or reviews).
+2. Run the walkthrough for each, and **label the failing stage**.
+3. Count the categories. A typical distribution might be dominated by retrieval and parsing issues, with fewer pure generation issues.
+4. Fix the **largest category** first, then re-run the evaluation.
+5. Add every fixed case to the **regression set** (see [RAG evaluation](/learn/rag/rag-evaluation/)).
+
+## 6. Tooling that helps
+
+- **Trace viewer:** query → retrieved chunks (with scores at each stage) → prompt → answer, with links to source documents.
+- **Retrieval playground:** run a query against the index with different settings (dense only, BM25 only, hybrid, with or without the reranker) and compare.
+- **Chunk inspector:** view a document's chunks as stored, including metadata and the text that was embedded.
+- **Eval dashboard:** metrics over time and per category, and per-question diffs between versions.
+
+<Callout type="interview">
+When an interviewer says "users complain the RAG bot gives wrong answers", answer with the method, not a guess: **"I'd sample bad answers, trace each through the pipeline (is the answer in the corpus, parsed, chunked well, retrieved, ranked into context, used correctly?), categorise the failures, and fix the biggest category first, adding each case to a regression suite."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Tweaking the prompt first, before checking whether the right passage was even retrieved.
+- No tracing, so failures can't be reproduced.
+- Fixing individual cases without categorising patterns.
+- Not adding fixed failures to the test set, so they regress later.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the first thing to check when a RAG answer is wrong?", options: ["Increase temperature", "Whether the correct answer exists in the corpus, and where", "Switch the LLM", "Rewrite the system prompt"], answer: 1, explanation: "If the content isn't there, no other fix helps." },
+  { q: "The right chunk is at rank 12 and the context uses the top 5. What's the likely fix?", options: ["A better parser", "Add or tune a reranker, or adjust candidate and context sizes", "Remove BM25", "Lower the chunk size to 10 tokens"], answer: 1, explanation: "It's a ranking problem: retrieval found it, ordering didn't surface it." },
+  { q: "The retrieved chunk reads 'Tenure Days 0-2 15 3-5 20'. Which stage failed?", options: ["Generation", "Parsing: a table was flattened", "Access control", "Reranking"], answer: 1, explanation: "Table structure was lost before indexing." },
+  { q: "Why trace retrieved IDs and scores for every request?", options: ["For billing", "So any bad answer can be replayed and pinned to the failing stage", "It improves recall", "It's required by law"], answer: 1, explanation: "Stage-level visibility makes debugging possible." }
+]} />
+
+## Related
+
+- [RAG evaluation](/learn/rag/rag-evaluation/) · [Document processing](/learn/rag/document-processing/) · [Chunking](/learn/rag/chunking/) · [Hybrid search](/learn/rag/hybrid-search/) · [Reranking](/learn/rag/reranking/) · [Grounded generation](/learn/rag/grounded-generation/)
