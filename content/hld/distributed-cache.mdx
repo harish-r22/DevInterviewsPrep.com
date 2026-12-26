@@ -1,0 +1,243 @@
+---
+title: Design a Distributed Cache
+description: Design a distributed in-memory cache like Redis Cluster or Memcached, covering the single-node data structures (O(1) LRU, TTL expiry, memory overhead), partitioning with hash slots, request routing, replication and failover, hot keys, live rebalancing and client behaviour.
+track: hld
+type: problem
+difficulty: hard
+tags: [caching, consistent-hashing, partitioning, replication, failover, lru, hot-keys]
+order: 120
+prompt: |
+  Design a distributed in-memory key-value cache that application services use to reduce load on their databases. It should support get, set and delete with optional expiry, evict old data when memory is full, store about 1 TB of data, handle around 1 million operations per second with sub-millisecond latency, and keep working when individual machines fail. Adding capacity must not require downtime.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **On each node:** a hash table for O(1) lookups plus a **doubly linked list** for O(1) **LRU** eviction. Expire keys **lazily on access** plus an **active sampling** sweep. Budget roughly **50–100 bytes of overhead per key**.
+- **Partition** keys across nodes. Plain `hash(key) mod N` remaps almost every key when N changes, so use **consistent hashing with virtual nodes** or, better, a fixed set of **hash slots** (for example 16,384) assigned to nodes through an explicit **slot map**.
+- **Route** in a **smart client** that caches the slot map (fastest), or through a **proxy** tier (simplest for clients). Nodes answer "wrong node, go here" when the map is stale.
+- **Replicate** each shard asynchronously to one or more replicas. On primary failure, **promote a replica** after a quorum agrees. Losing a few recent writes is acceptable for a cache, but **split brain** isn't.
+- **Hot keys** can't be fixed by partitioning: use **client-side near caches**, read replicas, or **key splitting**. **Rebalancing** moves slots one at a time, with redirects while a slot is in flight.
+</TLDR>
+
+You've used caches in most other designs. This problem asks you to **build** one. Interviewers look for three layers of understanding: **how a single node works**, **how keys are spread across nodes**, and **what happens when nodes fail or are added**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. `get(key)`, `set(key, value, ttl?)` and `delete(key)`.
+2. **Expiry:** keys with a TTL disappear after it passes.
+3. **Eviction:** when memory is full, evict keys according to a policy (LRU by default).
+4. **Horizontal scaling:** add nodes to add capacity, with no downtime.
+
+**Out of scope**
+- Rich data types (lists, sorted sets), persistence to disk as a durability guarantee, transactions, pub/sub. We'll mention where they'd fit.
+
+## 2. Non-functional requirements
+
+- **Latency:** sub-millisecond p50 and a few ms at p99, measured from the client. This rules out disk on the request path.
+- **Throughput:** ~1M operations a second, mostly reads (about 90%).
+- **Availability over consistency:** it's a cache. If a node fails, serving a miss (and falling through to the database) is acceptable. Being unavailable for minutes isn't. We tolerate losing a few recent writes during failover.
+- **Scalability:** ~1 TB of data, growing. Adding or removing nodes must move only a small share of keys.
+- **Predictable memory:** the cache must never crash from running out of memory. It evicts instead.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Data | Given | **1 TB** of keys + values |
+| Average item | Key ~50 B, value ~1 KB, overhead ~70 B | ~1.1 KB, so **~1 billion keys** |
+| Per-node memory | 128 GB machine, ~100 GB usable for data | **~10 primary nodes** for capacity, more with headroom |
+| Per-node throughput | A single-threaded event loop does ~100–200k simple ops/s, multi-threaded more | **~5–10 nodes** for 1M ops/s |
+| With replicas | 1 replica per primary, plus ~30% headroom | **~14 primaries + 14 replicas** |
+| Network per node | 1M ops/s × 1.1 KB ÷ 14 nodes | ~80 MB/s per node, fine on 10 Gbps NICs |
+
+**Takeaways:**
+- Memory, not CPU, decides the node count. Per-key overhead matters at a billion keys (70 B × 1B = 70 GB of overhead alone).
+- Tens of nodes is the right scale. The routing table is small enough for every client to hold.
+
+## 4. Core API
+
+```text
+GET    key                   → value | miss
+SET    key value [EX secs]   → OK
+DEL    key                   → 1 | 0
+MGET   k1 k2 …               → values (fanned out across nodes by the client)
+```
+
+Wire protocol: a simple text or binary protocol over persistent TCP connections. Clients **pipeline** requests (send many without waiting for each reply) to amortise round trips.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  subgraph App[Application servers]
+    SC[Smart client library<br/>slot map + connection pools]
+  end
+  SC --> N1[Node A primary<br/>slots 0-5460]
+  SC --> N2[Node B primary<br/>slots 5461-10922]
+  SC --> N3[Node C primary<br/>slots 10923-16383]
+  N1 -. async replication .-> R1[Node A replica]
+  N2 -. async replication .-> R2[Node B replica]
+  N3 -. async replication .-> R3[Node C replica]
+  CFG[(Cluster config<br/>slot map, epochs<br/>etcd or gossip)] --> SC
+  CFG --- N1
+  CFG --- N2
+  CFG --- N3
+```
+
+1. The client computes `slot = CRC16(key) mod 16384`, looks up which node owns that slot in its **cached slot map**, and sends the request over a pooled connection.
+2. The node serves the request from memory: a hash table lookup, plus an LRU list update.
+3. The primary asynchronously streams writes to its replica.
+4. **Cluster configuration** (which node owns which slots, which nodes are primaries) lives in a small consistent store or is agreed by gossip. Clients refresh their map when a node tells them it's stale.
+
+## 6. Deep dives
+
+### Deep dive 1: Inside a single node
+
+**Lookup.** A hash table from key to an entry. With incremental rehashing (growing the table a few buckets at a time rather than all at once), lookups stay O(1) without long pauses.
+
+**LRU eviction in O(1).** Combine the hash table with a **doubly linked list** ordered by recency:
+
+```text
+hash table:  key → node in list
+list:        [most recent] ⇄ … ⇄ [least recent]
+
+GET k:   look up node, unlink it, move to head         O(1)
+SET k:   insert at head (or move existing to head)     O(1)
+evict:   remove tail node and its hash entry           O(1)
+```
+
+Both pointers cost 16 bytes per key, and every read becomes a **write** to the list, which hurts in multithreaded designs. Two common refinements:
+- **Approximate LRU** (Redis's approach): store a small last-access timestamp in each entry, and on eviction **sample** ~5–10 random keys and evict the oldest. It needs no list pointers and gets close to true LRU.
+- **Segmented LRU or LFU:** protect frequently used keys from being flushed out by a single scan of cold keys. **LFU** (least frequently used, with decaying counters) keeps popular keys better under scan-heavy workloads.
+
+**TTL expiry.** Two mechanisms together:
+- **Lazy:** on every access, check `expires_at` and treat expired keys as missing (deleting them).
+- **Active:** a background task samples ~20 keys from the set of keys that have TTLs, deletes the expired ones, and repeats immediately if more than ~25% were expired. Memory held by keys nobody reads again is reclaimed without scanning everything.
+
+**Memory overhead and fragmentation.**
+- Per key: the hash entry, the key and value bytes, the TTL, LRU metadata and allocator rounding typically add **50–100 bytes**. At a billion small keys, that's the biggest line in the memory budget.
+- Values of varied sizes fragment the heap. **Slab allocation** (Memcached) groups items into size classes to cap fragmentation. **jemalloc** with active defragmentation (Redis) does similar work.
+- Set a `maxmemory` limit well below physical RAM, leaving room for fragmentation, connection buffers and replication buffers. When it's reached, evict, never swap.
+
+**Threading.** A single-threaded event loop per node (Redis) avoids locks and gives predictable latency. Run several nodes per machine to use all cores. A multi-threaded design (Memcached, or Redis with I/O threads) gets more out of one process but needs striped locks.
+
+### Deep dive 2: Partitioning keys across nodes
+
+**Bad: `hash(key) mod N`.** It's simple, but adding a 15th node to 14 changes the result for about **14/15 of all keys**. The whole cache effectively empties at once, and that load lands on the database: a self-inflicted stampede.
+
+**Good: consistent hashing with virtual nodes.** Place each node at many points (say 100–200 virtual nodes) on a hash ring, and store a key on the first node clockwise from its hash. Adding a node takes over only ~1/N of the keys, taken evenly from the others. See [consistent hashing](/learn/hld/consistent-hashing/).
+
+**Great: fixed hash slots with an explicit slot map.**
+- Hash every key into one of a **fixed number of slots** (Redis Cluster uses 16,384): `slot = CRC16(key) mod 16384`.
+- Assign **slots** to nodes in a small table, about 16K entries, that every client can cache.
+- Adding a node means **moving some slots**, not re-hashing keys. Rebalancing becomes an explicit, controllable operation ("move slots 0–1,000 from A to D"). You can move slots to balance load, not just key count.
+- **Hash tags** let related keys share a slot: `{user:42}:profile` and `{user:42}:cart` hash only the part in braces, so multi-key operations on one user stay on one node.
+
+The slot approach is consistent hashing's benefits (minimal movement) plus **operator control** and a simple, inspectable routing table.
+
+### Deep dive 3: Routing requests
+
+Who knows which node owns a key?
+
+| Option | How it works | Pros | Cons |
+|---|---|---|---|
+| **Smart client** | Client library caches the slot map and connects directly to nodes | One network hop, lowest latency | Every language needs a capable client; clients must handle map changes |
+| **Proxy tier** | Clients talk to stateless proxies (like twemproxy or mcrouter) that route | Simple clients, central place for policy, connection pooling | Extra hop (~0.1–0.3 ms), and the proxy tier must itself scale and stay available |
+| **Any node redirects** | Client contacts any node; a wrong node replies with a redirect to the owner | No routing logic needed up front | Extra round trips until the client learns the map |
+
+A good design uses **smart clients with redirects as the correction mechanism**: the client usually routes correctly from its cached map. If a slot moved, the old node replies `MOVED slot new-node`, and the client updates its map and retries once.
+
+Client-side hygiene matters as much as the server:
+- **Connection pools** per node, kept warm. A TCP and TLS handshake costs far more than a cache hit.
+- **Pipelining and batching.** `MGET` across 50 keys is split by node and sent in parallel, then merged.
+- **Tight timeouts** (a few ms) and a **circuit breaker** per node, so a sick node turns into fast misses rather than slow requests that pile up and take down the caller.
+
+### Deep dive 4: Replication and failover
+
+**Replication.** Each primary streams its writes to one or more replicas, **asynchronously**. Synchronous replication would add a network round trip to every write, breaking the latency goal, and a cache doesn't need that durability. The cost: on failover, writes the replica hadn't received yet are lost. For a cache that's a few extra misses, and the database still holds the truth.
+
+**Detecting failure.**
+- Nodes **heartbeat** each other, or a coordinator such as etcd or ZooKeeper tracks them with leases. See [ZooKeeper](/learn/hld/zookeeper/).
+- A primary is declared failed only when a **majority** of primaries (or the coordinator) agree it has been unreachable for a timeout, perhaps a few seconds. One client's view isn't enough: a network blip between one client and one node shouldn't trigger a failover.
+
+**Promoting a replica.**
+1. Pick the replica with the most up-to-date replication offset.
+2. **Bump the configuration epoch**: a monotonically increasing number recorded with the new slot ownership.
+3. The new primary takes over the slots. Clients get redirects and refresh their maps.
+
+**Split brain.** If the old primary is merely partitioned, not dead, it may still accept writes from clients on its side of the partition. Prevent this with:
+- **Fencing by epoch:** nodes and clients reject configuration with an older epoch.
+- **Self-demotion:** a primary that can't reach a majority of the cluster for the timeout **stops accepting writes**. The minority side becomes unavailable rather than diverging.
+
+See [CAP theorem](/learn/hld/cap-theorem/).
+
+**Reads from replicas.** Replicas can serve reads to spread load, at the cost of slightly stale data. That suits read-heavy, staleness-tolerant keys, and it's one of the hot-key tools below.
+
+### Deep dive 5: Hot keys
+
+Partitioning spreads **keys** evenly, not **traffic**. A single key, such as a celebrity's profile, a flash-sale product, or a global config value, can get 100k+ reads a second, more than one node can serve. Every hot-key request lands on the same node, whatever the partitioning scheme.
+
+**Detect first.** Nodes sample request keys and track the heaviest with a **count-min sketch** or top-K structure, then report them. See [data structures for big data](/learn/hld/probabilistic-data-structures/).
+
+**Then fix, from cheapest to most involved:**
+1. **Client-side near cache.** Each application server keeps a tiny in-process LRU for known hot keys with a **very short TTL** (1–5 s). 1,000 app servers then send at most ~1,000 reads per TTL window to the node instead of 100k/s. Staleness is bounded by the TTL.
+2. **Read from replicas.** Spread a hot key's reads across the primary and its replicas.
+3. **Key splitting.** Store copies as `key#0 … key#9`, which hash to different slots and therefore different nodes. Readers pick a random suffix. Writers update all copies. This suits rarely-written, heavily read keys.
+
+**Hot writes** (a counter incremented by everyone) are different: split the counter into N sub-counters on different nodes and sum them on read.
+
+### Deep dive 6: Adding nodes and rebalancing
+
+Moving a slot from node A to node D, live:
+
+1. Mark the slot **migrating** on A and **importing** on D.
+2. Copy keys from A to D in batches. Each key moves atomically: written to D, then deleted from A.
+3. While migration is in progress, A serves requests for keys **it still has**. For a key it has already moved, it replies `ASK D`: "try D for this one request". The client sends it to D without updating its map yet.
+4. When the slot is empty on A, update the slot map with a new epoch: the slot now belongs to D. Clients that ask A get `MOVED` and refresh.
+
+Practical points:
+- Move slots **gradually**, throttled, so rebalancing doesn't eat the bandwidth and CPU that serving needs.
+- **New nodes start cold.** Moving keys (as above) keeps them warm. A design that just reassigns slots without moving data would produce a burst of misses that land on the database.
+- **Removing a node** is the same process in reverse.
+- **Large values** (multi-MB) block a single-threaded node while they're copied. That's one more reason to keep values small, and to store large objects elsewhere and cache a reference.
+
+### Deep dive 7: The cache in the larger system
+
+The cache doesn't own the data; the database does. The surrounding patterns matter:
+- **Cache-aside** is the default: read the cache; on a miss read the database and populate the cache. On writes, update the database, then **delete** the cache key rather than updating it, to avoid races between concurrent writers.
+- **Stampede protection:** when a hot key expires, thousands of requests miss at once. Use **request coalescing** (one request rebuilds, others wait), **early probabilistic refresh**, or a short lock key.
+- **TTL jitter:** add randomness to TTLs so keys written at the same time don't all expire at the same time.
+- **Cold-start protection:** after a big failure, warm the cache gradually, or rate-limit fall-through to the database, so the database isn't flattened.
+
+These are covered in depth in [caching](/learn/hld/caching/).
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Hash table with LRU eviction and TTL on one node, partitions keys across nodes (knows mod-N problems and consistent hashing), adds replicas. |
+| Senior | O(1) LRU with a hash map and linked list (and approximate LRU), lazy plus active expiry, consistent hashing with virtual nodes or hash slots, smart client vs. proxy trade-offs, async replication with quorum-based failover, hot-key mitigations. |
+| Staff | Memory overhead and fragmentation budgeting, epochs and fencing against split brain, live slot migration with MOVED/ASK, near-cache staleness bounds, hot-key detection with sketches, client timeouts and circuit breakers, cache stampede and cold-start protection for the database. |
+
+## Common mistakes
+
+- **`hash mod N` partitioning**, which empties the cache whenever a node is added or removed.
+- LRU with an O(n) scan to find the oldest key.
+- Relying only on lazy expiry, so memory fills with expired keys nobody reads.
+- **Synchronous replication**, which doubles write latency for durability a cache doesn't need.
+- Failing over on one observer's view, which turns network blips into failovers and risks split brain.
+- Assuming even key distribution means even load, so **hot keys** go unaddressed.
+- Ignoring the database: no plan for the burst of misses after a failure or rebalance.
+
+<Quiz questions={[
+  { q: "Which structures give O(1) get, set and LRU eviction?", options: ["A sorted array", "A hash map plus a doubly linked list ordered by recency", "A binary search tree only", "A queue only"], answer: 1, explanation: "The map finds the entry; the list moves it to the head and evicts from the tail in constant time." },
+  { q: "You have 14 nodes using hash(key) mod N and add a 15th. Roughly what share of keys move?", options: ["1/15", "About 14/15", "None", "Exactly half"], answer: 1, explanation: "Almost every key's modulo changes, so nearly the whole cache is invalidated." },
+  { q: "What's the main benefit of fixed hash slots with a slot map over a plain hash ring?", options: ["Fewer bytes per key", "The same minimal movement, plus explicit operator control: you move whole slots and can inspect the routing table", "No need for replicas", "Keys never move"], answer: 1, explanation: "Slots make rebalancing a controlled operation on a small table." },
+  { q: "A cache primary is partitioned from most of the cluster but still reachable by some clients. How do you avoid split brain?", options: ["Let both sides accept writes", "The isolated primary stops accepting writes when it can't reach a majority, and epochs fence the old configuration", "Restart all clients", "Turn off replication"], answer: 1, explanation: "Majority-based decisions plus fencing ensure only one primary owns each slot." },
+  { q: "One key gets 200k reads/s, more than a node can serve. Which fix works?", options: ["Add more nodes", "Client-side near cache with a short TTL, replica reads, or splitting the key into copies", "Use consistent hashing", "Increase the TTL to forever"], answer: 1, explanation: "Partitioning can't spread a single key; you must replicate or cache it closer to the clients." }
+]} />
+
+## Related
+
+- [Caching](/learn/hld/caching/) · [Consistent hashing](/learn/hld/consistent-hashing/) · [Sharding](/learn/hld/sharding/) · [Redis](/learn/hld/redis/) · [CAP theorem](/learn/hld/cap-theorem/) · [ZooKeeper](/learn/hld/zookeeper/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/)
