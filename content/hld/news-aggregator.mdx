@@ -1,0 +1,205 @@
+---
+title: Design a News Aggregator (Google News)
+description: Design a news aggregator that collects articles from thousands of publishers and serves fresh, ranked feeds, covering adaptive feed polling, extraction, exact and near-duplicate detection, clustering articles into stories, ranking by freshness and authority, precomputed shared feeds with light personalisation, stable pagination and caching.
+track: hld
+type: problem
+difficulty: medium
+tags: [ingestion, crawling, deduplication, clustering, ranking, caching, pipelines]
+order: 124
+prompt: |
+  Design a news aggregator like Google News. The system collects articles from around 100,000 publishers, groups articles about the same event into a single story, and shows users a feed of top stories, by category and region, with links to the original publishers. New articles should appear within a few minutes of publication. Assume 100 million daily active users and about 2 million new articles a day.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Ingest** mainly from publishers' **RSS/Atom feeds**, polled on an **adaptive schedule** (busy feeds every minute, quiet ones every few hours) with **conditional GETs**. Accept **push** (WebSub) where publishers offer it, and fall back to crawling sitemaps.
+- Process articles in a **streaming pipeline**: fetch, extract the main text, metadata and image, then **dedupe** (canonical URL + content hash for exact copies, **SimHash/MinHash** for wire stories republished with small edits).
+- **Cluster** articles about the same event into **stories** using text embeddings and entities, restricted to a recent time window, with incremental assignment as new articles arrive.
+- **Rank stories**, not articles: freshness decay, **coverage velocity** (how fast publishers are writing about it), source authority and diversity.
+- Feeds are **shared, precomputed lists** per category and region, cached at the CDN. Personalisation is a **light re-rank** of a shared candidate pool, not a per-user fan-out. Paginate against a **snapshot** so pages don't shift as rankings update.
+</TLDR>
+
+A news aggregator combines three systems you may have seen separately: a [web crawler](/learn/hld/web-crawler/) (ingestion), a text-processing pipeline (dedupe and clustering) and a [news feed](/learn/hld/news-feed/) (serving). The twist that makes it interesting is **freshness**: news is worthless an hour late, so the pipeline must be streaming, not batch.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Collect** new articles from ~100,000 publishers within minutes of publication.
+2. **Group** articles about the same event into a **story** (one headline, with links to coverage from many outlets).
+3. Show a **feed of top stories**, overall and by **category** (world, business, tech, sport) and **region**.
+4. Each story links to the **original articles** on publishers' sites, with a headline, snippet, source and thumbnail.
+
+**Out of scope**
+- Full-text search across all news (see [post search](/learn/hld/post-search/)), comments, paywall handling, publisher analytics dashboards. Personalisation is mentioned but kept light.
+
+## 2. Non-functional requirements
+
+- **Freshness:** a new article appears in the system within **~5 minutes** of publication. Breaking stories should rise quickly.
+- **Read scalability:** 100M DAU, with traffic spikes during breaking news, perhaps 5× normal within minutes.
+- **Low latency:** feed pages under ~200 ms.
+- **Quality:** no duplicate headlines for the same event, no spam or low-quality sources at the top.
+- **Availability over consistency:** a feed that's a minute stale is fine; an error page during breaking news is not.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| New articles | 2M/day ÷ 86,400 s | **~25/s**, with bursts during big events |
+| Feed polls | 100k feeds; average poll every ~10 min | **~170 polls/s**; conditional GETs make most of them cheap |
+| Article storage | 2M × ~10 KB extracted text + metadata | ~20 GB/day; we store extracts, not full pages |
+| Feed views | 100M DAU × ~5 feed views | 500M/day ≈ **~6k/s**, **~30k/s** at breaking-news peaks |
+| Distinct feeds | ~20 categories × ~100 region/language editions | **~2,000 shared feed lists** |
+
+**Takeaways:**
+- Ingestion volume is small. The work per article (extraction, dedupe, clustering) is what matters, and it must happen in minutes.
+- The read side looks big, but there are only **~2,000 distinct non-personalised feeds**, so they're ideal for caching.
+
+## 4. Core entities and API
+
+- `Source` (source_id, name, domain, feed_urls, authority_score, region, language, poll_interval, last_etag)
+- `Article` (article_id, source_id, canonical_url, title, snippet, text_hash, simhash, published_at, image_url, entities, embedding, story_id)
+- `Story` (story_id, headline_article_id, article_ids, category, regions, first_seen_at, last_updated_at, score)
+- `FeedSnapshot` (edition, category, snapshot_id, ranked story_ids, generated_at)
+
+```http
+GET /v1/feed?edition=en-US&category=tech&cursor=…     → { snapshotId, stories: [ ... ], nextCursor }
+GET /v1/stories/{id}                                   → headline + all coverage, grouped by source
+GET /v1/feed/for-you?cursor=…                          → personalised re-rank (authenticated)
+```
+
+The cursor encodes `snapshotId + offset`, so pagination is stable (deep dive 5).
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  PUB[Publisher feeds<br/>RSS, Atom, sitemaps] --> POLL[Feed poller<br/>adaptive schedule]
+  WS[WebSub push] --> ING
+  POLL --> ING[[New article URLs<br/>Kafka]]
+  ING --> FX[Fetch + extract<br/>text, metadata, image]
+  FX --> DD[Dedupe<br/>URL, hash, SimHash]
+  DD --> CL[Story clustering<br/>embeddings + entities]
+  CL --> ADB[(Articles + stories<br/>DB + vector index)]
+  CL --> RK[Ranker<br/>every ~1 min]
+  RK --> FS[(Feed snapshots<br/>Redis)]
+  U[Readers] --> CDN[CDN] --> API[Feed API] --> FS
+  API --> ADB
+  FX --> IMG[Thumbnail service] --> CDN
+```
+
+**Ingestion.** The poller fetches each source's feeds on its own schedule and emits **new article URLs** to Kafka. Publishers that support push send them directly.
+
+**Processing (streaming).** Workers fetch each article page, extract the **main text**, title, publish time and lead image, then **dedupe** it. Unique articles are **assigned to a story**: an existing cluster, or a new one.
+
+**Ranking.** Every minute or so, the ranker rescores recent stories and writes a **ranked snapshot** per edition and category.
+
+**Serving.** The feed API returns the latest snapshot's stories, hydrated with headline, sources and thumbnails. Responses for non-personalised feeds are cached at the CDN for ~30–60 seconds.
+
+## 6. Deep dives
+
+### Deep dive 1: Getting articles quickly and politely
+
+**Bad: crawl every publisher's homepage every minute.** 100,000 sites × 1,440 fetches a day = 144M page fetches a day, mostly unchanged. It's wasteful, publishers will block you, and you still have to work out which links are new articles.
+
+**Good: poll RSS/Atom feeds on a fixed interval.** Feeds list recent articles with URLs and timestamps, which is exactly what we need. Use **conditional requests** (`If-None-Match` with the last ETag, or `If-Modified-Since`). An unchanged feed costs a `304 Not Modified` with no body.
+
+**Great: adaptive polling, push where available, and fallbacks.**
+- **Adaptive intervals:** track each feed's publishing rate. A wire service that posts every minute is polled every minute. A weekly blog is polled every few hours. When a feed has something new, shorten its interval. When it doesn't, back off. This spends the polling budget where news actually appears.
+- **Push:** for publishers supporting **WebSub** (formerly PubSubHubbub), subscribe and get notified the moment they publish. That brings latency down to seconds with no polling.
+- **Sitemaps:** news sitemaps (`news:publication_date`) cover sites without good feeds.
+- **Politeness:** respect `robots.txt` and crawl delays, cap concurrent connections per domain, and identify your crawler with a clear user agent. The scheduler is a priority queue keyed by next-poll time, partitioned by domain, the same design as the [web crawler](/learn/hld/web-crawler/) frontier.
+- **Breaking news boost:** when a story is spiking (deep dive 4), temporarily poll the top sources in that category more often.
+
+### Deep dive 2: Extracting and deduplicating articles
+
+**Extraction.** An article page is mostly navigation, ads and related links. Extract the **main content** with boilerplate-removal heuristics or a model, and prefer structured metadata where the publisher provides it: `og:title`, `og:image`, `article:published_time`, and `schema.org` NewsArticle markup. Use the **canonical URL** (`rel=canonical`) as the article's identity, after stripping tracking parameters (`utm_*`).
+
+**Exact duplicates.** The same article reached via two URLs, or re-posted unchanged.
+- Dedupe on the **canonical URL**.
+- Also hash the **normalised text** (lower-cased, whitespace collapsed). Identical hashes mean identical content, whatever the URL.
+
+**Near duplicates.** Wire-service stories (from agencies like AP or Reuters) are republished by hundreds of outlets with small edits: a different first sentence, a local angle, house style. Exact hashes miss these. Use **SimHash** or **MinHash**:
+- **SimHash:** a 64-bit fingerprint where similar documents have fingerprints differing in only a few bits. Articles within a Hamming distance of ~3 are near-duplicates. Fast lookup works by splitting the fingerprint into bands and indexing each band, so candidates share at least one band.
+- **MinHash with LSH:** estimates the Jaccard similarity of word shingles. **Locality-sensitive hashing** buckets similar documents together, so you compare only against candidates, not every article.
+- Restrict comparison to articles from the **last few days**: near-duplicates of news are almost always close in time.
+
+What to do with near-duplicates: keep them, but **mark them** as copies of a canonical version. The story page shows "and 140 more outlets" instead of 140 near-identical headlines.
+
+See [data structures for big data](/learn/hld/probabilistic-data-structures/).
+
+### Deep dive 3: Clustering articles into stories
+
+Near-duplicate detection finds copies of **the same article**. Clustering finds **different articles about the same event**: an analysis piece, a live blog and a wire report about the same earthquake.
+
+**Bad: group by keywords.** "Apple" matches the company, the fruit and a dozen unrelated stories. Keyword overlap produces mixed, unreadable clusters.
+
+**Good: offline batch clustering.** Every hour, embed recent articles and run a clustering algorithm over all of them. The clusters are decent, but new articles wait up to an hour to join a story, which fails the freshness goal.
+
+**Great: incremental, time-windowed clustering.**
+- Represent each article with a **text embedding** (title + lead paragraphs) plus its **named entities** (people, organisations, places).
+- Maintain active stories, each with a **centroid** embedding and entity set, covering the last ~48 hours.
+- When an article arrives, find the nearest story centroids with a **vector index** ([vector databases](/learn/hld/vector-databases/)). If the best match is above a similarity threshold **and** shares key entities and is within the time window, **join** that story and update its centroid. Otherwise, **start a new story**.
+- Periodically run a **consolidation** job that merges stories which drifted together (two clusters started separately for the same event) and splits ones that became too broad.
+- **Pick a headline article** per story: from a high-authority source, published early, with a representative title (closest to the centroid).
+
+The time window is essential. Without it, "Election results" from four years ago would attract today's articles.
+
+### Deep dive 4: Ranking stories
+
+We rank **stories**, not articles. A story covered by 300 outlets in the last hour is more important than one covered by two.
+
+Signals, combined in a score (or a learned model):
+- **Freshness:** exponential decay from the story's latest update, for example `score × e^(−age / τ)` with τ of a few hours for general news.
+- **Coverage velocity:** how many distinct sources added articles in the last 30–60 minutes. A spike is the strongest signal of breaking news.
+- **Source authority:** a per-source score built from editorial standards, history and user trust. It also demotes spam and content farms.
+- **Engagement:** clicks relative to impressions (with care, since clickbait can win this signal).
+- **Diversity:** after scoring, avoid three stories about the same topic in the top five, and avoid one outlet dominating the coverage list.
+
+The ranker runs **every minute** over the active stories, a few hundred thousand at most, which is cheap. It writes one **snapshot** per edition and category: a ranked list of story IDs.
+
+### Deep dive 5: Serving feeds at scale
+
+**Bad: compute each user's feed on request.** Querying, scoring and sorting stories per request at 30k/s during breaking news is expensive and gives everyone nearly the same answer anyway.
+
+**Good: precomputed shared feeds.** There are only ~2,000 combinations of edition and category. The ranker writes each as a list in Redis, and the API reads and hydrates it. Hydration (headline, sources, thumbnails) comes from a cache of story cards.
+
+**Great: shared snapshots, CDN caching, and light personalisation on top.**
+- **CDN caching:** the non-personalised feed response for `en-US/tech` is identical for everyone, so cache it at the edge with `max-age=30–60s` and `stale-while-revalidate`. During breaking news, the origin sees ~2,000 distinct URLs refreshing once a minute, not 30k requests a second. See [caching](/learn/hld/caching/).
+- **Stable pagination:** rankings change every minute, so "page 2" computed a minute after page 1 would repeat or skip stories. Each snapshot has an ID, and the cursor carries `snapshotId + offset`. Keep the last ~10 snapshots in Redis, so a user paging through gets a consistent list.
+- **Personalisation:** for signed-in users, take the top ~500 stories from the relevant shared snapshots as **candidates**, then **re-rank** them with the user's interests (topics and sources they read, from a small profile vector). That's cheap per request because the candidate set is small and precomputed, and there's no per-user fan-out on write. See [news feed](/learn/hld/news-feed/).
+- **Breaking-news resilience:** if the feed API is overloaded, the CDN keeps serving stale snapshots. A minute-old front page is far better than an error.
+
+### Deep dive 6: Thumbnails and outbound links
+
+- **Images:** don't hotlink publisher images, since they may be huge, slow or blocked. The thumbnail service fetches each article's lead image once, resizes it to a few standard sizes, and serves it from the CDN. See [handling large blobs](/learn/hld/handling-large-blobs/).
+- **Outbound clicks:** links go directly to the publisher, optionally through a lightweight redirect (`/r/{article}`) that logs the click for engagement signals. Keep that redirect extremely fast and highly available, since it's on every click.
+- **Corrections and removals:** publishers update headlines and sometimes retract articles. Re-poll recent articles occasionally, and honour removal requests quickly by removing the article from its story and recomputing the headline.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Polls RSS feeds, stores articles, shows a reverse-chronological feed per category, caches results. |
+| Senior | Adaptive polling with conditional GETs, extraction and canonical URLs, exact and near-duplicate detection (SimHash or MinHash), clustering into stories, ranking with freshness and coverage, precomputed shared feeds behind a CDN. |
+| Staff | Streaming pipeline with minute-level freshness, incremental time-windowed clustering with consolidation, push via WebSub, source authority and diversity in ranking, snapshot-based stable pagination, personalisation as re-ranking a shared candidate pool, breaking-news resilience with stale-while-revalidate. |
+
+## Common mistakes
+
+- **Crawling homepages** constantly instead of using feeds and conditional requests.
+- Treating each article as its own feed item, so the front page shows **the same event ten times**.
+- Exact-hash dedupe only, which misses republished wire stories.
+- Hourly **batch** clustering that fails the freshness requirement.
+- Computing a **feed per user** on every request, or fanning out every article to every user.
+- Offset pagination over a list that re-ranks every minute.
+
+<Quiz questions={[
+  { q: "Why poll RSS feeds with conditional GETs (ETag / If-Modified-Since)?", options: ["To get the full site", "Unchanged feeds return 304 with no body, making frequent polling cheap for both sides", "Feeds require it", "To skip robots.txt"], answer: 1, explanation: "Most polls find nothing new; conditional requests make that almost free." },
+  { q: "A wire story is republished by 200 outlets with small edits. Which technique detects them as near-duplicates?", options: ["Exact SHA-256 of the HTML", "SimHash or MinHash with LSH over the article text", "Comparing URLs", "Comparing publish times"], answer: 1, explanation: "Similarity hashes map near-identical documents to nearby fingerprints." },
+  { q: "Why restrict story clustering to a recent time window?", options: ["To save storage", "So new articles don't attach to old, unrelated stories that share topics or entities", "Vector indexes can't store old data", "It makes ranking slower"], answer: 1, explanation: "News events are bounded in time; a window keeps clusters coherent." },
+  { q: "How do you serve 30k feed requests a second during breaking news?", options: ["Compute each user's feed on demand", "Precompute ~2,000 shared snapshots and cache responses at the CDN with stale-while-revalidate", "Scale the database vertically", "Email the feed"], answer: 1, explanation: "Few distinct feeds means near-perfect cacheability." },
+  { q: "Why include a snapshot ID in the pagination cursor?", options: ["For analytics only", "Rankings change every minute; paging within one snapshot avoids repeated or skipped stories", "To encrypt the feed", "Cursors require IDs"], answer: 1, explanation: "A fixed snapshot gives consistent pages while rankings update." }
+]} />
+
+## Related
+
+- [Web crawler](/learn/hld/web-crawler/) · [News feed](/learn/hld/news-feed/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/) · [Vector databases](/learn/hld/vector-databases/) · [Kafka](/learn/hld/kafka/) · [Caching](/learn/hld/caching/) · [Post search](/learn/hld/post-search/)
