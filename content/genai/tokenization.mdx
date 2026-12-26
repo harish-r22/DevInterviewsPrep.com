@@ -1,0 +1,154 @@
+---
+title: Tokenization
+description: How LLMs turn text into tokens, covering why subwords beat characters and words, byte-pair encoding step by step, WordPiece, Unigram and SentencePiece, byte-level fallback, vocabulary size trade-offs, special tokens and chat templates, multilingual and code costs, and the bugs tokenization causes.
+track: genai
+type: concept
+difficulty: easy
+tags: [tokenization, bpe, sentencepiece, vocabulary, cost]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Models read **tokens**, not characters or words. Modern tokenizers use **subwords**: frequent words are one token, rare words split into pieces, and anything can fall back to **bytes**, so there's never an unknown token.
+- **Byte-pair encoding (BPE)** builds the vocabulary by repeatedly **merging the most frequent adjacent pair** of symbols in a training corpus. Variants include WordPiece and Unigram (often via SentencePiece).
+- **Vocabulary size** trades off sequence length against embedding size: bigger vocabularies give shorter sequences (cheaper attention, more text per context window) but larger embedding and output matrices. Modern models use **~100k–250k** tokens.
+- Tokens are the unit of **cost, latency and context length**. English averages **~4 characters per token**. Other languages and code can take **2–4× more tokens** for the same content.
+- Tokenization explains many odd behaviours: trouble **counting letters**, **arithmetic** on oddly split numbers, sensitivity to **leading spaces**, and **glitch tokens**.
+</TLDR>
+
+## 1. Why not characters or words?
+
+A model needs a fixed vocabulary of units, each with its own embedding.
+
+| Approach | Pros | Cons |
+|---|---|---|
+| **Characters** (or bytes) | Tiny vocabulary, never unknown | Very long sequences: attention cost grows with length squared; the model must learn spelling from scratch |
+| **Words** | Short sequences, meaningful units | Huge vocabulary (millions of forms: run, runs, running, typos, names); unknown words; poor for languages without spaces |
+| **Subwords** | Short sequences for common text, never unknown, shares pieces across related words | Splits are statistical, not linguistic; some odd artefacts |
+
+Subwords win: "tokenization" might be `token` + `ization`, sharing `ization` with "organization" and "realization", while a rare chemical name breaks into smaller pieces, down to bytes if needed.
+
+## 2. Byte-pair encoding, step by step
+
+BPE learns its vocabulary from a training corpus.
+
+1. Start with a base vocabulary of individual **bytes** (256 symbols), so any text can be represented.
+2. Split the corpus into symbols. Count every **adjacent pair**.
+3. **Merge the most frequent pair** into a new symbol, add it to the vocabulary, and record the merge rule.
+4. Repeat until the vocabulary reaches the target size, say 100,000.
+
+A tiny example with the corpus `low lower lowest`:
+
+```text
+start:   l o w   l o w e r   l o w e s t
+merge 1: (l,o) most frequent   → lo w   lo w e r   lo w e s t
+merge 2: (lo,w)                → low    low e r    low e s t
+merge 3: (low,e)               → low    lowe r     lowe s t
+...
+```
+
+To **tokenize new text**, apply the learned merges in the same order. Frequent words end up as single tokens, and rare ones as several.
+
+**Pre-tokenization.** Before BPE, text is usually split by a regular expression into chunks (words, numbers, punctuation, whitespace), so merges never cross those boundaries. This matters: it determines, for example, whether numbers are split into single digits or chunks of up to three digits, which affects arithmetic.
+
+**Byte-level BPE** (used by GPT-style models) works on UTF-8 bytes, so emoji, any script and binary-looking strings are all representable. There are no unknown tokens. A rare character simply costs several byte tokens.
+
+## 3. Other algorithms
+
+| Algorithm | How it builds the vocabulary | Notes |
+|---|---|---|
+| **BPE** | Greedy frequency-based merges | Most common today (GPT family, Llama family) |
+| **WordPiece** | Merges chosen by how much they increase the likelihood of the corpus, not raw frequency | BERT and its descendants; marks word continuations with `##` |
+| **Unigram LM** | Starts with a large vocabulary and **prunes** tokens that least reduce likelihood; tokenization picks the most probable segmentation | Allows sampling alternative segmentations ("subword regularisation") for robustness |
+| **SentencePiece** | A library, not an algorithm: implements BPE or Unigram directly on raw text, treating spaces as a visible symbol (`▁`) | Language-agnostic; no pre-splitting on spaces, which suits Chinese, Japanese and Thai |
+
+You don't need to implement these in an interview, but you should explain BPE and know that the others exist and why (likelihood-based selection, and handling languages without spaces).
+
+## 4. Vocabulary size trade-offs
+
+| Bigger vocabulary (e.g. 200k) | Smaller vocabulary (e.g. 32k) |
+|---|---|
+| Shorter sequences: more text fits in the context window, fewer decode steps, cheaper attention | Longer sequences |
+| Larger embedding and output matrices: 200k × 8,192 hidden ≈ 1.6B parameters each in a large model | Smaller matrices |
+| Better coverage of many languages and code | Non-English text fragments into many tokens |
+| Rare tokens get few training examples, so their embeddings are undertrained | Every token is well trained |
+| The softmax over the vocabulary costs more per step | Cheaper output layer |
+
+The trend has been toward **larger vocabularies** (32k in early open models, 100k–250k now), mainly for multilingual efficiency and code.
+
+## 5. Special tokens and chat templates
+
+Beyond text pieces, vocabularies include **special tokens** with structural meaning:
+- **Beginning / end of sequence** (`<bos>`, `<eos>`).
+- **Role markers** for chat: tokens that mark where a system, user or assistant message starts and ends.
+- **End of turn:** generation stops when the model emits it.
+- **Tool calls, images, padding**, and more.
+
+A **chat template** turns a list of messages into a single token sequence the model was trained on, for example (schematically):
+
+```text
+<|start|>system<|sep|>You are a helpful assistant.<|end|>
+<|start|>user<|sep|>What's 2+2?<|end|>
+<|start|>assistant<|sep|>
+```
+
+The model then generates the assistant's reply until it emits the end-of-turn token. **Using the wrong template** for a model (common when serving open models) causes subtle quality loss: the model sees a format it wasn't trained on.
+
+**Security note:** if user text could contain the literal strings of special tokens and the system tokenizes them as **real** special tokens, a user could fake a system message. Tokenizers must treat user text as plain text. See [LLM security](/learn/genai/llm-security/).
+
+## 6. Tokens as the unit of cost, latency and context
+
+- **Pricing** is per input token and per output token (output usually costs several times more).
+- **Latency:** output tokens are generated one at a time, so output length dominates response time.
+- **Context window:** measured in tokens, covering the system prompt, history, retrieved documents **and** the response.
+
+Rules of thumb for English: **~4 characters per token**, **~0.75 words per token** (so ~1.3 tokens per word). A 1,000-word page is about 1,300 tokens.
+
+**The multilingual tax.** Tokenizers are trained on data that's mostly English, so other languages often take more tokens for the same meaning: **1.5–3×** for many European and Asian languages, and more for low-resource scripts. That means higher cost, slower responses and less effective context for those users. Larger, multilingual-balanced vocabularies reduce the gap.
+
+**Code** has lots of whitespace and symbols. Modern tokenizers include tokens for runs of spaces and common code fragments, to keep code efficient.
+
+<Callout type="tip">
+In a system design or cost question, always **count tokens, not words or characters**, and remember the response counts against the context window too.
+</Callout>
+
+## 7. Bugs and oddities caused by tokenization
+
+| Symptom | Cause |
+|---|---|
+| Can't count the r's in "strawberry" | The word is one or two tokens; the model never sees individual letters directly |
+| Arithmetic errors on long numbers | Numbers split into inconsistent chunks (`1234` vs. `12` + `34`), so place value isn't aligned. Tokenizers that split digits individually help |
+| `"hello"` vs `" hello"` behave differently | A leading space is part of the token: `" hello"` and `"hello"` are **different tokens** |
+| Trailing spaces in prompts degrade output | The prompt ends mid-token; the model expected the space to start the next token |
+| **Glitch tokens** that produce bizarre output | Tokens that were in the tokenizer's training data (usernames, boilerplate) but almost never in the model's training data, so their embeddings are essentially untrained |
+| Reversing or spelling words is hard | Same root cause as letter counting |
+
+These come up in interviews as "why can't a model do X?" questions. Answering "tokenization" with a clear explanation is a strong signal.
+
+## 8. Practical engineering notes
+
+- **Always use the model's own tokenizer** to count tokens. Different model families tokenize the same text differently, and estimates from one don't transfer exactly to another.
+- **Budget the context:** count tokens for system prompt + history + retrieved text, and reserve space for the maximum response.
+- **Truncate on token boundaries,** never by characters, and preferably at sentence or message boundaries.
+- **Streaming:** a token can end in the middle of a multi-byte UTF-8 character (an emoji, say). Clients must buffer incomplete bytes before displaying them.
+- **Changing tokenizers requires retraining** (at least the embeddings). You can't swap the tokenizer of a trained model.
+
+<Callout type="warning" title="Common mistakes">
+- Estimating cost or context use in **words**.
+- Assuming the same text costs the same tokens in every language.
+- Truncating text by characters, splitting tokens or UTF-8 sequences.
+- Using a different chat template than the model was trained with.
+</Callout>
+
+<Quiz questions={[
+  { q: "How does BPE build its vocabulary?", options: ["By picking random substrings", "By repeatedly merging the most frequent adjacent pair of symbols in a corpus", "From a dictionary of English words", "By splitting text into characters only"], answer: 1, explanation: "Greedy frequency-based merges grow the vocabulary from bytes up." },
+  { q: "Why do byte-level tokenizers never produce 'unknown' tokens?", options: ["They ignore rare characters", "Any text is a sequence of bytes, and every byte is in the base vocabulary", "They use a huge dictionary", "Unknown text is deleted"], answer: 1, explanation: "Falling back to bytes guarantees coverage of any input." },
+  { q: "What's a downside of a very large vocabulary?", options: ["Longer sequences", "Bigger embedding and output matrices, and rare tokens with undertrained embeddings", "It can't handle code", "Softmax becomes cheaper"], answer: 1, explanation: "Shorter sequences come at the cost of larger matrices and sparser training per token." },
+  { q: "Why might a Hindi or Thai user pay more for the same request than an English user?", options: ["Different prices per language", "The tokenizer splits their text into more tokens for the same meaning", "The model runs slower for them", "They get longer answers"], answer: 1, explanation: "English-heavy tokenizer training makes other scripts less efficient." },
+  { q: "Why do LLMs struggle to count letters in a word?", options: ["They can't count", "They process tokens that may cover several letters, so individual characters aren't directly represented", "Letters are removed by the tokenizer", "Because of temperature"], answer: 1, explanation: "Character structure is hidden inside tokens." }
+]} />
+
+## Related
+
+- [How LLMs work](/learn/genai/how-llms-work/) · [Embeddings](/learn/genai/embeddings/) · [Long context](/learn/genai/long-context/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [LLM security](/learn/genai/llm-security/)

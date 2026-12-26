@@ -1,0 +1,102 @@
+---
+title: Introduction & How to Prepare
+description: What GenAI and LLM interviews actually test, the kinds of questions you'll get at each level, how this track is organised, and a study plan that builds real understanding rather than memorised buzzwords.
+track: genai
+type: concept
+difficulty: easy
+tags: [interviews, llm, study-plan, genai]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- GenAI interviews test three layers: **how models work** (tokens, attention, training), **how to run them** (sampling, latency, cost, memory), and **how to build reliable products on them** (prompting, structured output, evaluation, safety).
+- Interviewers rarely want derivations. They want **mechanisms and trade-offs**: *why* the KV cache exists, *when* LoRA beats full fine-tuning, *what* goes wrong with long contexts.
+- Expect back-of-the-envelope maths: **memory for weights and KV cache**, **tokens per second**, **cost per request**. This track teaches the handful of formulas you need.
+- The strongest signal is connecting theory to engineering decisions: "This is a decode-bound workload, so batching and quantization matter more than a bigger GPU."
+- Read the Foundations section in order. The other sections can be read in any order once you have the foundations.
+</TLDR>
+
+## 1. What these interviews look like
+
+GenAI questions now show up in several kinds of interview:
+
+| Interview | What you're asked | What's being tested |
+|---|---|---|
+| **ML / AI engineer concepts round** | "Explain attention." "What's the difference between RLHF and DPO?" "Why do LLMs hallucinate?" | Accurate mental models, not jargon |
+| **Applied LLM / product engineering** | "How would you make this extraction pipeline reliable?" "How do you evaluate a chatbot?" | Prompting, structured output, evals, failure handling |
+| **LLM systems / infrastructure** | "Why is decode memory-bound?" "How much GPU memory does a 70B model need?" "How does continuous batching work?" | Serving maths and optimisation |
+| **GenAI system design** | "Design a customer support assistant." "Design ChatGPT." | Combining all of the above (see the [GenAI system design](/learn/genai-design/) track) |
+| **Research-leaning roles** | Derivations, scaling laws, training stability, recent papers | Depth, plus the ability to reason about open problems |
+
+Most candidates get the **concepts** and **applied** rounds. This track prepares you for those first, with enough systems depth to handle infrastructure follow-ups.
+
+## 2. What "good" sounds like
+
+Take the question: *"What is the KV cache?"*
+
+- **Weak:** "It caches keys and values to make inference faster."
+- **Good:** "During generation, each new token attends to every previous token. Without caching, we'd recompute the keys and values for the whole sequence at every step. The KV cache stores them, so each step only computes K and V for the new token."
+- **Strong:** the good answer, plus: "The cost is memory. It grows with layers × KV heads × head dimension × sequence length × batch size. For long contexts it can exceed the model weights, which is why grouped-query attention, paged KV cache and KV quantization exist, and why KV cache size, not compute, usually limits how many requests a GPU can serve at once."
+
+The strong answer explains the **mechanism**, the **cost**, and **what engineering decisions follow**. That's the pattern to practise for every topic.
+
+## 3. How this track is organised
+
+| Section | Pages | Why it matters |
+|---|---|---|
+| **Foundations** | [How LLMs work](/learn/genai/how-llms-work/), [Tokenization](/learn/genai/tokenization/), [Embeddings](/learn/genai/embeddings/), [Attention](/learn/genai/attention/), [Transformer architecture](/learn/genai/transformer-architecture/) | Everything else builds on these |
+| **Training** | [Pretraining & scaling laws](/learn/genai/pretraining/), [Fine-tuning](/learn/genai/fine-tuning/), [LoRA](/learn/genai/peft-lora/), [Alignment](/learn/genai/alignment/) | How models get their abilities and behaviour |
+| **Inference** | [Decoding & sampling](/learn/genai/decoding-sampling/), [Inference optimization](/learn/genai/inference-optimization/), [Quantization](/learn/genai/quantization/), [Long context](/learn/genai/long-context/) | Latency, cost, memory: what you deal with in production |
+| **Applying LLMs** | [Prompting](/learn/genai/prompt-engineering/), [Structured outputs](/learn/genai/structured-outputs/), [Reasoning models](/learn/genai/reasoning-models/), [Hallucinations](/learn/genai/hallucinations/), [Evaluation](/learn/genai/evaluation/), [Multimodal](/learn/genai/multimodal/), [Security](/learn/genai/llm-security/) | Building products that work reliably |
+
+Related tracks go further on specific areas: [RAG](/learn/rag/), [Agentic AI](/learn/agents/) and [MCP](/learn/mcp/).
+
+## 4. The numbers worth memorising
+
+A few figures come up again and again. Each is explained on its own page.
+
+| Quantity | Rule of thumb |
+|---|---|
+| Tokens per English word | ~1.3 (about 4 characters per token) |
+| Weight memory | parameters × bytes per parameter: **2 bytes in FP16/BF16**, 1 in INT8, 0.5 in INT4. A 7B model in BF16 is ~14 GB. |
+| Training compute | **~6 × parameters × training tokens** FLOPs |
+| Inference compute | **~2 × parameters** FLOPs per generated token |
+| KV cache per token | 2 × layers × KV heads × head dim × bytes |
+| Compute-optimal data (Chinchilla) | **~20 tokens per parameter**, though modern models train far past this |
+| Full fine-tuning memory with Adam | **~16 bytes per parameter** (weights, gradients, optimizer states, mixed precision) |
+
+## 5. A study plan
+
+**Week 1: Foundations.** Read the five Foundations pages in order. Then explain each concept aloud, as if to a colleague, without notes. If you can't explain *why* attention is scaled by √d, or *why* models use subword tokens, re-read that part.
+
+**Week 2: Training and inference.** Focus on the trade-offs: full fine-tuning vs. LoRA, RLHF vs. DPO, quantization levels, batching strategies. Work through the memory and compute calculations on each page by hand.
+
+**Week 3: Applying LLMs.** These are the most common interview topics for product-facing roles. For each page, think of a project you've built or could build, and how the ideas apply.
+
+**Ongoing:**
+- Use the [Q&A bank](/questions/) for spaced repetition. Mark questions you know, and come back to the rest.
+- Build something small: a structured extraction tool with an evaluation set, or a quantized model running locally. Interviewers can tell the difference between people who have read about LLMs and people who have used them.
+- Follow major model releases at a high level (what changed and why it matters), but don't chase every paper.
+
+<Callout type="interview">
+When you don't know something, reason from first principles out loud: "I haven't used that technique, but if it reduces the KV cache, I'd expect it to help most for long contexts and large batches, at some cost to quality." Interviewers value sound reasoning more than recall.
+</Callout>
+
+## 6. Common mistakes
+
+- **Buzzword answers:** naming techniques (LoRA, RAG, CoT) without explaining the mechanism or when they apply.
+- **Treating the model as magic:** not knowing that it predicts tokens one at a time, which explains most of its behaviour, including hallucinations and why output length drives latency.
+- **Ignoring cost and latency:** proposing a 400B model for a task a small fine-tuned model would do well.
+- **No evaluation story:** claiming a prompt or fine-tune "works better" without saying how you'd measure it.
+- **Outdated facts:** the field moves fast. State facts as "as of recent models" and focus on durable principles.
+
+<Quiz questions={[
+  { q: "Roughly how much memory do the weights of a 7B-parameter model need in BF16?", options: ["~3.5 GB", "~14 GB", "~28 GB", "~56 GB"], answer: 1, explanation: "BF16 uses 2 bytes per parameter: 7B × 2 = 14 GB." },
+  { q: "What usually distinguishes a strong answer to an LLM concept question?", options: ["Naming the most papers", "Explaining the mechanism, its cost, and the engineering decisions that follow", "Using the most technical jargon", "Giving the shortest possible answer"], answer: 1, explanation: "Mechanism, cost and consequences show real understanding." },
+  { q: "About how many FLOPs does generating one token take for a dense model with N parameters?", options: ["~N", "~2N", "~6N", "~N²"], answer: 1, explanation: "Each parameter contributes a multiply and an add per token in the forward pass." }
+]} />
+
+## Related
+
+- [How LLMs work](/learn/genai/how-llms-work/) · [Q&A bank](/questions/) · [GenAI system design](/learn/genai-design/) · [Chat assistant (ChatGPT) design](/learn/hld/chatgpt/)

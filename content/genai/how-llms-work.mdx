@@ -1,0 +1,165 @@
+---
+title: How LLMs Work
+description: An end-to-end mental model of large language models, covering next-token prediction, the path from text to probabilities, autoregressive generation, the training pipeline from pretraining to post-training, what parameters store, emergent abilities, and the behaviours that follow from the design.
+track: genai
+type: concept
+difficulty: easy
+tags: [llm, transformers, next-token-prediction, pretraining, fundamentals]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An LLM is a function that takes a sequence of **tokens** and returns a **probability distribution over the next token**. That's all it does.
+- Generation is **autoregressive**: pick a token from the distribution, append it, run again. Output length drives latency, and every token conditions on everything before it.
+- Inside: tokens become **embedding vectors**, pass through a stack of **transformer blocks** (attention mixes information between positions, feed-forward layers transform each position), and a final layer maps the last position to **logits** over the vocabulary.
+- Models are built in stages: **pretraining** on trillions of tokens of text (knowledge and language), then **post-training** (instruction tuning and preference optimisation) that turns a text predictor into a helpful assistant.
+- Many surprising behaviours follow from "predict the next token": **hallucination** (fluent but unsupported text), **sensitivity to prompt wording**, weakness at **character-level tasks**, and **no memory** between calls except what's in the context.
+</TLDR>
+
+## 1. The one-sentence definition
+
+A large language model estimates:
+
+```text
+P(next token | all previous tokens)
+```
+
+Give it "The capital of France is", and it returns a probability for every token in its vocabulary (often 100k–200k of them): maybe 0.92 for " Paris", 0.02 for " a", and tiny probabilities for everything else. Everything an LLM does, from answering questions to writing code to solving maths problems, is built from repeating this prediction.
+
+This sounds too simple to produce intelligent-seeming behaviour. The key insight from the last decade is that **predicting text well requires modelling what produced the text**: facts about the world, grammar, reasoning steps, the intent of the writer. A model trained to predict the next token of a physics textbook has to learn something about physics to do it well.
+
+## 2. From text to probabilities
+
+```mermaid
+flowchart LR
+  T[Text] --> TK[Tokenizer<br/>text to token IDs]
+  TK --> E[Embedding lookup<br/>ID to vector]
+  E --> B1[Transformer block 1<br/>attention + feed-forward]
+  B1 --> B2[...]
+  B2 --> BN[Transformer block N]
+  BN --> H[Output head<br/>vector to logits]
+  H --> S[Softmax<br/>probabilities]
+  S --> P[Pick next token]
+```
+
+1. **Tokenization.** Text is split into **tokens**: common words, word pieces, punctuation, bytes. "unbelievable" might become `un`, `believ`, `able`. Each token has an integer ID. See [tokenization](/learn/genai/tokenization/).
+2. **Embedding.** Each ID is looked up in an **embedding table**, giving a vector of a few thousand numbers (the **hidden size**, `d_model`). Position information is added or applied too. See [embeddings](/learn/genai/embeddings/).
+3. **Transformer blocks.** The vectors pass through dozens of identical blocks (32 in a typical 7B model, 80+ in large ones). Each block has:
+   - **Attention:** each position gathers information from earlier positions. "It" can look back at the noun it refers to. See [attention](/learn/genai/attention/).
+   - **Feed-forward network (MLP):** transforms each position independently. Much of the model's stored knowledge is thought to live here.
+   - **Residual connections and normalisation**, which keep training stable across many layers.
+4. **Output head.** The final vector at the **last position** is multiplied by a matrix to produce one score (**logit**) per vocabulary token.
+5. **Softmax** turns logits into probabilities that sum to 1.
+6. **Decoding** picks a token: the most likely one, or a sample with some randomness. See [decoding & sampling](/learn/genai/decoding-sampling/).
+
+## 3. Autoregressive generation
+
+To generate a reply, the model runs this loop:
+
+```text
+tokens = tokenize(prompt)
+repeat:
+    probs = model(tokens)               # distribution over next token
+    next  = sample(probs)               # greedy, temperature, top-p...
+    if next == END_OF_TURN: stop
+    tokens.append(next)
+    stream next to the user
+```
+
+Consequences worth stating in interviews:
+- **Latency scales with output length.** A 1,000-token answer needs 1,000 sequential steps. Each step can't start until the previous token is chosen. That's why responses stream, and why "be concise" lowers latency and cost.
+- **Two phases:** processing the prompt (**prefill**) handles all input tokens in parallel. Generating (**decode**) is one token per step. They have very different performance characteristics. See [inference optimization](/learn/genai/inference-optimization/).
+- **No going back.** Once a token is emitted, the model conditions on it. An early mistake can derail everything after it. Reasoning models partly address this by "thinking" before answering. See [reasoning models](/learn/genai/reasoning-models/).
+- **The KV cache:** each step only adds one token, so the model caches the attention keys and values computed for earlier tokens instead of recomputing them.
+
+## 4. How models are trained
+
+```mermaid
+flowchart LR
+  D[Trillions of tokens<br/>web, books, code] --> PT[Pretraining<br/>next-token prediction]
+  PT --> BASE[Base model<br/>continues any text]
+  BASE --> SFT[Supervised fine-tuning<br/>instruction / response pairs]
+  SFT --> PO[Preference optimisation<br/>RLHF, DPO, RL on tasks]
+  PO --> CHAT[Assistant model]
+```
+
+**Pretraining** ([details](/learn/genai/pretraining/)). The model reads trillions of tokens and learns to predict each next token. The loss is **cross-entropy**: the negative log-probability the model assigned to the correct next token, averaged over all positions. This is by far the most expensive stage, taking thousands of GPUs for weeks to months. The result is a **base model**: give it the start of a document and it continues it plausibly. Ask it a question and it might continue with more questions, because that's what text on the internet often does.
+
+**Supervised fine-tuning (SFT)** ([details](/learn/genai/fine-tuning/)). Train on curated examples of instructions and good responses, so the model learns the **assistant format**: answer the question, follow the instruction, stop at the end of the turn.
+
+**Preference optimisation** ([details](/learn/genai/alignment/)). Humans (or models) compare responses, and the model is trained to prefer the better ones, using RLHF, DPO and related methods. This shapes helpfulness, honesty, tone and refusal of harmful requests. Modern models also use **reinforcement learning on verifiable tasks** (maths, code with tests) to strengthen reasoning.
+
+<Callout type="tip">
+A useful one-liner: **pretraining gives the model knowledge and skills; post-training decides how it uses them.** Most of what feels like the model's "personality" comes from post-training.
+</Callout>
+
+## 5. What the parameters actually store
+
+A "7B model" has 7 billion learned numbers (weights). Roughly:
+- **Embedding and output matrices:** vocabulary size × hidden size each (often tied or shared).
+- **Attention weights:** projections that produce queries, keys, values and outputs, in every layer.
+- **Feed-forward weights:** usually the majority of parameters, about two-thirds in a standard transformer.
+
+Weights aren't a database of facts. Knowledge is stored **distributed** across many weights, in a compressed, lossy form. This is why:
+- Models know popular facts reliably and rare facts unreliably.
+- They can't tell you *where* they learned something.
+- Updating a single fact without side effects is hard. Retrieval (see [RAG](/learn/rag/)) is the practical way to give models fresh or specific knowledge.
+
+**Model size and memory:** parameters × bytes per parameter. In BF16 (2 bytes), a 7B model is ~14 GB, and a 70B model ~140 GB, more than one 80 GB GPU. That's why [quantization](/learn/genai/quantization/) and multi-GPU serving matter.
+
+## 6. Dense models and mixture of experts
+
+- **Dense models** use every parameter for every token.
+- **Mixture-of-experts (MoE)** models replace each feed-forward layer with many "expert" networks and a small **router** that sends each token to only a few of them (say 2 of 64). The model can have huge **total** parameters (knowledge capacity) while using a fraction of them per token (**active** parameters, which set compute cost).
+  - Trade-off: all experts must still sit in memory, so MoE saves **compute**, not **memory**. Routing also complicates training (load balancing between experts) and serving (experts spread across GPUs).
+
+## 7. Behaviours that follow from the design
+
+| Behaviour | Why it happens |
+|---|---|
+| **Hallucination** | The model produces the most plausible continuation, not a verified fact. When it doesn't know, a fluent guess often scores higher than "I don't know". See [hallucinations](/learn/genai/hallucinations/). |
+| **Sensitivity to wording** | Different prompts put the model in different parts of its learned distribution. Small changes can shift outputs. |
+| **Bad at counting letters** | The model sees tokens, not characters. "strawberry" may be one or two tokens, so its letters aren't directly visible. |
+| **No memory between calls** | The model is stateless. "Memory" in a chat product is the app resending history, or retrieving it, inside the context window. |
+| **Knowledge cutoff** | It only knows what was in its training data, up to a date. |
+| **Arithmetic slips** | Multi-digit maths needs exact step-by-step computation. Letting the model reason step by step, or call a calculator tool, helps a lot. |
+| **Context limits** | Attention cost and memory grow with sequence length, so models have a maximum context, and quality can degrade within very long contexts. See [long context](/learn/genai/long-context/). |
+
+## 8. Emergent abilities and in-context learning
+
+As models scale, they show abilities nobody explicitly trained:
+- **In-context learning:** given a few examples in the prompt, the model performs a new task with no weight updates. "Few-shot prompting" relies on this.
+- **Instruction following, translation, code generation, step-by-step reasoning:** all improve sharply with scale, data quality and post-training.
+
+Whether these abilities appear "suddenly" or improve smoothly is debated: some apparent jumps reflect how the ability is measured. The practical point stands: bigger, better-trained models do things smaller ones can't, which is why there's a trade-off between capability and cost in every product decision.
+
+## 9. Interview playbook
+
+When asked "how does an LLM work?", walk through, in about two minutes:
+1. **Objective:** predicts the next token, trained on huge amounts of text.
+2. **Pipeline:** tokens, embeddings, transformer blocks (attention + feed-forward), logits, softmax, sampling.
+3. **Generation:** autoregressive, one token at a time, with a KV cache.
+4. **Training stages:** pretraining, then SFT, then preference optimisation.
+5. **One or two consequences:** hallucination, latency proportional to output length.
+
+Then let the interviewer choose where to go deeper.
+
+<Callout type="warning" title="Common mistakes">
+- Saying the model "looks things up" or "understands" in a human sense, without explaining what it actually computes.
+- Forgetting the distinction between a **base model** and an **instruction-tuned** model.
+- Claiming the model "remembers" previous conversations by itself.
+- Confusing **total** and **active** parameters for MoE models.
+</Callout>
+
+<Quiz questions={[
+  { q: "What does an LLM output at each step?", options: ["A full sentence", "A probability distribution over the next token", "A database query", "A single fixed word"], answer: 1, explanation: "The model produces logits for every vocabulary token, turned into probabilities by softmax." },
+  { q: "Why does a longer answer take proportionally longer to generate?", options: ["The network gets bigger", "Generation is autoregressive: each token requires a sequential forward step that depends on the previous token", "Longer answers use a different model", "Tokenization is slow"], answer: 1, explanation: "Decode is inherently sequential, one token per step." },
+  { q: "What's the main difference between a base model and an assistant model?", options: ["Base models are bigger", "The assistant has had post-training (SFT and preference optimisation) to follow instructions and respond helpfully", "Base models can't generate text", "They use different tokenizers"], answer: 1, explanation: "Pretraining gives knowledge; post-training shapes behaviour." },
+  { q: "A mixture-of-experts model has 400B total and 40B active parameters. What does 'active' determine?", options: ["Memory needed for weights", "Compute per token", "Vocabulary size", "Context length"], answer: 1, explanation: "Only active experts run per token; all experts still occupy memory." },
+  { q: "Why do LLMs often fail at counting letters in a word?", options: ["They can't do maths", "They see tokens, not characters, so individual letters aren't directly visible", "Letters aren't in the training data", "Softmax removes letters"], answer: 1, explanation: "Tokenization hides character-level structure." }
+]} />
+
+## Related
+
+- [Tokenization](/learn/genai/tokenization/) · [Attention](/learn/genai/attention/) · [Transformer architecture](/learn/genai/transformer-architecture/) · [Pretraining](/learn/genai/pretraining/) · [Decoding & sampling](/learn/genai/decoding-sampling/) · [Hallucinations](/learn/genai/hallucinations/)

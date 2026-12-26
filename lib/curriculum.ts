@@ -127,6 +127,62 @@ export const curriculum: Partial<Record<TrackSlug, CurriculumSection[]>> = {
       ],
     },
   ],
+  genai: [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "What GenAI interviews cover and how to use this track.",
+      items: [{ slug: "introduction", title: "Introduction & how to prepare" }],
+    },
+    {
+      id: "foundations",
+      title: "Foundations",
+      description: "How a large language model turns text into predictions, from tokens to transformer blocks.",
+      items: [
+        { slug: "how-llms-work", title: "How LLMs work" },
+        { slug: "tokenization", title: "Tokenization" },
+        { slug: "embeddings", title: "Embeddings & positional encoding" },
+        { slug: "attention", title: "Attention" },
+        { slug: "transformer-architecture", title: "The transformer architecture" },
+      ],
+    },
+    {
+      id: "training",
+      title: "Training",
+      description: "How models are pretrained, scaled, adapted and aligned.",
+      items: [
+        { slug: "pretraining", title: "Pretraining & scaling laws" },
+        { slug: "fine-tuning", title: "Fine-tuning" },
+        { slug: "peft-lora", title: "Parameter-efficient fine-tuning (LoRA)" },
+        { slug: "alignment", title: "Alignment: RLHF, DPO & beyond" },
+      ],
+    },
+    {
+      id: "inference",
+      title: "Inference",
+      description: "How text is generated, and how to make generation fast and cheap.",
+      items: [
+        { slug: "decoding-sampling", title: "Decoding & sampling" },
+        { slug: "inference-optimization", title: "Inference optimization" },
+        { slug: "quantization", title: "Quantization & distillation" },
+        { slug: "long-context", title: "Long context" },
+      ],
+    },
+    {
+      id: "applying-llms",
+      title: "Applying LLMs",
+      description: "Getting reliable, safe, measurable results from models in real products.",
+      items: [
+        { slug: "prompt-engineering", title: "Prompt engineering" },
+        { slug: "structured-outputs", title: "Structured outputs & tool calling" },
+        { slug: "reasoning-models", title: "Reasoning models" },
+        { slug: "hallucinations", title: "Hallucinations" },
+        { slug: "evaluation", title: "Evaluating LLMs" },
+        { slug: "multimodal", title: "Multimodal models" },
+        { slug: "llm-security", title: "LLM security" },
+      ],
+    },
+  ],
 };
 
 export const getCurriculum = (track: string) => curriculum[track as TrackSlug];

@@ -1,0 +1,154 @@
+---
+title: Embeddings & Positional Encoding
+description: How LLMs represent tokens and positions as vectors, covering the embedding table, what embedding geometry captures, contextual vs. static embeddings, tied input and output embeddings, why attention needs position information, sinusoidal, learned, relative, RoPE and ALiBi encodings, context extension, and text embedding models used for search and RAG.
+track: genai
+type: concept
+difficulty: medium
+tags: [embeddings, positional-encoding, rope, alibi, vectors, retrieval]
+order: 30
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An **embedding table** maps each token ID to a learned vector of size `d_model` (thousands of dimensions). Similar tokens end up with similar vectors, and **directions** in the space can encode meaning.
+- Inside the model, vectors become **contextual**: after a few layers, "bank" in "river bank" and "bank account" are represented differently. Static word vectors can't do that.
+- **Attention ignores order** unless you add position information. Options: **sinusoidal** or **learned absolute** positions (older), **relative** schemes, and today's defaults, **RoPE** (rotate queries and keys by position, so their dot product depends on relative distance) and **ALiBi** (a distance penalty on attention scores).
+- RoPE-based models can be **extended to longer contexts** after training by rescaling positions (position interpolation, NTK-aware scaling, YaRN) plus a little fine-tuning.
+- **Text embedding models** (for search and RAG) are a different use: they map a whole text to one vector, trained **contrastively** so related texts are close. Compare them with **cosine similarity**.
+</TLDR>
+
+## 1. The embedding table
+
+The model's first layer is a lookup table with one row per vocabulary token:
+
+```text
+E : vocab_size × d_model          e.g. 128,000 × 4,096 ≈ 524M parameters
+token ID 9906  →  E[9906]  →  a vector of 4,096 numbers
+```
+
+These vectors start random and are **learned** during training, like every other weight. Tokens used in similar contexts get pushed toward similar vectors, because that helps prediction.
+
+**Why vectors at all?** Neural networks work on continuous numbers. A vector lets the model represent many properties of a token at once (part of speech, topic, sentiment, language), and similarity becomes a geometric operation: the **dot product** or **cosine similarity** of two vectors.
+
+**Tied embeddings.** The output layer maps the final hidden vector back to vocabulary logits using another `vocab_size × d_model` matrix. Many models **tie** it to the input embedding (use the transpose of the same matrix). That saves parameters, which matters a lot in small models where embeddings can be 20–30% of the total. Large models often keep them separate.
+
+## 2. What embedding geometry captures
+
+The classic observation from word2vec-era embeddings: vector arithmetic captures relationships, roughly `king − man + woman ≈ queen`. Modern LLM embeddings are less clean to probe, but similar structure exists:
+- **Clusters:** related tokens (country names, programming keywords) sit near each other.
+- **Directions:** some directions correlate with properties like plurality, sentiment or language.
+- **Linear features:** research on interpretability finds many concepts are represented as directions in the hidden states of later layers too.
+
+**Static vs. contextual.**
+- Word2vec and GloVe give each word **one** vector, regardless of context. "Bank" has a single vector mixing its meanings.
+- In a transformer, the input embedding is static, but after attention layers mix in context, the **hidden state** at each position is **contextual**. By the middle layers, "bank" near "river" and "bank" near "loan" have very different representations.
+
+When someone says "LLM embeddings", ask which they mean: the input table, hidden states, or a dedicated text embedding model (section 6).
+
+## 3. Why transformers need position information
+
+Attention computes each position's output as a weighted sum over other positions, with weights from query–key dot products. Nothing in that computation depends on **where** tokens are. Shuffle the input tokens, and each token's attention output is the same, just shuffled. "Dog bites man" and "man bites dog" would look identical.
+
+So position must be injected. There are two broad families:
+- **Absolute:** each position gets its own signal, added to the token embedding.
+- **Relative:** attention between two positions depends on the **distance** between them, which generalises better and matches how language works (nearby words matter most, whatever their absolute position).
+
+## 4. Positional encoding schemes
+
+### Sinusoidal (the original transformer)
+
+Add a fixed vector to each position, made of sines and cosines at different frequencies:
+
+```text
+PE(pos, 2i)   = sin(pos / 10000^(2i / d_model))
+PE(pos, 2i+1) = cos(pos / 10000^(2i / d_model))
+```
+
+Low dimensions oscillate quickly (fine position), high dimensions slowly (coarse position). It needs no learned parameters, and the hope was that it would generalise to longer sequences. In practice, it extrapolates poorly beyond training lengths.
+
+### Learned absolute positions
+
+Learn a vector per position, up to a maximum (as in BERT and GPT-2). It's simple and works well within the trained length, but there's **no embedding at all** for positions beyond the maximum, so the context limit is hard.
+
+### Relative position biases
+
+Add a learned bias to attention scores depending on the distance between query and key positions (as in T5, with distances grouped into buckets). It generalises better, but adds some computation.
+
+### RoPE: rotary position embedding (the modern default)
+
+RoPE doesn't add anything to the embeddings. Instead, it **rotates** the query and key vectors by an angle proportional to their position, before the attention dot product:
+- Split each query and key vector into pairs of dimensions. Treat each pair as a 2D point and rotate it by `position × θᵢ`, where each pair has its own frequency θᵢ.
+- The dot product of a query rotated by `m × θ` and a key rotated by `n × θ` depends only on **m − n**, the relative distance. Absolute positions cancel out.
+
+Why it became the default (Llama, Mistral, Qwen and many others):
+- Relative-position behaviour for free, with **no extra parameters**.
+- Works cleanly with efficient attention kernels and the KV cache (keys are rotated once when cached).
+- Attention naturally decays somewhat with distance, a useful inductive bias.
+- It can be **stretched** to longer contexts after training (section 5).
+
+### ALiBi: attention with linear biases
+
+Add a penalty to each attention score proportional to the distance, `−slope × (i − j)`, with a different slope per head. Some heads focus locally (steep slope), others look far (shallow slope). There are no position embeddings at all. ALiBi extrapolates to somewhat longer sequences than it was trained on, though RoPE with scaling has become more common.
+
+| Scheme | Type | Extra parameters | Length generalisation | Used in |
+|---|---|---|---|---|
+| Sinusoidal | Absolute, added | None | Poor | Original transformer |
+| Learned | Absolute, added | max_len × d_model | None beyond max | BERT, GPT-2 |
+| Relative bias | Relative, on scores | Small | Moderate | T5 |
+| **RoPE** | Relative, rotation of Q and K | None | Good with scaling | Most modern LLMs |
+| ALiBi | Relative, on scores | None | Good extrapolation | Some open models |
+
+## 5. Extending the context window
+
+A model pretrained on 8k-token sequences sees rotation angles only up to 8k positions. Feed it 32k, and the high positions produce rotations it never saw, so quality collapses. Fixes for RoPE models:
+- **Position interpolation:** squeeze positions, so 32k positions map into the trained 0–8k range (divide positions by 4). The model sees familiar angles, at finer spacing. A short fine-tune on long sequences restores quality.
+- **NTK-aware scaling:** rescale the base frequency instead of all positions equally. Low-frequency dimensions (which encode long-range position) are stretched, high-frequency ones (local detail) are mostly preserved.
+- **YaRN** and similar methods combine frequency-dependent scaling with a temperature adjustment on attention. Good results with little fine-tuning data.
+
+That's how many models go from a short pretraining length to 128k+ contexts in a final, cheaper training stage. Having a long context window doesn't mean every part of it is used equally well. See [long context](/learn/genai/long-context/).
+
+## 6. Text embedding models for search and RAG
+
+A separate, very practical use of "embeddings": map a **whole piece of text** (a query, a sentence, a document chunk) to **one vector**, so semantically similar texts are close together. This is the basis of semantic search and [RAG](/learn/rag/).
+
+How they're built:
+- Usually an **encoder** transformer (bidirectional, BERT-style), or a decoder LLM adapted for the purpose, with a **pooling** step (the mean of token vectors, or a special token's vector) to produce one vector.
+- **Contrastive training:** pairs of related texts (a question and its answer, a title and its article) are pulled together, and unrelated texts in the batch pushed apart. The loss rewards the correct pair scoring higher than all the in-batch negatives. **Hard negatives** (texts that look relevant but aren't) make the model much better.
+
+Using them:
+- **Cosine similarity** (or the dot product of normalised vectors) measures closeness. Compare query and document embeddings from the **same model**: vectors from different models aren't comparable.
+- **Dimensions:** typically 384–3,072. More dimensions capture more nuance but cost more storage and search time. **Matryoshka** training lets you truncate a vector to its first N dimensions with graceful quality loss, trading accuracy for cost.
+- **Asymmetric retrieval:** queries are short and documents long. Many models expect a prefix or instruction ("query: …" vs. "passage: …") to embed each role correctly.
+- **Bi-encoders vs. cross-encoders:** embedding models encode query and document **separately** (fast: precompute document vectors). A **cross-encoder** reads them **together**, which is more accurate but must run per pair, so it's used to **rerank** the top results.
+
+See [vector databases](/learn/hld/vector-databases/) for how these vectors are indexed at scale.
+
+<Callout type="interview">
+A common interview trap: "Can I use the LLM's input embedding table for semantic search?" Not well. Those vectors represent single tokens without context and weren't trained to place similar **texts** close together. Use a purpose-trained text embedding model.
+</Callout>
+
+## 7. Interview playbook
+
+- Explain the embedding table as a **learned lookup**, and why vectors make similarity computable.
+- Explain **why position is needed** (attention is order-blind), then describe RoPE in one or two sentences: rotate Q and K by position so the score depends on relative distance.
+- Mention **context extension** by rescaling RoPE positions.
+- Keep **token embeddings** and **text embedding models** clearly separate, and know contrastive training and cosine similarity.
+
+<Callout type="warning" title="Common mistakes">
+- Saying attention "naturally knows" word order.
+- Mixing up token embeddings, hidden states and sentence embeddings.
+- Comparing vectors from two different embedding models.
+- Assuming a model handles any context length its positional scheme can technically encode.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why does a transformer need positional information?", options: ["To reduce memory", "Attention is order-agnostic: without positions, shuffled inputs produce shuffled but otherwise identical outputs", "Tokens have no meaning otherwise", "To speed up softmax"], answer: 1, explanation: "Nothing in the attention computation depends on token order by itself." },
+  { q: "What property makes RoPE a relative position scheme?", options: ["It adds a learned vector per position", "Rotating Q and K by position makes their dot product depend only on the distance between positions", "It removes attention", "It uses a dictionary of positions"], answer: 1, explanation: "Absolute rotations cancel, leaving relative distance." },
+  { q: "A RoPE model trained on 8k tokens must handle 32k. What's a standard approach?", options: ["Nothing; it works automatically", "Rescale positions (position interpolation, NTK or YaRN) and fine-tune briefly on long sequences", "Retrain the tokenizer", "Use a bigger vocabulary"], answer: 1, explanation: "Scaling maps long positions into the familiar range of rotation angles." },
+  { q: "How are text embedding models for retrieval typically trained?", options: ["Next-token prediction only", "Contrastively: related text pairs pulled together, unrelated ones pushed apart", "With RLHF", "By copying the LLM's input embeddings"], answer: 1, explanation: "Contrastive objectives directly optimise for similarity between related texts." },
+  { q: "Why rerank retrieval results with a cross-encoder?", options: ["It's cheaper than embeddings", "It reads query and document together, which is more accurate, so it's worth running on the top few candidates", "It replaces the vector index", "It produces embeddings"], answer: 1, explanation: "Bi-encoders are fast for recall; cross-encoders are precise for ranking." }
+]} />
+
+## Related
+
+- [Tokenization](/learn/genai/tokenization/) · [Attention](/learn/genai/attention/) · [Long context](/learn/genai/long-context/) · [Vector databases](/learn/hld/vector-databases/) · [RAG track](/learn/rag/)
