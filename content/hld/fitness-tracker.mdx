@@ -1,0 +1,247 @@
+---
+title: Design a Fitness Tracker (Strava)
+description: Design an activity-tracking app like Strava, covering offline-first GPS recording, resumable uploads, storing GPS tracks as compressed blobs, an asynchronous processing pipeline, segment matching, segment leaderboards and the friends feed.
+track: hld
+type: problem
+difficulty: medium
+tags: [mobile, offline-first, geospatial, pipelines, leaderboard, object-storage, feed]
+order: 118
+prompt: |
+  Design a fitness tracking app like Strava. Athletes record runs and rides with their phone's GPS, see live stats (distance, pace, elapsed time) while they exercise, and upload the activity when they finish. Each activity shows a route map and statistics, appears in followers' feeds, and is matched against popular route "segments" that have leaderboards. Assume 100 million users and 10 million activities uploaded a day, with sharp peaks on weekend mornings.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Record on the device, not the server.** The phone samples GPS about once a second, computes live stats locally, and keeps working with no signal. It uploads the finished activity, so the server never sees a per-second stream.
+- Upload with a **client-generated activity ID** for idempotency, straight to **object storage** via a **pre-signed URL**, using **resumable** uploads for long activities.
+- Store the **GPS track as a compressed blob** (around 30 KB for an hour) plus a **summary row** in the database. Never store one row per GPS point.
+- After upload, an **asynchronous pipeline** (queue + idempotent workers) cleans the track, computes stats, renders map thumbnails, **matches segments**, updates **leaderboards** and fans out to the **feed**.
+- **Segment matching** uses a spatial index on segment start points to find candidates, then verifies each candidate against the track. **Leaderboards** are Redis sorted sets of each athlete's best time per segment.
+</TLDR>
+
+Strava is a good interview problem because the obvious design, streaming GPS points to the server in real time, is the wrong one. Interviewers want to see you put work in the right place: the **device** for recording, **object storage** for tracks, and an **async pipeline** for everything derived.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Record** an activity (run, ride, walk): start, pause, resume, stop, with live distance, pace and elapsed time on screen, even **without connectivity**.
+2. **Upload** the finished activity and view it: route map, distance, duration, pace, elevation, splits.
+3. **Friends feed:** see activities from the people you follow.
+4. **Segments and leaderboards:** popular stretches of road or trail are "segments". Each activity is matched against them, and each segment has a **leaderboard** of the fastest times.
+
+**Out of scope**
+- Live tracking shared with family (we'll touch on it briefly), training plans, routes builder, clubs, wearable integrations, kudos and comments, privacy zones beyond a mention.
+
+## 2. Non-functional requirements
+
+- **Never lose an activity.** A two-hour ride the athlete can't upload is the worst failure in the product. Recording must survive app crashes, no signal and dead zones.
+- **Accurate stats:** distance and pace are what athletes care about, so GPS noise must be handled.
+- **Upload is fast; processing can lag.** The activity should appear right after upload. Segment results and leaderboard placements can follow within a minute.
+- **Peaks:** weekend mornings bring several times the average upload rate. The system should absorb them without failing uploads.
+- **Scale:** 100M users, 10M activities a day.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Uploads | 10M/day ÷ 86,400 s | **~115/s** average, **~1,000/s** at weekend peak |
+| GPS points per activity | 1 point/s × ~1 hour average | ~3,600 points |
+| Raw track size | 3,600 × ~32 bytes (lat, lng, elevation, time, heart rate) | ~115 KB |
+| Compressed track | Delta-encode then compress, roughly 4× | **~30 KB** |
+| Track storage | 10M × 30 KB | **~300 GB/day, ~110 TB/year** |
+| Rows if stored per point | 10M × 3,600 | **36 billion rows a day**, so don't do that |
+| Feed reads | 30M DAU opening the app a few times | ~1–2k/s average, several times that at peak |
+
+**Takeaways:**
+- Upload QPS is modest. Activities are big but infrequent, so this isn't a real-time streaming problem.
+- Tracks are blobs: write once, read occasionally, never queried point by point. They belong in object storage.
+- The expensive work (segment matching, leaderboards, feed fan-out) happens after upload and can be queued.
+
+## 4. Core entities and API
+
+- `Activity` (activity_id, athlete_id, type, start_time, duration_s, moving_time_s, distance_m, elevation_gain_m, summary_polyline, track_ref, status: uploaded | processed, visibility)
+- `Track` (blob in object storage): the full GPS stream, compressed
+- `Segment` (segment_id, name, polyline, start_point, end_point, distance_m, bounding_box)
+- `SegmentEffort` (segment_id, athlete_id, activity_id, elapsed_s, start_time)
+- `Follow` (follower_id, followee_id)
+
+```http
+POST /v1/activities                  { activityId, type, startTime, ... }  → { uploadUrl }
+PUT  <pre-signed object storage URL>  (resumable, chunked upload of the track file)
+POST /v1/activities/{id}/complete                                         → 202 { status: "processing" }
+GET  /v1/activities/{id}                                                  → summary + stats + map
+GET  /v1/feed?cursor=…                                                    → [ activity cards ]
+GET  /v1/segments/{id}/leaderboard?filter=overall|friends|age&cursor=…    → ranked efforts
+```
+
+`activityId` is a **UUID generated on the phone** when recording starts. If the upload is retried, after a timeout or from a second attempt the next day, the server recognises the same ID and doesn't create a duplicate.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  P[Phone app<br/>records GPS locally] --> GW[API gateway]
+  GW --> AS[Activity service] --> ADB[(Activities<br/>PostgreSQL, sharded by athlete)]
+  P -- pre-signed upload --> OS[(Object storage<br/>compressed tracks)]
+  OS -- upload complete --> Q[[Processing queue]]
+  AS --> Q
+  Q --> PW[Processing workers<br/>clean, stats, thumbnails]
+  PW --> ADB
+  PW --> SM[Segment matcher] --> SIDX[(Segment spatial index)]
+  SM --> SE[(Segment efforts)]
+  SM --> LB[(Leaderboards<br/>Redis sorted sets)]
+  PW -- activity processed --> FO[Feed fan-out] --> FC[(Feed cache<br/>Redis)]
+  GW --> FS[Feed service] --> FC
+  FS --> ADB
+  P --> CDN[CDN<br/>map thumbnails]
+```
+
+**Recording (on the phone).** The app samples GPS once a second, writes points to **local storage** as it goes, and computes live stats on the device. No network is needed.
+
+**Upload.**
+1. When the athlete taps "Save", the app calls `POST /activities` with the client-generated `activityId` and summary metadata. The activity service creates the row (`uploaded`) and returns a **pre-signed URL**.
+2. The app uploads the compressed track **directly to object storage**, so large files never pass through our API servers.
+3. The app calls `/complete`, or object storage emits an upload event. Either way a processing job is queued.
+
+**Processing (async).** Workers fetch the track, clean it, compute the final stats, render a map thumbnail, run segment matching, update leaderboards and fan out to followers' feeds. The activity is marked `processed`.
+
+**Reading.** The activity page reads the summary row and the simplified polyline from the database, with the thumbnail from the CDN. The full track is fetched from object storage only when someone opens the detailed analysis view.
+
+## 6. Deep dives
+
+### Deep dive 1: Recording and uploading reliably
+
+**Bad: stream every GPS point to the server.** It feels natural to send points as they're recorded, but:
+- Athletes run in parks, mountains and tunnels. Connectivity drops constantly, and a design that depends on it loses data.
+- It turns 115 uploads/s into millions of tiny writes per second (10M activities × 3,600 points spread over the day, concentrated at peaks).
+- It drains the battery, since the radio stays on.
+
+**Good: record locally, upload at the end.** The phone is the **source of truth during the activity**:
+- Points are appended to a local database (SQLite) every second, so a crash or a killed app loses at most a second. On restart, the app offers to resume or save the activity.
+- Live stats (distance, pace, elapsed time) are computed on the device from local data.
+- On save, the app uploads the whole file.
+
+**Great: add idempotency and resumable uploads.**
+- **Client-generated ID.** The upload is keyed by the `activityId` created at the start. Retries are harmless: `POST /activities` is an upsert, and the processing pipeline checks the ID before doing work.
+- **Upload queue on the device.** If there's no signal when the athlete saves, the activity waits in a local queue and uploads when connectivity returns, with exponential backoff. The athlete sees "Waiting to upload", never an error.
+- **Resumable, chunked upload.** A six-hour ride might be several MB. Use object storage multipart or resumable uploads, so a dropped connection resumes from the last chunk instead of starting over.
+- **Compress before upload.** Delta-encode coordinates and timestamps (consecutive points differ by tiny amounts), then compress. That's roughly a 4× reduction, which matters on weak mobile connections.
+
+<Callout type="tip">
+**Live tracking for safety** (sharing your location with family during a run) is the one feature that does need the server during the activity. Treat it as a separate, lossy stream: send a location every 15–30 s, keep only the latest point in Redis with a TTL, and never make recording depend on it.
+</Callout>
+
+### Deep dive 2: Storing GPS tracks
+
+**Bad: one database row per GPS point.** That's 36 billion rows a day. Each row costs far more in index and row overhead than the ~32 bytes of data it holds, and nobody ever queries "all points at latitude X". The access pattern is always "give me this activity's whole track".
+
+**Good: the track as a blob, plus a summary row.**
+- The full track goes to **object storage** as one compressed file (a FIT or GPX-like format, or your own columnar encoding), at about 30 KB an hour.
+- The `Activity` row holds what lists and feeds need: distance, time, elevation, a **simplified polyline** and a `track_ref` pointing to the blob.
+
+**Great: store several resolutions for different views.**
+- **Feed card / thumbnail:** a heavily simplified polyline (Douglas–Peucker down to ~100 points, a few hundred bytes) stored in the row, plus a pre-rendered map image on the CDN. Feeds show dozens of activities at once, so this must be tiny.
+- **Activity page:** a medium-resolution polyline (~1,000 points), stored in the row or a sidecar blob.
+- **Analysis view:** the full-resolution track from object storage, fetched only when the athlete drills in.
+- Shard the `Activity` table by `athlete_id`, since nearly every query is "this athlete's activities". Use lifecycle rules to move old tracks to cheaper storage tiers. See [handling large blobs](/learn/hld/handling-large-blobs/).
+
+### Deep dive 3: The processing pipeline
+
+Everything derived from a track is computed after upload, by workers reading from a queue. See [multi-step processes](/learn/hld/multi-step-processes/).
+
+```mermaid
+flowchart LR
+  U[Upload complete] --> Q[[Queue]]
+  Q --> C[1. Clean track<br/>drop GPS spikes, smooth]
+  C --> S[2. Compute stats<br/>distance, moving time, splits]
+  S --> E[3. Elevation correction<br/>terrain model]
+  E --> T[4. Thumbnails and polylines]
+  T --> SM[5. Segment matching]
+  SM --> LB[6. Leaderboards]
+  T --> F[7. Feed fan-out]
+```
+
+- **Cleaning.** Phone GPS is noisy: a point can jump 200 m sideways for a second. Remove points that imply impossible speeds for the activity type, and smooth the rest. Without this, distance is overstated and segment times are wrong.
+- **Moving time.** Detect stopped periods (traffic lights, a coffee stop) and exclude them from pace.
+- **Elevation.** Phone barometers and GPS altitude are unreliable, so correct elevation against a terrain model where possible.
+- **Idempotent steps.** Each step's output is keyed by `activity_id` (upserts), so a worker crash and retry, or a deliberate **reprocess** after an algorithm improvement, produces the same result without duplicates.
+- **Separate queues by priority.** Feed fan-out and the activity page should be ready in seconds. Segment matching is heavier and can take longer at peak without hurting anyone.
+- **Weekend peaks.** The queue absorbs the morning spike, and the worker pool autoscales on queue depth. Uploads never fail because processing is behind. See [scaling writes](/learn/hld/scaling-writes/).
+
+### Deep dive 4: Matching activities to segments
+
+There are millions of segments. Checking every segment against every activity is impossible: 10M activities × millions of segments.
+
+**Bad: compare the track against every segment.** It's far too slow.
+
+**Good: a spatial index on segment bounding boxes.** Store each segment's bounding box in a spatial index (an R-tree, PostGIS GiST, or geohash cells). For an activity, query segments whose boxes **intersect the activity's bounding box**. That cuts millions of segments to a few hundred candidates in the area.
+
+**Great: candidate filtering, then precise verification.**
+1. **Candidate lookup:** walk the track and, for each geohash cell it passes through, look up segments that **start** in that cell. A segment can only match if the athlete passed its start point. This is more selective than bounding-box overlap. See [geospatial indexing](/learn/hld/geospatial-indexing/).
+2. **Verification** for each candidate:
+   - Find the track point nearest the segment's **start**, within a tolerance of ~20–30 m.
+   - Find a later track point near the segment's **end**.
+   - Check the track between them **follows the segment's path**: most track points lie within the tolerance of the segment polyline, in the right direction. This rejects someone who crossed the start and end on different roads.
+3. **Effort time** = timestamp at the end point − timestamp at the start point, interpolated between GPS samples for precision.
+4. Write a `SegmentEffort` row and send it to the leaderboard step.
+
+A rider who loops a segment three times gets three efforts, so verification has to scan for repeated start crossings.
+
+<Callout type="interview">
+The pattern is **coarse filter, then precise check**: a cheap index reduces millions of candidates to hundreds, and the expensive geometry runs only on those. It's the same shape as retrieval then ranking in search and feeds.
+</Callout>
+
+### Deep dive 5: Segment leaderboards
+
+Each segment ranks athletes by their **best** effort, one row per athlete.
+
+**Bad: `ORDER BY elapsed_s` over all efforts on every view.** A popular segment can have millions of efforts, and every view would sort them, deduplicating to each athlete's best.
+
+**Good: a table of personal bests.** Maintain `best_effort(segment_id, athlete_id, elapsed_s)`, updated only when a new effort beats the athlete's previous best, and index by `(segment_id, elapsed_s)`. Top-N reads are cheap. "What's my rank?" is still a count over everything faster than me.
+
+**Great: Redis sorted sets for overall rankings, computed views for filters.**
+- **Overall leaderboard:** `ZADD lb:{segment} LT {elapsed_s} {athlete_id}`. The `LT` flag only updates the score if the new time is **lower**, so personal-best logic is built in. Top 10 is `ZRANGE … 0 9`, and "my rank" is `ZRANK`, both O(log n).
+- **Filtered leaderboards** (women 35–44, this year): keep separate sorted sets for the most popular filters, such as `lb:{segment}:2026` or `lb:{segment}:f:35-44`, and update them at the same time.
+- **Friends leaderboard:** don't precompute one per athlete. An athlete follows a few hundred people, so at read time fetch those followees' scores from the overall set (`ZMSCORE`) and sort them, which is cheap.
+- **Durability:** the `SegmentEffort` table in the database is the source of truth. Redis can be rebuilt from it if lost.
+- **Cheating and bad GPS:** flag efforts with implausible speeds (a "run" at 40 km/h was probably done in a car), and hide them pending review or athlete correction. Bad data at the top of a leaderboard undermines trust in all of it.
+
+See [Top K](/learn/hld/top-k/) and [Redis](/learn/hld/redis/).
+
+### Deep dive 6: The friends feed
+
+The feed is "recent activities from people I follow", a classic [news feed](/learn/hld/news-feed/) design:
+
+- **Fan-out on write** for most athletes: when an activity is processed, push its ID into each follower's feed list in Redis (capped at the latest ~500). Most athletes have a few hundred followers, so this is cheap.
+- **Fan-out on read for pro athletes** with hundreds of thousands of followers: don't write to every follower's list. Merge their recent activities into the feed at read time.
+- The feed card renders from the `Activity` summary row and the CDN thumbnail. The feed never touches the full track.
+- **Privacy:** honour the activity's visibility (everyone, followers, only me) at fan-out time, and **hide the start and end** near an athlete's home (privacy zones) before generating any public polyline.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Records on the phone, uploads at the end, stores activities, shows a feed. Recognises GPS tracks are large. |
+| Senior | Offline-first recording with a client-generated ID for idempotent upload, tracks as compressed blobs in object storage with a summary row, an async processing pipeline, Redis leaderboards with personal-best logic, fan-out for the feed. |
+| Staff | GPS cleaning and its effect on accuracy, multi-resolution polylines, segment matching as coarse spatial filter plus precise verification, filtered and friends leaderboards, reprocessing and idempotency, peak handling via queue depth autoscaling, privacy zones. |
+
+## Common mistakes
+
+- **Streaming every GPS point to the server** and depending on connectivity during the activity.
+- **One row per GPS point** in a relational database.
+- Uploading large tracks through the API servers instead of directly to object storage.
+- Doing segment matching **synchronously** during upload, so uploads fail or slow down at peak.
+- Comparing each activity against **every** segment.
+- Recomputing leaderboards with `ORDER BY` on every view.
+
+<Quiz questions={[
+  { q: "Why should the phone, not the server, record the activity?", options: ["Servers can't process GPS", "Connectivity is unreliable during exercise; local recording never loses data and saves battery and server load", "It's required by app stores", "So that stats are less accurate"], answer: 1, explanation: "The device is the only place that's always present during the activity." },
+  { q: "What makes a retried upload safe?", options: ["Retrying slowly", "A client-generated activity ID, so the server treats retries as the same activity", "Deleting the old one", "Uploading to two regions"], answer: 1, explanation: "An ID chosen at recording time makes the upload idempotent." },
+  { q: "How should a one-hour GPS track be stored?", options: ["3,600 rows in PostgreSQL", "A compressed blob in object storage, plus a summary row with a simplified polyline", "In Redis forever", "In the search index"], answer: 1, explanation: "Tracks are read whole, rarely; blobs plus summaries match the access pattern." },
+  { q: "How do you avoid comparing each activity against millions of segments?", options: ["Only match on weekends", "A spatial index finds the few segments starting near the track, then precise verification checks each candidate", "Let users pick segments manually", "Only use the first segment"], answer: 1, explanation: "Coarse spatial filtering, then exact geometry, keeps matching cheap." },
+  { q: "Which Redis command keeps only an athlete's best (lowest) time on a segment?", options: ["ZADD with GT", "ZADD with LT", "SET", "LPUSH"], answer: 1, explanation: "LT only updates the score when the new value is lower than the existing one." }
+]} />
+
+## Related
+
+- [Handling large blobs](/learn/hld/handling-large-blobs/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Geospatial indexing](/learn/hld/geospatial-indexing/) · [Top K](/learn/hld/top-k/) · [News feed](/learn/hld/news-feed/) · [Redis](/learn/hld/redis/) · [Scaling writes](/learn/hld/scaling-writes/)
