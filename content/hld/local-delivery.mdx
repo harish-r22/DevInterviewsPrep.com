@@ -1,0 +1,237 @@
+---
+title: Design a Local Delivery Service (Gopuff)
+description: Design a rapid local delivery service that ships from nearby micro-warehouses, covering which warehouses can serve an address within the delivery window, fast availability queries across them, oversell-free checkout with reservations, inventory sync, courier dispatch and demand spikes.
+track: hld
+type: problem
+difficulty: medium
+tags: [inventory, consistency, geospatial, caching, transactions, sharding, dispatch]
+order: 119
+prompt: |
+  Design a rapid delivery service like Gopuff. The company runs about 1,000 small warehouses ("dark stores"), each stocking around 10,000 products. Customers enter their address and see only the products that can be delivered to them within 30 minutes; they then place orders that a nearby warehouse picks and a courier delivers. Assume 10 million daily active users browsing and about 1 million orders a day. Customers must never be able to buy an item that's out of stock.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **"Can be delivered within 30 minutes" is a travel-time question, not a radius.** Precompute each warehouse's **serviceable area** (cells reachable in time, from a routing engine) and store a map from **geohash cell to serving warehouses**. Looking up an address is then a single key read.
+- **Browsing availability** is read-heavy and can be slightly stale. Union the stock of the 1–3 serving warehouses, served from a **cache of per-warehouse availability** that's refreshed from inventory events.
+- **Checkout must not oversell.** Shard inventory **by warehouse**, so a cart fulfilled from one warehouse is a **single-shard transaction**. Use conditional decrements (`qty >= n`) or **reservations with a TTL** while payment runs.
+- **Pick one warehouse per order** that can fill the whole cart. Split only as a fallback.
+- Inventory changes come from many sources (orders, restocks, damage, counts), so treat it as an **event stream** with periodic reconciliation. Dispatch reuses [ride-sharing](/learn/hld/ride-sharing/) matching on a small scale.
+</TLDR>
+
+This problem is like an e-commerce site with two twists: **availability depends on where you are**, and **inventory is small and physical**. A warehouse might hold six of an item, so overselling is a real risk, not a theoretical one. Interviewers want to see a clean split between the **fast, stale-tolerant browsing path** and the **strict checkout path**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Given a delivery address, show **which products are available** for delivery within 30 minutes.
+2. **Search and browse** the catalog, showing only those available items.
+3. **Place an order.** It succeeds only if every item can be supplied, and **never oversells**.
+4. The order is **picked** at a warehouse and **delivered** by a courier, with status updates.
+
+**Out of scope**
+- Payments internals (see [payment system](/learn/hld/payment-system/)), promotions, warehouse replenishment planning, courier pay.
+
+## 2. Non-functional requirements
+
+- **Strong consistency at checkout:** never accept an order for stock that isn't there. A cancelled order after payment is a terrible experience.
+- **Browsing can be slightly stale:** showing an item that sold out seconds ago is acceptable, provided checkout catches it.
+- **Low latency browsing:** availability and search under ~200 ms, since customers browse many pages per session.
+- **Availability:** browsing should stay up even if a warehouse's systems are degraded.
+- **Scale:** 10M DAU, ~1M orders a day, 1,000 warehouses × 10,000 SKUs = **10M inventory rows**.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Availability and browse reads | 10M DAU × ~20 page views | 200M/day ≈ **~2.3k/s**, **~10k/s** at evening peak |
+| Orders | 1M/day | **~12/s** average, **~50–100/s** peak |
+| Inventory rows | 1,000 warehouses × 10,000 SKUs | **10M rows**, about 1 GB |
+| Inventory updates | Orders (~5 items each), restocks, adjustments | ~5–10M/day, **~100/s** |
+| Per-warehouse availability | 10,000 SKUs × ~8 bytes (ID + quantity bucket) | ~80 KB per warehouse, ~80 MB in total |
+
+**Takeaways:**
+- Reads outnumber writes by about 100 to 1. Browsing must be served from caches.
+- The entire inventory fits in memory many times over, so the hard part isn't size. It's **correctness under concurrency** for popular items at a single warehouse.
+- Order volume is modest, so we can afford real transactions on the checkout path.
+
+## 4. Core entities and API
+
+- `Warehouse` (warehouse_id, location, hours, status, serviceable_cells)
+- `Product` (sku, name, category, price, images): the global catalog
+- `Inventory` (warehouse_id, sku, on_hand, reserved): `available = on_hand − reserved`
+- `Order` (order_id, customer_id, warehouse_id, items, status, address, created_at)
+- `Reservation` (reservation_id, warehouse_id, items, expires_at)
+
+```http
+GET  /v1/availability?lat=…&lng=…&category=…&cursor=…   → [ products with availability ]
+GET  /v1/search?q=…&lat=…&lng=…                          → [ available products ]
+POST /v1/checkout       { addressId, items: [{sku, qty}] } → { reservationId, warehouseId, expiresAt, total }
+POST /v1/orders         { reservationId, paymentToken }   → { orderId, status: "confirmed" }
+GET  /v1/orders/{id}                                      → status, courier location, ETA
+```
+
+Checkout is split in two: **reserve** first (holding stock for a few minutes), then **confirm** with payment. Payment calls can be slow and can fail, and you don't want to hold database locks across them.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  C[Customer app] --> GW[API gateway]
+  GW --> AV[Availability service]
+  AV --> SA[(Cell to warehouses map<br/>Redis)]
+  AV --> AC[(Per-warehouse availability<br/>Redis cache)]
+  AV --> CAT[(Catalog + search<br/>Elasticsearch)]
+  GW --> CO[Order service]
+  CO --> INV[(Inventory<br/>PostgreSQL, sharded by warehouse)]
+  CO --> PAY[Payment service]
+  CO --> ODB[(Orders)]
+  INV -- inventory events, CDC --> K[[Event stream<br/>Kafka]]
+  K --> AC
+  WMS[Warehouse ops<br/>restocks, picks, counts] --> INV
+  CO -- order confirmed --> DSP[Dispatch service] --> COUR[Courier app]
+  RT[Routing engine<br/>offline job] --> SA
+```
+
+**Browsing.**
+1. The availability service converts the address into a **geohash cell** and looks up the **warehouses that serve it** (usually 1–3).
+2. For the requested page of products, it reads each serving warehouse's **cached availability** from Redis and returns the products available in **any** of them.
+3. Search uses Elasticsearch for text relevance. Results are then filtered by the same availability data.
+
+**Checkout.**
+1. The order service picks a warehouse that can **fill the whole cart**.
+2. In a **single transaction** on that warehouse's shard, it checks and **reserves** each item.
+3. The customer pays. On success the reservation becomes an order. On failure or timeout, the reservation is released.
+4. The confirmed order goes to the warehouse's pick queue and to **dispatch** for a courier.
+
+**Keeping caches fresh.** Every inventory change (reservation, order, restock, adjustment) emits an event through [change data capture](/learn/hld/change-data-capture/). A consumer updates the per-warehouse availability cache within a second or two.
+
+## 6. Deep dives
+
+### Deep dive 1: Which warehouses can deliver to this address?
+
+**Bad: straight-line distance.** "Warehouses within 3 km" ignores rivers, highways and one-way streets. Two addresses 2 km away can be 8 minutes and 25 minutes apart by road. Customers would see items that can't actually arrive in 30 minutes.
+
+**Good: call a routing engine at request time.** Compute travel time from each nearby warehouse to the address. It's accurate, but a routing call per browse request at 10k/s is slow and expensive, and the answer barely changes from one request to the next.
+
+**Great: precompute serviceable areas.**
+- Offline, for each warehouse, compute an **isochrone**: the area reachable within the delivery budget. The budget is 30 minutes minus the expected pick-and-pack time, so maybe 20 minutes of driving.
+- Rasterise each isochrone into **geohash cells** (precision 7, roughly 150 m) and build the inverse map `cell → [warehouse_id, travel_minutes]`. It's a few million keys, which fits easily in Redis.
+- A browse request does **one key read**. There's no geometry at request time.
+- Recompute nightly, and for **time-of-day** traffic, keep separate maps for rush hour and off-peak, switching on a schedule.
+- Overlay **live signals**: if a warehouse is overloaded (a long pick queue, too few couriers), **shrink its effective area** by excluding its farthest cells until it recovers. The map stays static, and a small "current radius limit per warehouse" value does the shrinking.
+
+See [geospatial indexing](/learn/hld/geospatial-indexing/).
+
+### Deep dive 2: Fast availability for browsing
+
+A browse page shows maybe 50 products. For each, we need to know whether **any serving warehouse** has stock.
+
+**Bad: query the inventory database for every page.** `SELECT … WHERE warehouse_id IN (…) AND sku IN (…)` at 10k/s puts all browsing load on the same database that checkout needs to keep fast and strict.
+
+**Good: read replicas.** Route browsing reads to replicas. That helps, but replicas still do a lot of repetitive work for the same hot pages, and replication lag behaves unpredictably under load.
+
+**Great: a per-warehouse availability cache, updated from events.**
+- For each warehouse, keep a compact structure in Redis: a hash `avail:{warehouse}` of `sku → available_qty`, or just a **bitset** of in-stock SKUs (10,000 SKUs is 1.25 KB).
+- A browse request fetches the 1–3 relevant warehouse structures (in one pipelined call) and computes **"in stock in any"** as a bitwise OR. That's microseconds of work.
+- **Show low-stock buckets, not exact counts.** Store "in stock", "low", or "out". Customers don't need to see "6 left", and coarse buckets change less often, so the cache churns less.
+- **Freshness:** CDC events from inventory update the cache within seconds. A periodic **full refresh** per warehouse (every few minutes) repairs any missed event.
+- Even if the inventory database is degraded, browsing keeps working from the cache. That's a nice availability property.
+
+The catalog itself (names, images, prices) changes rarely and is served from Elasticsearch and the CDN. Availability is layered on top. See [caching](/learn/hld/caching/) and [scaling reads](/learn/hld/scaling-reads/).
+
+### Deep dive 3: Checkout without overselling
+
+This is the core consistency problem. A warehouse has **3 cans** of a popular drink, and **five customers** check out at the same moment.
+
+**Bad: read, then write.** Read `available = 3`, decide it's enough, then write `on_hand = 2`. Concurrent requests all read 3 and all succeed, and you've sold five cans you don't have. This is the classic lost-update race. See [dealing with contention](/learn/hld/dealing-with-contention/).
+
+**Good: conditional decrements in a transaction.** Make the check and the update one atomic statement per item:
+
+```sql
+BEGIN;
+UPDATE inventory SET reserved = reserved + 2
+ WHERE warehouse_id = 17 AND sku = 'cola-12oz' AND on_hand - reserved >= 2;
+UPDATE inventory SET reserved = reserved + 1
+ WHERE warehouse_id = 17 AND sku = 'chips-bbq' AND on_hand - reserved >= 1;
+-- if any UPDATE affected 0 rows: ROLLBACK and report which item is short
+COMMIT;
+```
+
+The row lock taken by each `UPDATE` serialises concurrent buyers of the same item. The `WHERE` clause guarantees stock never goes negative. The transaction makes the cart **all or nothing**.
+
+**Great: shard by warehouse, reserve with a TTL, confirm with payment.**
+- **Shard inventory by `warehouse_id`.** Every item in a single-warehouse cart then lives on the **same shard**, so the transaction above is local. That means no distributed transactions and no two-phase commit. Choosing the shard key to match the transaction boundary is the key design move. See [sharding](/learn/hld/sharding/).
+- **Reserve, don't decrement.** Checkout increments `reserved` and writes a `Reservation` with `expires_at = now + 10 minutes`. Payment then runs **outside** the transaction.
+  - Payment succeeds: in one transaction, move the quantity from `reserved` to an actual decrement of `on_hand`, and create the order.
+  - Payment fails or the customer abandons checkout: release the reservation.
+  - **Expired reservations** are released by a sweeper job that runs every minute, so an app crash can't lock stock forever.
+- **Lock ordering:** update cart items in a consistent order (sorted by SKU) so two concurrent carts can't deadlock each other.
+- **Hot items** at one warehouse serialise on one row, but at ~100 orders/s spread across 1,000 warehouses, each row sees only a handful of writes per second. Row locks cope easily. A Redis-based counter would only be needed at [flash sale](/learn/hld/flash-sale/) scale.
+
+<Callout type="interview">
+Say explicitly: **browsing is eventually consistent and served from cache; checkout is strongly consistent and served from the database.** A customer may see an item that just sold out, but the reservation step catches it and the app shows "Sorry, that just sold out" before payment, never after.
+</Callout>
+
+### Deep dive 4: Choosing a warehouse for the order
+
+An address is often served by two or three warehouses. Which one fulfils the cart?
+
+1. **Prefer a single warehouse that has everything.** Use the availability cache to find candidates, ordered by travel time and current load. Try to reserve at the best one, and fall back to the next if the reservation fails.
+2. **If no single warehouse has the full cart**, offer the customer a choice: remove the missing items, or accept a **split delivery** from two warehouses. A split means two reservations in two shards. Coordinate them as a small **saga**: reserve at A, reserve at B; if B fails, release A. Reservations already have TTLs and release logic, so the compensation step is cheap. See [multi-step processes](/learn/hld/multi-step-processes/).
+3. **Load balancing:** if the nearest warehouse has a long pick queue, a slightly farther, idle one may deliver sooner. Score warehouses by **estimated total time** (queue wait + pick time + travel), not distance alone.
+
+### Deep dive 5: Keeping inventory accurate
+
+The database counts are only as good as the events that update them. Stock changes because of:
+- **Orders** (decrements via the checkout path).
+- **Restocks** (deliveries from suppliers, scanned in at the warehouse).
+- **Adjustments:** damaged items, expired products, theft, and "the system said 3 but the shelf is empty".
+- **Cycle counts:** staff periodically count shelves, and the count overrides the system.
+
+Design choices:
+- Record every change as an **inventory event** (`warehouse, sku, delta, reason, timestamp`) **in the same transaction** as the count update. You get an audit log, a source for analytics, and the CDC stream that feeds the cache.
+- **Picker reports a shortage:** if a picker finds an empty shelf for a confirmed order, the system adjusts inventory to zero, tries to **substitute** or source the item from another warehouse, and otherwise refunds that line. This is the safety net for physical reality diverging from the database.
+- Keep a small **safety buffer** for items whose counts are often wrong: show "available" only if `available > buffer`. It reduces failed picks at the cost of a few missed sales.
+
+### Deep dive 6: Dispatch and order tracking
+
+- A confirmed order enters the warehouse's **pick queue**. Pickers' handheld scanners pull the next order, and the order moves to `picking`, then `ready`.
+- The **dispatch service** assigns a courier when the order is nearly ready, not when it's placed, so couriers don't wait around. With ~1,000 warehouses, each has a small, local pool of couriers. It's a much smaller matching problem than [ride sharing](/learn/hld/ride-sharing/), but the same ideas apply: couriers report location every few seconds, and dispatch picks the best available courier by ETA.
+- **Batching:** one courier can carry two orders to nearby addresses if both still meet their promised time.
+- **Tracking:** the customer app subscribes to order status and courier location over a WebSocket or SSE connection. See [real-time updates](/learn/hld/real-time-updates/).
+
+### Peaks and failure modes
+
+- **Weather and big events** (a storm, a big game) spike demand in one city. Shrinking serviceable areas for overloaded warehouses (deep dive 1) and showing longer ETAs protect the delivery promise rather than accepting orders you can't fulfil.
+- **A warehouse goes offline** (a power cut, staff shortage): mark it closed, which removes it from the cell map overlay. Browsing for affected addresses instantly falls back to other warehouses, or shows "not available right now".
+- **Inventory database shard failure:** checkout for those warehouses pauses (fail closed, never oversell), while browsing continues from cache with a banner.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Finds nearby warehouses, shows their inventory, uses a transaction to decrement stock at checkout. |
+| Senior | Travel-time based serviceability (precomputed, not per-request), cached availability separated from strict checkout, conditional updates or reservations to prevent overselling, inventory sharded by warehouse to keep transactions local. |
+| Staff | Reservation TTLs with a sweeper and payment outside the transaction, saga for split orders, load-aware warehouse selection and dynamic area shrinking, inventory as an event stream with reconciliation and pick-time shortages, explicit degradation behaviour per failure. |
+
+## Common mistakes
+
+- Using a **distance radius** instead of travel time for "deliverable in 30 minutes".
+- Serving browsing traffic **from the inventory database**.
+- **Read-then-write** stock updates that oversell under concurrency.
+- Holding database locks **while calling the payment provider**.
+- Sharding inventory by SKU, which makes every cart a **distributed transaction**.
+- Forgetting that physical stock drifts from the database, with no plan for shortages at pick time.
+
+<Quiz questions={[
+  { q: "Why precompute serviceable areas instead of calling a routing engine per request?", options: ["Routing engines are inaccurate", "Travel-time areas change slowly; a precomputed cell-to-warehouse map turns each browse into a single key read", "Customers don't move", "Redis can't store numbers"], answer: 1, explanation: "Precomputation moves expensive geometry off a 10k/s read path." },
+  { q: "Which statement prevents overselling when many customers buy the last few cans at once?", options: ["SELECT qty, then UPDATE qty = qty - n", "UPDATE … SET reserved = reserved + n WHERE on_hand - reserved >= n, checking rows affected", "Cache the count in the app", "Retry until success"], answer: 1, explanation: "A conditional update makes the check and the write atomic." },
+  { q: "Why shard inventory by warehouse_id?", options: ["Warehouses are alphabetical", "A cart fulfilled by one warehouse becomes a single-shard transaction, with no distributed commit", "To make browsing slower", "SKU sharding is not allowed"], answer: 1, explanation: "Align the shard key with the transaction boundary." },
+  { q: "Why reserve stock before taking payment, rather than decrementing inside the payment call?", options: ["It's cheaper for the payment provider", "Payment can be slow or fail; a reservation with a TTL holds stock without holding database locks", "Reservations never expire", "To oversell safely"], answer: 1, explanation: "Short transactions plus TTL reservations keep checkout safe and responsive." },
+  { q: "Browsing showed an item that sold out a second ago. What should happen?", options: ["The order is accepted and cancelled later", "Reservation fails at checkout and the app says it sold out, before any payment", "The cache is wrong so the system crashes", "The customer is charged"], answer: 1, explanation: "Stale browsing is fine because the strict checkout path catches it." }
+]} />
+
+## Related
+
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Flash sale](/learn/hld/flash-sale/) · [Ticket booking](/learn/hld/ticket-booking/) · [Geospatial indexing](/learn/hld/geospatial-indexing/) · [Change data capture](/learn/hld/change-data-capture/) · [Ride sharing](/learn/hld/ride-sharing/) · [Multi-step processes](/learn/hld/multi-step-processes/)
