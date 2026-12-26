@@ -1,0 +1,239 @@
+---
+title: Design a Metrics and Monitoring System (Datadog)
+description: Design a metrics monitoring platform like Datadog or Prometheus, covering push vs. pull collection, a buffered ingestion pipeline, time-series storage with series IDs, an inverted tag index and Gorilla-style compression, the cardinality problem, fan-out queries with rollups, mergeable percentiles, alert evaluation that stays up when everything else is down, and retention with downsampling.
+track: hld
+type: problem
+difficulty: hard
+tags: [time-series, ingestion, kafka, compression, indexing, alerting, downsampling]
+order: 129
+prompt: |
+  Design a metrics monitoring system like Datadog. Agents on customers' servers report metrics such as CPU usage, request counts and latency, each tagged with labels like host, service and region. Users build dashboards that chart metrics over time with aggregation (for example "p99 latency by service over the last 6 hours"), and define alerts such as "notify me if the error rate is above 5% for 5 minutes". Assume 100,000 monitored hosts, each reporting about 1,000 metric series every 10 seconds, with data kept for a year.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Ingest** with agents that **push** batches (pre-aggregated locally) to a gateway, buffered through **Kafka** so storage problems never drop data or block agents. That's **~10M data points a second**.
+- Identify each series by **metric name + sorted tags** and map it to a numeric **series ID**. An **inverted index** maps each tag value to series IDs, so queries like `service:checkout` find series quickly.
+- Store points in a **time-series database**: recent data in memory, then **compressed, immutable chunks**. Delta-of-delta timestamps and XOR-encoded values get to roughly **1–2 bytes a point**.
+- **Cardinality** (the number of distinct series) is the main operational risk. A tag like `user_id` explodes it. Enforce **per-tenant series limits** and detect explosions early.
+- **Queries** fan out across shards with partial aggregation, choose **rollup** resolution by time range, and compute percentiles from **mergeable histograms or sketches**, never by averaging percentiles. **Alerting** runs on its own path, so it keeps working when dashboards are overloaded.
+</TLDR>
+
+Monitoring systems are the systems you depend on when everything else is broken, which shapes every decision. The problem combines an extreme **write-heavy ingestion** problem, a specialised **storage format**, and a **query and alerting** layer with very different latency needs. Interviewers also listen for **cardinality**: candidates who've operated these systems always bring it up.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Ingest** metrics from agents: counters, gauges and histograms, each with tags.
+2. **Query** metrics over time ranges with filters, grouping and aggregation (sum, average, max, percentiles) for **dashboards**.
+3. **Alerting:** evaluate rules continuously and notify through channels like email, Slack or paging services.
+4. **Retention:** keep data for a year, at lower resolution for older data.
+
+**Out of scope**
+- Logs and traces (related systems with different storage), anomaly detection models, billing.
+
+## 2. Non-functional requirements
+
+- **Write availability:** ingestion must accept data even when storage or queries are struggling. Losing metrics during an incident means losing the evidence about the incident.
+- **Freshness:** data queryable within **~10–30 seconds** of being reported.
+- **Query latency:** dashboards load in **under a few seconds**, even over months of data.
+- **Alerting reliability:** alerts fire within about a minute of a condition becoming true, and the alerting path must **outlive** other failures.
+- **Multi-tenancy:** one customer's surge or mistake must not degrade others.
+- **Cost efficiency:** storage per point must be tiny at this volume.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Active series | 100k hosts × 1,000 series | **100M series** |
+| Ingest rate | 100M ÷ 10 s | **10M points/s** |
+| Raw size | 16 bytes a point (8-byte timestamp + 8-byte value) | 160 MB/s, ~14 TB/day uncompressed |
+| Compressed | ~1.5 bytes a point | **~15 MB/s, ~1.3 TB/day** |
+| Raw retention (15 days) | 1.3 TB × 15 | ~20 TB |
+| 1-minute rollups for a year | ~6× fewer points, plus min/max/sum/count per point | ~30–60 TB/year |
+| Series index | 100M series × ~200 bytes of tags | ~20 GB, kept in memory across index nodes |
+
+**Takeaways:**
+- Ten million points a second rules out a general-purpose database. You need a **purpose-built** storage format.
+- Compression and downsampling are what make a year of retention affordable.
+- The **series index** is large but fits in memory when sharded. Its size is controlled by cardinality, not by data volume.
+
+## 4. Core data model and API
+
+A **series** is a metric name plus a set of tags, for example `http.requests{service=checkout, region=eu-west, status=500}`. Each series is a sequence of `(timestamp, value)` points.
+
+```http
+POST /v1/series         (agents; batched, compressed)
+     [ { metric, tags, type: count | gauge | histogram, points: [[ts, value], ...] }, ... ]
+POST /v1/query          { query: "p99:http.latency{service:checkout} by {region}", from, to, step }
+                        → [ { tags, points: [[ts, value], ...] }, ... ]
+POST /v1/monitors       { query, condition: "> 0.05", for: "5m", notify: [...] }
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  AG[Agents on hosts<br/>local aggregation, batching] --> IG[Ingest gateways<br/>auth, validation, limits]
+  IG --> K[[Kafka<br/>partitioned by series]]
+  K --> ING[Ingesters<br/>in-memory head blocks]
+  ING --> IDX[(Series index<br/>tags to series IDs)]
+  ING --> CH[(Compressed chunks<br/>object storage)]
+  K --> RU[Rollup workers<br/>1 min, 1 h]
+  RU --> CH
+  K --> AE[Alert evaluator<br/>streaming rules]
+  AE --> NT[Notifications]
+  UI[Dashboards] --> QS[Query service<br/>planner, fan-out, cache]
+  QS --> ING
+  QS --> CH
+  QS --> IDX
+```
+
+**Write path.**
+1. Agents collect metrics, **aggregate locally** (for example, summing request counts over 10 s), and **push** compressed batches.
+2. Ingest gateways authenticate, validate, enforce **tenant limits**, and write to **Kafka**, partitioned by series ID hash.
+3. **Ingesters** consume partitions, append points to **in-memory head blocks** per series, and periodically flush full blocks as **compressed, immutable chunks** to object storage.
+4. **Rollup workers** compute 1-minute and 1-hour aggregates. The **alert evaluator** reads the same stream.
+
+**Read path.** The query service parses the query, resolves matching series from the **index**, picks the right **resolution**, fetches chunks (recent data from ingesters, older data from object storage), aggregates, and returns the result.
+
+## 6. Deep dives
+
+### Deep dive 1: Collecting and ingesting at 10M points a second
+
+**Pull vs. push.**
+- **Pull** (Prometheus-style): the server scrapes each target's metrics endpoint on an interval. Good for one organisation's infrastructure: the server controls the rate and knows when a target is down. Hard for a multi-tenant SaaS that can't reach into customers' private networks.
+- **Push** (agent-based): an agent on each host sends data out. That works through firewalls and NAT, and suits a SaaS. The server must defend itself against overload, since it doesn't control the rate.
+
+We choose **push via agents**, and make the agents smart:
+- **Local aggregation.** An app increments a counter thousands of times a second. The agent sums it and sends one value per 10 s interval. Histograms are aggregated locally into buckets or sketches.
+- **Batching and compression** of hundreds of series per request.
+- **Local buffering with retries.** If the backend is unreachable, the agent buffers a few minutes of data on disk and resends.
+
+**Why Kafka in the middle.**
+- Ingest gateways only need to **validate and append**, which is fast and stateless. A slow storage tier can't push back on agents.
+- **Replay:** if an ingester crashes, its replacement replays from the last committed offset. No data is lost.
+- **Multiple consumers:** storage, rollups and alerting each read the same stream independently.
+- Partition by **series ID** so each series's points arrive in order at one ingester. See [Kafka](/learn/hld/kafka/).
+
+**Late and out-of-order data:** accept points within a window (say up to an hour late) into the head block. Reject or route to a slower path anything older.
+
+### Deep dive 2: Storing time series efficiently
+
+**Bad: a relational table `(series, ts, value)`.** Ten million inserts a second, each with B-tree index updates and ~16+ bytes of row overhead per 16 bytes of data. It wouldn't keep up, and storage would be enormous.
+
+**Good: a wide-column store keyed by series and time bucket.** In Cassandra, partition by `(series_id, day)`, cluster by timestamp. Writes are sequential, and range reads are efficient. It scales, but stores points mostly uncompressed and pays per-cell overhead.
+
+**Great: a purpose-built TSDB layout.**
+- **Series IDs:** hash the canonical `metric + sorted tags` into a numeric ID. Points are stored against the ID. Tags are stored **once** in the index, not with every point.
+- **Head block in memory:** each ingester holds the last ~2 hours of points for its series in memory, appended in time order. That's where recent queries and alerts read from. Kafka offsets and a write-ahead log make it recoverable.
+- **Immutable compressed chunks:** when a block fills (say 2 hours), compress it and write it to object storage. Chunks are never modified, which makes caching and replication simple. Background **compaction** merges small chunks into larger ones.
+- **Compression** (the Gorilla approach):
+  - **Timestamps:** points arrive at regular intervals, so store the **delta of deltas**. For a perfectly regular 10 s interval it's 0, which encodes in **1 bit**.
+  - **Values:** consecutive values are often equal or similar. **XOR** each value with the previous one. Identical values encode in 1 bit; similar ones share leading and trailing zero bits that don't need storing.
+  - The result is around **1–2 bytes a point**, about a 10× reduction from 16 bytes.
+
+See [time-series databases](/learn/hld/time-series-databases/).
+
+**The inverted index.** For each tag pair (`service=checkout`, `region=eu-west`), keep a **posting list** of series IDs. A query filter intersects posting lists, exactly like a search engine. See [Elasticsearch](/learn/hld/elasticsearch/). Store posting lists as compressed bitmaps (Roaring bitmaps) so intersections over millions of IDs are fast.
+
+### Deep dive 3: Cardinality, the problem that takes systems down
+
+**Cardinality** is the number of distinct series. Every unique combination of tag values is a new series, with its own index entries, memory in the head block, and chunks.
+
+Example: `http.requests` tagged by `service` (50 values) × `endpoint` (200) × `status` (10) × `host` (1,000) = **100M series** from one metric. Add a `user_id` tag with 10M values and you get **trillions**. Index memory explodes, ingesters run out of memory, and queries time out.
+
+This usually happens by accident: someone deploys code that tags a metric with a request ID, a full URL or a user ID.
+
+Defences:
+- **Per-tenant and per-metric series limits**, enforced at the ingest gateways. A new series beyond the limit is **dropped** (and counted), and the customer is told why. The rest of their data keeps flowing.
+- **Detect explosions early:** track new-series creation rate per tenant and metric with sketches (HyperLogLog estimates distinct counts cheaply). Alert on sudden jumps. See [data structures for big data](/learn/hld/probabilistic-data-structures/).
+- **Tag allowlists and drop rules:** let customers drop or aggregate away high-cardinality tags at the agent or gateway ("aggregate over `host` and keep `service`").
+- **Educate through the product:** show customers their top series contributors.
+- **Shard the index** across nodes by series ID, so even large tenants spread out. Cardinality still costs memory, though, so limits remain necessary.
+
+<Callout type="interview">
+Mention cardinality unprompted. It's the classic difference between someone who has designed a TSDB on a whiteboard and someone who has run one. **Volume is predictable; cardinality explosions are what page you at 3am.**
+</Callout>
+
+### Deep dive 4: Fast queries over long ranges
+
+A dashboard asks: `avg:system.cpu{service:checkout} by {region}` over the last 30 days.
+
+**Bad: read every raw point.** 30 days at 10 s resolution is ~260k points per series. Across 1,000 matching series, that's 260M points to decompress and aggregate for a chart about 1,000 pixels wide.
+
+**Good: rollups.** Precompute aggregates at **1-minute** and **1-hour** resolution. For a 30-day chart, 1-hour data gives 720 points per series, which is plenty for the pixels available. The **query planner** chooses resolution from the time range and requested step: raw data for the last few hours, 1-minute for days, 1-hour for months.
+
+**Great: rollups plus distributed partial aggregation plus caching.**
+- **Store enough per rollup bucket** to recombine correctly: `min`, `max`, `sum` and `count`, not just an average. Average = sum ÷ count works across any regrouping, while averaging averages is wrong when buckets have different counts.
+- **Fan out and pre-aggregate:** the query service sends sub-queries to the shards holding matching series. Each shard aggregates **locally** (sum per region per time step) and returns small partial results, which the query service merges. Only aggregates cross the network, never raw points. See [scaling reads](/learn/hld/scaling-reads/).
+- **Split by time:** "last 30 days" becomes "29 days of older, immutable data" plus "today's live data". Results for **immutable** time ranges can be **cached** indefinitely. Dashboards that refresh every minute then only recompute the newest slice.
+- **Query limits:** cap series scanned and points returned per query, and time out queries. One huge query must not starve others. See [rate limiter](/learn/hld/rate-limiter/).
+
+**Percentiles done right.** "p99 latency across 50 hosts" **can't** be computed by averaging each host's p99. Percentiles don't average. Instead:
+- Agents send **histograms** (fixed buckets) or **mergeable sketches** (DDSketch, t-digest) per interval.
+- Histograms and sketches **merge**: add bucket counts across hosts and time, then read the percentile from the merged distribution. This works at any level of aggregation, with bounded relative error.
+
+### Deep dive 5: Alerting that works when everything else doesn't
+
+Alerts matter most during incidents, which is exactly when the query tier is busiest (everyone opens dashboards) and parts of infrastructure may be failing.
+
+**Bad: alerts as scheduled dashboard queries.** Every minute, run each alert's query through the normal query service. At hundreds of thousands of alerts, that's a heavy load, and when the query tier is overloaded, alerts are late or missing.
+
+**Good: a dedicated evaluator with its own capacity**, querying recent data from the ingesters' head blocks rather than the general query path.
+
+**Great: streaming evaluation on the ingest stream.**
+- The **alert evaluator** consumes the same Kafka stream as storage. For each rule, it maintains the needed aggregate **incrementally** (for example, a 5-minute sliding window of error count and request count for `service:checkout`).
+- It's decoupled from query load and from storage: even if storage is behind, alerts are computed from data in flight.
+- **Rule state machine:** `ok → pending` when the condition first becomes true, then `pending → firing` only if it **stays true for the `for` duration** (5 minutes). That avoids alerting on one noisy point. `firing → resolved` when it clears, with optional hysteresis, so a value hovering around the threshold doesn't flap.
+- **No-data handling:** if a host stops reporting, its error rate isn't 0, it's **unknown**. Let rules decide whether missing data should alert.
+- **Notification pipeline:** dedupe (one notification per alert state change), **group** related alerts (50 hosts failing together send one message), route by severity, retry delivery. See [notification system](/learn/hld/notification-system/).
+- **Meta-monitoring:** monitor the monitoring system from **outside it**, with an independent heartbeat ("dead man's switch") that pages if the alert pipeline itself stops producing heartbeats.
+
+### Deep dive 6: Retention and downsampling
+
+| Tier | Resolution | Retention | Where |
+|---|---|---|---|
+| Hot | Raw (10 s) | ~15 days | Ingester memory + recent chunks, SSD cache |
+| Warm | 1-minute rollups | ~3 months | Object storage, cached on query nodes |
+| Cold | 1-hour rollups | 1+ year | Object storage, cheaper tier |
+
+- **Rollup workers** read the stream (or completed raw chunks) and write rollup chunks in the same compressed format.
+- **Deletion is cheap:** chunks are organised by time, so expiring old data means deleting whole objects. There's no row-by-row deletion.
+- **Per-tenant retention** (a paid plan keeps raw data longer) is just a different expiry policy per tenant's chunks.
+
+### Reliability and multi-tenancy
+
+- **Backpressure:** if ingesters fall behind, Kafka absorbs the backlog. The ingest tier keeps accepting data, so **no data is lost**, even if freshness suffers for a while.
+- **Isolation:** per-tenant rate limits at ingest, per-tenant query concurrency limits, and Kafka partitions spread across tenants. A big customer's traffic spike can't starve small customers.
+- **Replication:** Kafka (replicated) plus immutable chunks in replicated object storage make the data durable. Ingesters can run in pairs consuming the same partitions for fast failover of in-memory head data.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Agents send metrics, a time-series database stores them, dashboards query them, an alert job checks thresholds. |
+| Senior | Push vs. pull trade-offs, Kafka buffering, series IDs and a tag index, compressed chunks, rollups chosen by time range, a dedicated alert evaluator with pending/firing states, raises cardinality. |
+| Staff | Gorilla-style compression details, cardinality limits and detection, partial aggregation and immutable-range caching, mergeable sketches for percentiles, streaming alert evaluation independent of the query tier, no-data semantics, meta-monitoring, tiered retention and tenant isolation. |
+
+## Common mistakes
+
+- A **relational table** with one row per point.
+- Storing tags **with every point** instead of once per series.
+- Ignoring **cardinality**.
+- Reading raw data for long time ranges.
+- **Averaging percentiles.**
+- Running alerts through the same overloaded query path as dashboards.
+- Treating missing data as zero.
+
+<Quiz questions={[
+  { q: "Why put Kafka between ingest gateways and storage?", options: ["Kafka stores metrics forever", "It buffers so storage problems don't block or drop data, enables replay after crashes, and feeds several consumers", "To compress data", "Agents require Kafka"], answer: 1, explanation: "Decoupling keeps ingestion available and lossless during downstream trouble." },
+  { q: "Why does delta-of-delta timestamp encoding compress so well?", options: ["Timestamps are random", "Points arrive at regular intervals, so the delta of deltas is usually 0, encoded in about 1 bit", "It drops timestamps", "It uses floats"], answer: 1, explanation: "Regularity makes second-order deltas tiny." },
+  { q: "A developer adds a user_id tag to a request metric. What's the danger?", options: ["None", "Cardinality explodes: millions of new series overwhelm the index and ingester memory", "Queries get faster", "Data is lost"], answer: 1, explanation: "Each tag value combination is a new series; unbounded tags are the classic TSDB outage." },
+  { q: "How do you compute p99 latency across 50 hosts correctly?", options: ["Average the hosts' p99 values", "Merge histograms or sketches from all hosts, then read p99 from the combined distribution", "Take the maximum p99", "Use the median"], answer: 1, explanation: "Percentiles don't average; mergeable distributions do combine correctly." },
+  { q: "Why evaluate alerts on the ingest stream rather than through the dashboard query service?", options: ["It's simpler to code", "Alerts stay timely when the query tier is overloaded or storage is behind, which is exactly during incidents", "Dashboards can't compute thresholds", "To save memory"], answer: 1, explanation: "Alerting must be more reliable than the systems it watches." }
+]} />
+
+## Related
+
+- [Time-series databases](/learn/hld/time-series-databases/) · [Kafka](/learn/hld/kafka/) · [Ad click aggregator](/learn/hld/ad-click-aggregator/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/) · [Flink](/learn/hld/flink/) · [Notification system](/learn/hld/notification-system/) · [Scaling writes](/learn/hld/scaling-writes/)
