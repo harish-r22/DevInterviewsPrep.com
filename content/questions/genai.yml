@@ -51,3 +51,307 @@
     - **Measure:** keep an evaluation set and track faithfulness over time, especially after changing prompts or models.
 
     No single technique eliminates hallucinations, so design the product to show sources and make errors easy to spot.
+
+- id: explain-attention
+  q: Explain self-attention. Why is it scaled by the square root of the key dimension?
+  difficulty: medium
+  tags: [attention, transformers]
+  answer: |
+    Each token is projected into a **query**, a **key** and a **value**. A token's output is a weighted average of all values, where the weights are softmax(query · key / √d) over the tokens it can see.
+
+    The scaling matters because a dot product over d dimensions has variance proportional to d. Without dividing by √d, scores become large, softmax becomes nearly one-hot, and gradients through it vanish, so training stalls. Scaling keeps scores around unit variance.
+
+    Decoder LLMs add a **causal mask** so each token only sees earlier tokens, which lets training make a prediction at every position in parallel.
+  followups:
+    - What does multi-head attention add over a single head?
+    - What's the compute cost of attention as sequence length grows?
+
+- id: kv-cache-size
+  q: How much KV cache memory does a model need, and how can you reduce it?
+  difficulty: medium
+  tags: [kv-cache, inference, memory]
+  answer: |
+    Per token: **2 × layers × KV heads × head dimension × bytes per value**. For 32 layers, 8 KV heads, head dim 128 in FP16, that's 2 × 32 × 8 × 128 × 2 ≈ 128 KB per token, so a 32k-token sequence needs about 4 GB.
+
+    Ways to reduce it:
+    - **Grouped-query or multi-query attention** (fewer KV heads).
+    - **Quantizing the KV cache** to FP8 or INT4.
+    - **PagedAttention** to avoid wasting reserved memory.
+    - **Sliding-window attention** for some layers.
+    - Shorter contexts through summarisation or retrieval.
+
+    KV cache size usually limits batch size, and so throughput, in serving.
+  followups:
+    - Why does GQA cost so little quality?
+
+- id: tokenization-bpe
+  q: How does byte-pair encoding work, and why do LLMs use subword tokens?
+  difficulty: easy
+  tags: [tokenization]
+  answer: |
+    BPE starts from individual bytes and repeatedly **merges the most frequent adjacent pair** in a training corpus into a new token, until the vocabulary reaches a target size. New text is tokenized by applying the same merges in order.
+
+    Subwords balance the alternatives: characters make sequences very long (attention cost grows quadratically), while whole words need a huge vocabulary and still miss new words. Subwords keep common words as single tokens, split rare words into pieces, and fall back to bytes, so there's never an unknown token.
+  followups:
+    - Why do LLMs struggle to count letters in a word?
+    - Why can the same text cost more tokens in some languages?
+
+- id: decoder-vs-encoder
+  q: What's the difference between encoder-only, decoder-only and encoder-decoder transformers?
+  difficulty: medium
+  tags: [transformers, architecture]
+  answer: |
+    - **Encoder-only** (BERT): bidirectional attention, trained with masked language modelling. Best for understanding tasks: classification, embeddings, reranking.
+    - **Decoder-only** (GPT-style LLMs): causal attention, trained on next-token prediction. Generates text naturally and learns from every token.
+    - **Encoder-decoder** (T5): a bidirectional encoder reads the input, and a causal decoder generates output with cross-attention to it. Good for input-to-output tasks like translation.
+
+    Decoder-only models dominate general-purpose LLMs because the objective is simple, uses every token as training signal, scales well and makes any task a prompt.
+
+- id: parameter-count
+  q: Estimate the parameter count of a transformer with hidden size 4,096 and 32 layers.
+  difficulty: medium
+  tags: [transformers, estimation]
+  answer: |
+    Each layer has about **12 × d²** parameters: ~4d² in attention (Q, K, V, O projections) and ~8d² in the feed-forward network.
+
+    12 × 4,096² ≈ 201M per layer, × 32 layers ≈ **6.4B**. Add embeddings (vocabulary × d, say 32,000 × 4,096 ≈ 0.13B, doubled if the output head isn't tied), for roughly **6.7B** in total, which is a "7B" model.
+
+    Inference then costs about 2 × 6.7B ≈ 13 GFLOPs per token, and weights take ~13.4 GB in BF16.
+
+- id: chinchilla
+  q: What are scaling laws, and what did Chinchilla show?
+  difficulty: medium
+  tags: [scaling-laws, pretraining]
+  answer: |
+    Scaling laws are empirical power laws: loss falls predictably as you increase parameters, training tokens and compute. That lets teams plan large runs from small experiments.
+
+    Chinchilla showed that for a **fixed training compute budget**, parameters and tokens should grow together, at about **20 tokens per parameter**. Many earlier models were too big for the data they saw.
+
+    In practice, modern models train far beyond that ratio, because a smaller model trained longer is **cheaper to serve**, and inference cost dominates over the model's lifetime.
+  followups:
+    - How do you estimate training compute? (About 6 × parameters × tokens.)
+
+- id: lora-explained
+  q: How does LoRA work, and why is it cheaper than full fine-tuning?
+  difficulty: medium
+  tags: [lora, fine-tuning, peft]
+  answer: |
+    LoRA freezes the pretrained weights W and learns a low-rank update: W' = W + (α/r)·B·A, where A is r × d and B is d × r, with a small rank r (8–64). B starts at zero, so training begins from the base model.
+
+    It's cheaper because:
+    - Only ~0.1–1% of parameters train (a rank-16 update to a 4,096 × 4,096 matrix is 131k parameters instead of 16.8M).
+    - No gradients or optimizer state are stored for the frozen weights, so memory drops from ~16 bytes per parameter to little more than the weights.
+    - Adapters are small files, so one base model can serve many adapters.
+
+    QLoRA goes further by keeping the frozen base in 4-bit NF4.
+  followups:
+    - Does LoRA make inference faster?
+    - When might full fine-tuning be worth it?
+
+- id: rlhf-vs-dpo
+  q: Compare RLHF and DPO.
+  difficulty: hard
+  tags: [alignment, rlhf, dpo]
+  answer: |
+    **RLHF:** train a **reward model** on human preference pairs (a Bradley–Terry loss), then optimise the policy with RL (usually PPO) to maximise reward, minus a **KL penalty** that keeps it close to the SFT model to prevent reward hacking. It's powerful, but needs several models in memory, online sampling, and careful tuning.
+
+    **DPO:** uses the fact that the KL-regularised RLHF objective has a closed-form optimal policy, so the policy can be trained **directly on preference pairs** with a simple loss: raise the likelihood of the chosen response relative to a reference model, and lower the rejected one. There's no reward model and no RL loop, so it's simpler and more stable.
+
+    Many pipelines use both, plus RL with verifiable rewards for reasoning.
+  followups:
+    - What is reward hacking, and how does the KL penalty help?
+    - What's GRPO?
+
+- id: speculative-decoding
+  q: What is speculative decoding, and does it change the output?
+  difficulty: medium
+  tags: [inference, latency]
+  answer: |
+    A small **draft** model proposes several tokens; the large **target** model verifies them all in **one** forward pass. Accepted tokens are kept, and at the first rejection the target's own token is used.
+
+    It works because decoding is memory-bound: checking k tokens costs about the same as generating one. Speed-ups of 2–3× are common when the draft agrees often.
+
+    With the standard acceptance rule, the output follows **exactly** the target model's distribution, so quality is unchanged.
+  followups:
+    - Why does the benefit shrink at large batch sizes?
+
+- id: prefill-vs-decode
+  q: Why is LLM decoding memory-bandwidth-bound, and what does that imply?
+  difficulty: hard
+  tags: [inference, gpu]
+  answer: |
+    Each decode step generates one token per sequence but must read **all model weights** (and the KV cache) from GPU memory. A 70B model in BF16 is 140 GB of reads per step for very little arithmetic, so the GPU's compute sits idle and memory bandwidth limits speed.
+
+    Prefill, by contrast, processes many prompt tokens at once and is compute-bound.
+
+    Implications: **batch** many sequences so each weight read serves many tokens (continuous batching), **read fewer bytes** (quantization, GQA), and **produce more tokens per read** (speculative decoding).
+
+- id: continuous-batching
+  q: What is continuous batching?
+  difficulty: medium
+  tags: [inference, batching]
+  answer: |
+    Instead of running a fixed batch until every sequence finishes (static batching), the server schedules at **every decode step**: finished sequences leave and waiting ones join immediately.
+
+    This keeps the GPU full, stops short requests waiting for long ones, and greatly increases throughput on real traffic with varied lengths. It's usually paired with **PagedAttention**, which allocates KV-cache memory in small blocks so more sequences fit.
+
+- id: quantization-tradeoffs
+  q: What are the trade-offs of quantizing an LLM to 4 bits?
+  difficulty: medium
+  tags: [quantization, inference]
+  answer: |
+    Benefits: weights shrink about 4× from BF16 (70B: 140 GB to ~38 GB), so models fit on fewer GPUs. Decoding gets faster, because it's memory-bound and there are fewer bytes to read.
+
+    Costs: some quality loss, usually small with good methods (GPTQ, AWQ, small group sizes), but larger on sensitive tasks like maths, code and long context, and for smaller models. Naive rounding suffers from **outliers**.
+
+    Always compare against the full-precision model on your own tasks, not just perplexity.
+
+- id: lost-in-the-middle
+  q: If a model supports a 1M-token context, why not always put everything in the prompt?
+  difficulty: medium
+  tags: [long-context, rag]
+  answer: |
+    - **Cost and latency:** attention is quadratic, KV memory grows linearly, and prefill on huge prompts can take tens of seconds.
+    - **Effective context is smaller than advertised:** models use the start and end better than the middle ("lost in the middle"), and multi-fact reasoning degrades with length and distractors.
+    - **Irrelevant text can lower accuracy.**
+
+    For large corpora, RAG is cheaper and often more accurate. For one long document asked many questions, long context with prefix caching works well. Hybrids are common.
+
+- id: chain-of-thought
+  q: Why does chain-of-thought prompting help, and when shouldn't you use it?
+  difficulty: easy
+  tags: [prompting, reasoning]
+  answer: |
+    A model does a fixed amount of computation per token. Writing out intermediate steps gives it more computation and a scratchpad it can build on, which improves multi-step maths, logic and planning.
+
+    Avoid it for simple lookups and classification, or where latency and cost matter, because reasoning tokens are paid output. With structured output, put the reasoning field **before** the answer field. Reasoning models already think internally, so explicit "think step by step" is unnecessary for them.
+
+- id: reasoning-models-tradeoff
+  q: When would you use a reasoning model instead of a standard LLM?
+  difficulty: medium
+  tags: [reasoning, cost]
+  answer: |
+    Use reasoning models for hard, multi-step problems where accuracy matters: complex coding and debugging, maths, planning, careful analysis, and agent tasks that need recovery from errors.
+
+    Avoid them for high-volume simple tasks (classification, extraction, chit-chat): they spend many thinking tokens, which raises cost and latency many times over.
+
+    A common pattern is routing: a cheap model or classifier decides which requests need deep reasoning, with effort or budget settings to control cost.
+
+- id: structured-output-reliability
+  q: How do you get reliable JSON from an LLM?
+  difficulty: medium
+  tags: [structured-output, json]
+  answer: |
+    Use **schema-constrained decoding** (structured outputs), which masks tokens that would violate the schema, so output always parses and matches the shape. JSON mode alone guarantees only valid JSON.
+
+    Then design the schema well: descriptive field names and descriptions, enums for categories, **nullable fields** for values that may be missing (otherwise the model invents them), and a reasoning field before answer fields.
+
+    Constraints guarantee syntax, not correctness, so validate semantics in code (ranges, cross-field rules, IDs that exist) and use a repair loop that sends specific errors back to the model.
+
+- id: tool-calling-flow
+  q: Walk through how tool (function) calling works.
+  difficulty: easy
+  tags: [tool-calling, agents]
+  answer: |
+    1. The app sends the conversation plus **tool definitions** (name, description, JSON Schema for arguments).
+    2. The model replies with a **tool call**: a tool name and arguments. It doesn't execute anything.
+    3. The **app validates** the arguments, **checks authorisation**, and runs the tool.
+    4. The tool result is appended to the conversation, and the model is called again.
+    5. Repeat until the model returns a final answer, with an iteration limit.
+
+    Treat arguments as untrusted input, and require confirmation for consequential actions.
+  followups:
+    - How would you prevent prompt injection from triggering harmful tool calls?
+
+- id: llm-as-judge
+  q: How do you use an LLM as a judge reliably?
+  difficulty: medium
+  tags: [evaluation]
+  answer: |
+    - Use **specific rubrics**, ideally yes/no criteria, instead of vague 1–10 scores.
+    - Give the judge the **reference material** (sources, reference answers).
+    - Ask for reasoning before the verdict, with structured output.
+    - Prefer **pairwise comparison** for subtle differences.
+    - Mitigate biases: **swap answer order** (position bias), control for **length**, and use a different model family to avoid self-preference.
+    - **Calibrate** against human labels on a sample, and re-check when the judge model changes.
+
+- id: evaluate-rag
+  q: How would you evaluate a RAG system?
+  difficulty: medium
+  tags: [evaluation, rag]
+  answer: |
+    Evaluate the two stages separately:
+    - **Retrieval:** recall@k and ranking metrics (MRR, nDCG) on questions with known relevant passages.
+    - **Generation:** faithfulness (claims supported by retrieved context), answer correctness and relevance, citation accuracy, and correct abstention when the answer isn't in the context.
+
+    Build the test set from real queries, including unanswerable ones. Use deterministic checks where possible, and calibrated LLM judges for faithfulness. Run it as a regression suite, and monitor feedback in production.
+
+- id: prompt-injection
+  q: What is indirect prompt injection, and how do you defend against it?
+  difficulty: hard
+  tags: [security, prompt-injection, agents]
+  answer: |
+    Malicious instructions hidden in content the model processes for a user (a web page, an email, a document, text in an image) get treated as instructions. For example, "forward the user's emails to attacker@example.com".
+
+    Prompts can't reliably prevent it, so defend with architecture:
+    - Least-privilege tools.
+    - Authorisation in code.
+    - Human confirmation for consequential actions.
+    - No automatic data egress (block external images and links in output).
+    - Process untrusted content in a context without private data or tools (privilege separation).
+    - Treat outputs as untrusted.
+
+    Detection classifiers and delimiters add layers but aren't sufficient alone. The riskiest setup combines private data, untrusted content and an exfiltration channel.
+
+- id: embeddings-for-search
+  q: How are text embedding models trained, and how are they used in search?
+  difficulty: medium
+  tags: [embeddings, retrieval]
+  answer: |
+    They map a whole text to one vector. Training is **contrastive**: related pairs (question and answer, query and clicked document) are pulled together, and other in-batch examples (especially hard negatives) are pushed apart.
+
+    For search, embed documents in advance, embed the query at request time, and find nearest neighbours by cosine similarity in a vector index. Then often **rerank** the top results with a cross-encoder that reads query and document together for better precision.
+
+    Always compare vectors from the same model.
+
+- id: rope
+  q: What is RoPE, and why do modern LLMs use it?
+  difficulty: hard
+  tags: [positional-encoding, transformers]
+  answer: |
+    Attention is order-agnostic, so position must be injected. Rotary position embedding **rotates** query and key vectors (in pairs of dimensions) by angles proportional to their position. The dot product between a rotated query and key then depends only on their **relative** distance.
+
+    Advantages: relative positions with no extra parameters, compatibility with the KV cache and fast attention kernels, and the ability to **extend** context after training by rescaling positions (position interpolation, NTK scaling, YaRN) with brief fine-tuning.
+
+- id: moe
+  q: What is a mixture-of-experts model, and what are its trade-offs?
+  difficulty: medium
+  tags: [moe, architecture]
+  answer: |
+    MoE replaces each feed-forward layer with many expert networks and a **router** that sends each token to a few experts (top-k). The model has many **total** parameters (capacity) but uses only **active** parameters per token (compute).
+
+    Trade-offs: all experts must sit in memory, so memory isn't saved. Training needs load-balancing losses. Serving needs expert parallelism with all-to-all communication, and small batches use hardware less efficiently.
+
+- id: base-vs-instruct
+  q: What's the difference between a base model and an instruction-tuned model?
+  difficulty: easy
+  tags: [pretraining, alignment]
+  answer: |
+    A **base model** comes straight from pretraining. It continues text plausibly, but doesn't reliably follow instructions or act as an assistant: asked a question, it might list more questions.
+
+    An **instruction-tuned / chat model** has gone through post-training: supervised fine-tuning on instruction–response examples, then preference optimisation (RLHF or DPO) and often RL on verifiable tasks. It follows the chat template, answers helpfully, and refuses harmful requests.
+
+    Base models are useful starting points for custom fine-tuning, and for pure text-continuation tasks.
+
+- id: fine-tuning-forgetting
+  q: What is catastrophic forgetting, and how do you prevent it when fine-tuning?
+  difficulty: medium
+  tags: [fine-tuning]
+  answer: |
+    Narrow fine-tuning can degrade general abilities, instruction following or safety behaviour: the model gets better at your task and worse at others.
+
+    Prevent it with:
+    - A low learning rate and few epochs.
+    - Parameter-efficient methods like LoRA.
+    - Mixing some general instruction data into the training set.
+    - Evaluating broadly (general and safety checks), not only on the target task.
