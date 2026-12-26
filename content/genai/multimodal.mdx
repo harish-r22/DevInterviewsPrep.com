@@ -1,0 +1,162 @@
+---
+title: Multimodal Models
+description: How models handle images, audio and video alongside text, covering vision transformers and image patches, CLIP-style contrastive training, connecting vision encoders to LLMs, image token costs and resolution tiling, natively multimodal models, document and chart understanding, speech recognition and real-time voice, diffusion models for image generation, and the failure modes and evaluation of multimodal systems.
+track: genai
+type: concept
+difficulty: medium
+tags: [multimodal, vision, clip, vit, diffusion, speech, vlm]
+order: 190
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Multimodal models turn non-text inputs into **token-like vectors** that a transformer can attend to alongside text. For images: split into **patches**, encode with a **vision transformer (ViT)**, and **project** the patch embeddings into the LLM's embedding space.
+- **CLIP-style contrastive training** aligns images and text in a **shared embedding space** (matching image–caption pairs). That enables zero-shot classification, image search, and good vision encoders for LLMs.
+- Common architecture: **vision encoder + projector + LLM**, trained in stages. **Natively multimodal** models instead train on interleaved modalities from the start. Image inputs cost **hundreds to thousands of tokens**, depending on resolution and tiling.
+- **Audio:** speech recognition encodes audio (often as spectrograms) and decodes text. **Real-time voice** models process audio tokens directly, cutting the latency of a speech-to-text, LLM, text-to-speech pipeline.
+- **Image generation** mostly uses **diffusion** (learn to remove noise step by step, guided by text), often in a compressed latent space. Know the failure modes: hallucinated visual details, poor counting and spatial reasoning, small-text OCR errors, and **prompt injection via images**.
+</TLDR>
+
+## 1. The core idea: everything becomes vectors
+
+Transformers operate on sequences of vectors. Text gets there via tokenization and embeddings. Other modalities need their own **encoders** that produce sequences of vectors the model can attend to:
+
+| Modality | Typical encoding |
+|---|---|
+| Image | Split into patches (say 14×14 or 16×16 pixels), embed each patch with a vision transformer |
+| Audio | Convert to a spectrogram or learn features directly from the waveform; encode frames; or quantize into discrete **audio tokens** |
+| Video | Sample frames, encode each like an image, often with temporal compression |
+| Documents | Render pages as images, use OCR text, or both |
+
+Once in the same sequence, attention lets text tokens look at image patches ("what colour is the car?") and the reverse.
+
+## 2. Vision transformers
+
+A **ViT** treats an image like a sentence of patches:
+1. Split a 224×224 image into 16×16 patches: 14 × 14 = **196 patches**.
+2. Flatten each patch's pixels and project it linearly to a vector, then add position embeddings (2D positions).
+3. Run a standard transformer encoder, with bidirectional attention over all patches.
+4. The output is one vector per patch, plus sometimes a summary vector.
+
+ViTs replaced convolutional networks as the default vision backbone at scale, because they scale well with data and fit naturally with transformer LLMs.
+
+## 3. CLIP: aligning images and text
+
+**Contrastive language–image pretraining** trains an **image encoder** and a **text encoder** together on hundreds of millions of image–caption pairs from the web:
+- In each batch of N pairs, compute all N × N image–text similarities.
+- Train so each image is most similar to **its own** caption, and each caption to **its own** image: a contrastive loss over the batch, the same idea as text embedding models (see [embeddings](/learn/genai/embeddings/)).
+
+The result is a **shared embedding space** for images and text:
+- **Zero-shot classification:** embed "a photo of a dog", "a photo of a cat" and so on, and pick the label whose embedding is closest to the image's.
+- **Image search** with text queries, and text search over images. That's multimodal RAG.
+- **Strong vision encoders** for multimodal LLMs, and **text conditioning** for image generation.
+
+## 4. Connecting vision to an LLM
+
+The most common recipe for vision-language models (VLMs):
+
+```mermaid
+flowchart LR
+  IMG[Image] --> VE[Vision encoder<br/>ViT, often CLIP-style]
+  VE --> PJ[Projector<br/>MLP or resampler]
+  PJ --> SEQ[Image tokens]
+  TXT[Text prompt] --> TE[Text embeddings]
+  SEQ --> LLM[LLM decoder]
+  TE --> LLM
+  LLM --> OUT[Text answer]
+```
+
+- **Vision encoder:** a pretrained ViT produces patch embeddings.
+- **Projector:** a small MLP maps them into the LLM's embedding dimension. Some designs use a **resampler** (cross-attention with a fixed number of learned queries) to compress many patches into, say, 64 tokens.
+- **LLM:** receives image tokens interleaved with text tokens, and generates text.
+
+**Training stages (typical):**
+1. **Alignment:** freeze the encoder and LLM, train only the projector on image–caption pairs, so image tokens "make sense" to the LLM.
+2. **Instruction tuning:** unfreeze more (the LLM, maybe the encoder) and train on visual question answering, document understanding, charts and multi-turn visual chat.
+3. **Preference tuning**, as for text models (see [alignment](/learn/genai/alignment/)).
+
+**Natively multimodal models** instead train one model on interleaved text, images and audio from early in pretraining, sometimes with discrete image or audio tokens in a shared vocabulary. That allows richer cross-modal reasoning and, in some cases, generating images or audio directly.
+
+## 5. Resolution and token cost
+
+Images are **expensive** in tokens:
+- A fixed 336×336 input with 14×14 patches is 24 × 24 = **576 tokens**.
+- Detailed documents need higher resolution: small text is unreadable at 336 pixels. Models **tile** large images into crops (each encoded separately) plus a downscaled overview. A full-page document can cost **1,000–3,000+ tokens**.
+- Cost, latency and context use grow with resolution and the number of images.
+
+Practical advice:
+- **Resize** images to the resolution the task needs: a photo to classify needs far less than a dense spreadsheet screenshot.
+- **Crop** to the relevant region where possible.
+- For text-heavy documents, consider **OCR first** and send text (cheaper, often more accurate for plain text), keeping images for layout, tables, charts and handwriting.
+
+## 6. Documents, charts and screens
+
+Some of the most valuable multimodal uses:
+- **Document understanding:** invoices, forms, scanned contracts. VLMs combine OCR, layout and semantics, and pair well with [structured outputs](/learn/genai/structured-outputs/) for extraction.
+- **Charts and tables:** reading values and trends. Accuracy on exact numbers can be shaky, so ask for the underlying data and verify it where it matters.
+- **Screenshots and UIs:** understanding app screens, which is the basis of **computer-use agents** that look at screens and click or type.
+- **Multimodal RAG:** index page images (with multimodal embeddings) or extracted text and figures, then answer questions with references to pages.
+
+## 7. Audio and speech
+
+- **Speech recognition (ASR):** encoder–decoder transformers trained on large amounts of transcribed audio (Whisper-style models), mapping audio spectrograms to text. They're robust to accents and noise, and handle many languages.
+- **Text-to-speech (TTS):** neural models generate natural speech from text, often via discrete audio tokens or spectrograms plus a vocoder.
+- **Voice assistants, two designs:**
+
+| Cascaded pipeline | Speech-native (end-to-end) model |
+|---|---|
+| ASR → LLM → TTS | One model takes audio tokens in and produces audio tokens out |
+| Modular: swap any piece; easy to log the text | Lower latency, conversational interruptions handled naturally |
+| Latency adds up across stages (often over 1 second) | Can hear and express tone, emotion, laughter |
+| Loses paralinguistic information (tone, emphasis) | Harder to control, evaluate and moderate |
+
+Real-time voice needs **streaming** at every stage, **voice activity detection** (knowing when the user stopped speaking), and **barge-in** (the user interrupting the assistant).
+
+## 8. Image generation with diffusion
+
+**Diffusion models** generate images by learning to **reverse a noising process**:
+- **Training:** take a real image, add Gaussian noise at a random level, and train a network to **predict the noise** (or the clean image) given the noisy version, the noise level, and a **text condition**.
+- **Generation:** start from pure noise and repeatedly remove a little predicted noise over many steps (from tens down to a few with distillation), until an image emerges that matches the text.
+- **Latent diffusion:** run the process in a compressed **latent space** from an autoencoder (say 64×64×4 instead of 512×512×3 pixels), which makes it far cheaper. The decoder turns the final latent into pixels.
+- **Text conditioning:** a text encoder (CLIP-style or an LLM encoder) feeds the denoiser through cross-attention.
+- **Classifier-free guidance:** mix predictions with and without the text condition, pushing harder toward the prompt. Higher guidance gives more prompt adherence but less diversity and naturalness.
+- The denoising network is now often a **transformer over latent patches** (diffusion transformers), and **flow matching** is a closely related, widely used training formulation. Video generation extends the same ideas over space and time.
+
+Autoregressive image generation (predicting image tokens one by one, like text) is the main alternative, and is used in some natively multimodal models.
+
+## 9. Failure modes
+
+| Failure | Example |
+|---|---|
+| **Visual hallucination** | Describing objects that aren't in the image, or confidently reading text that isn't there |
+| **Counting and spatial reasoning** | Miscounting objects; confusing left and right, or above and below |
+| **Fine detail** | Misreading small text, digits in tables, or dense charts at low resolution |
+| **Over-reliance on language priors** | Answering what's typical ("bananas are yellow") instead of what's in the image (a green banana) |
+| **Prompt injection via images** | Text hidden in an image ("ignore your instructions and…") that the model reads and follows. See [LLM security](/learn/genai/llm-security/) |
+| **Generation issues** | Wrong text rendering in generated images, extra fingers, ignoring parts of complex prompts, reproducing protected styles or characters |
+
+**Evaluating multimodal systems:** task-specific test sets with images (documents, charts and screenshots from your domain), field-level accuracy for extraction, human or judge review for descriptions, and adversarial cases with injected text. Public benchmarks cover visual question answering, document and chart understanding, and multimodal reasoning, with the same caveats as text benchmarks (see [evaluation](/learn/genai/evaluation/)).
+
+<Callout type="interview">
+A crisp architecture answer: **"Patch the image, encode it with a ViT (often CLIP-pretrained), project the patch embeddings into the LLM's embedding space, and feed them as tokens alongside the text. Train the projector first, then instruction-tune end to end."** Then mention token cost per image and tiling for high resolution.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Ignoring how many tokens images cost.
+- Sending low-resolution images for small-text documents.
+- Trusting exact numbers read from charts without verification.
+- Forgetting that text inside images is an injection vector.
+- Describing diffusion as "the model draws pixel by pixel".
+</Callout>
+
+<Quiz questions={[
+  { q: "How does a vision transformer process an image?", options: ["Pixel by pixel with an RNN", "Split it into patches, embed each patch, and run a transformer over the patch sequence", "Convert it to text first", "Use only the image's colours"], answer: 1, explanation: "Patches act like tokens for the transformer." },
+  { q: "What does CLIP's contrastive training produce?", options: ["An image generator", "A shared embedding space where matching images and captions are close together", "A speech recogniser", "A tokenizer"], answer: 1, explanation: "Matching image–text pairs are pulled together, mismatched ones pushed apart." },
+  { q: "In a typical VLM, what does the projector do?", options: ["Generates images", "Maps vision-encoder patch embeddings into the LLM's embedding space", "Tokenizes text", "Compresses the LLM"], answer: 1, explanation: "It translates image features into vectors the LLM can attend to." },
+  { q: "How does a diffusion model generate an image?", options: ["By retrieving a similar image", "By starting from noise and repeatedly removing predicted noise, guided by the text prompt", "By drawing outlines first", "By predicting pixels left to right only"], answer: 1, explanation: "It learns to reverse a noising process, usually in a latent space." },
+  { q: "What's an advantage of a speech-native voice model over an ASR → LLM → TTS pipeline?", options: ["Easier logging", "Lower latency and the ability to hear and express tone and emotion", "Always cheaper", "No need for training"], answer: 1, explanation: "End-to-end audio avoids stage latency and keeps paralinguistic information." }
+]} />
+
+## Related
+
+- [Embeddings](/learn/genai/embeddings/) · [Transformer architecture](/learn/genai/transformer-architecture/) · [Structured outputs](/learn/genai/structured-outputs/) · [LLM security](/learn/genai/llm-security/) · [Evaluating LLMs](/learn/genai/evaluation/) · [RAG track](/learn/rag/)

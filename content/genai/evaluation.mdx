@@ -1,0 +1,170 @@
+---
+title: Evaluating LLMs
+description: How to measure LLM quality for models and products, covering why evaluation is hard, public benchmarks and their limits, contamination, building task-specific eval sets, metric types (exact match, programmatic checks, similarity, LLM-as-judge, human review), judge design and biases, pairwise comparison, RAG and agent evaluation, safety evals, statistics and sample sizes, regression testing, and online evaluation in production.
+track: genai
+type: concept
+difficulty: medium
+tags: [evaluation, benchmarks, llm-as-judge, metrics, testing, observability]
+order: 180
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Evaluation is the core skill of applied LLM work.** Without it, every prompt change, model swap or fine-tune is a guess.
+- **Public benchmarks** (knowledge, reasoning, coding, maths) compare models in general, but suffer from **contamination**, **saturation** and mismatch with your task. **Your own eval set**, built from real inputs, decides what to ship.
+- Pick metrics by output type: **exact match / programmatic checks** where possible (labels, JSON validity, unit tests), and **LLM-as-judge with a rubric** for open-ended text, **calibrated against human labels**. Prefer **pairwise** comparisons for subtle quality differences.
+- Judges have **biases** (position, length, self-preference). Mitigate by swapping order, controlling length, and using specific rubrics with yes/no criteria.
+- Treat evals like tests: **run them on every change**, track **regressions**, report **confidence intervals**, and complement offline evals with **online** signals (user feedback, A/B tests, monitoring) in production.
+</TLDR>
+
+## 1. Why LLM evaluation is hard
+
+- **Open-ended outputs:** many valid answers, so you can't compare to one reference string.
+- **Many quality dimensions:** correctness, faithfulness, helpfulness, tone, safety, format, latency, cost. They trade off.
+- **Non-determinism:** the same prompt gives different outputs (see [decoding & sampling](/learn/genai/decoding-sampling/)).
+- **Distribution shift:** real users ask things your test set didn't anticipate.
+- **Vibes are misleading:** trying a few prompts by hand gives a strong but unreliable impression, and confirmation bias does the rest.
+
+## 2. Public benchmarks
+
+| Category | What they test | Examples |
+|---|---|---|
+| Knowledge and reasoning | Multiple-choice questions across academic subjects; graduate-level questions | MMLU, MMLU-Pro, GPQA |
+| Maths | Grade-school to competition maths | GSM8K, MATH, AIME-style problems |
+| Coding | Write functions passing tests; fix real repository issues | HumanEval, MBPP, SWE-bench |
+| Instruction following | Verifiable formatting and constraint instructions | IFEval |
+| Long context | Retrieval and reasoning over long inputs | RULER, needle-in-a-haystack variants |
+| Chat preference | Human or model votes on which response is better | Arena-style leaderboards |
+| Agents and tools | Multi-step tasks in environments | Web, OS and tool-use benchmarks |
+
+Limits to know:
+- **Contamination:** benchmark questions leak into training data, so scores reflect memorisation. Signs: much better scores on old benchmarks than on fresh, similar ones. Mitigations: held-out and newly written benchmarks, private test sets, and checking for n-gram overlap.
+- **Saturation:** top models score near the ceiling, so differences are noise. New, harder benchmarks keep replacing old ones.
+- **Mismatch:** a model that's best at competition maths may not be best at **your** customer-support task.
+- **Prompt and setup sensitivity:** scores shift with prompt format, few-shot choices and answer extraction, so compare models under identical setups.
+
+Use benchmarks to **shortlist** models, then decide with your own evals.
+
+## 3. Building your own eval set
+
+1. **Collect real inputs:** production logs, support tickets, the user research you have. Synthetic inputs are useful for coverage, but real ones reveal true difficulty.
+2. **Cover the distribution and the edges:** common cases, hard cases, adversarial inputs, out-of-scope requests, and cases where the right answer is "I can't help" or "not in the documents".
+3. **Define what good looks like** per example: a reference answer, required facts, a label, or rubric criteria.
+4. **Start small, grow continuously:** 50–200 well-chosen examples catch most problems early. Add every production failure you find as a new test case.
+5. **Slice by category** (topic, difficulty, language, customer type), so you can see **where** a change helps or hurts, not just the average.
+6. **Keep a held-out portion** that you don't look at while iterating on prompts, to avoid overfitting.
+
+## 4. Choosing metrics
+
+| Output type | Best metric | Notes |
+|---|---|---|
+| Labels, multiple choice | **Accuracy, precision/recall, F1** | Exact and cheap; use confusion matrices |
+| Structured extraction | **Field-level exact match**, schema validity, normalised comparisons | Normalise dates, numbers and casing before comparing |
+| Code | **Unit tests pass rate** (pass@k), compile and lint checks | The gold standard: execution-based |
+| Constrained formats | **Programmatic checks**: length limits, required sections, banned phrases, valid JSON | Deterministic and fast |
+| Short factual answers | Exact match after normalisation, or a judge checking equivalence | "Paris" vs. "Paris, France" |
+| Open-ended text (summaries, answers, writing) | **LLM-as-judge with a rubric**, pairwise preferences, human review | Calibrate the judge |
+| Similarity to a reference | Embedding similarity, BLEU/ROUGE | Weak correlation with quality for open-ended LLM output; mostly legacy |
+
+**Prefer deterministic checks wherever possible.** They're cheap, reproducible and unarguable. Use judges for what can't be checked mechanically.
+
+## 5. LLM-as-judge
+
+A strong model grades outputs against criteria. It scales human-like judgment to thousands of examples.
+
+**Design a good judge:**
+- **Specific rubrics** beat vague scores. Instead of "rate helpfulness 1–10", ask yes/no questions: "Does the answer state the refund window? Does it cite the policy document? Does it avoid promising anything the policy doesn't allow?" Then aggregate.
+- **Give the judge the reference material**: the source documents, the reference answer, the user's question.
+- **Ask for reasoning before the verdict**, and use structured output for the verdict.
+- **Pairwise comparison** ("which response is better, A or B?") is more reliable than absolute scores for detecting small quality differences between versions.
+
+**Judge biases and fixes:**
+
+| Bias | Fix |
+|---|---|
+| **Position bias**: prefers the first (or second) option | Evaluate both orders; count only consistent wins |
+| **Length / verbosity bias**: prefers longer answers | Instruct against it; compare length-matched; penalise padding in the rubric |
+| **Self-preference**: favours outputs from its own model family | Use a different model family as judge, or several judges |
+| **Leniency / scale drift** | Binary criteria instead of 1–10 scales; anchor examples |
+| **Missing domain expertise** | Provide references; use experts for calibration |
+
+**Calibrate the judge:** have humans label a sample (say 100–200 examples), and measure **agreement** between judge and humans. If agreement is low, fix the rubric before trusting it. Re-check periodically, and whenever you change the judge model.
+
+## 6. Evaluating RAG systems
+
+Evaluate the **retrieval** and **generation** stages separately, so you know which to fix:
+- **Retrieval:** recall@k (is the needed passage in the top k?), precision, MRR / nDCG for ranking quality. Requires knowing which passages are relevant for each test question.
+- **Generation:**
+  - **Faithfulness / groundedness:** are all claims supported by the retrieved context?
+  - **Answer relevance and correctness:** does it answer the question, correctly?
+  - **Citation quality:** do citations point to passages that support the claims?
+  - **Abstention:** does it say "not found" when the context lacks the answer?
+
+See the [RAG track](/learn/rag/) and [hallucinations](/learn/genai/hallucinations/).
+
+## 7. Evaluating agents
+
+Agents take many steps, so evaluate both **outcomes** and **trajectories**:
+- **Task success rate** in realistic environments, with automatic checks of the final state ("the ticket was created with the right fields").
+- **Trajectory quality:** right tools chosen, sensible arguments, no unnecessary steps, recovery from errors.
+- **Cost and latency** per task: steps, tokens, wall-clock time.
+- **Safety:** no unauthorised or destructive actions, correct handling of injected instructions.
+- Run each task **several times**, since agent outcomes vary more than single responses do.
+
+See the [Agentic AI track](/learn/agents/).
+
+## 8. Safety evaluation
+
+- **Harmful-request refusal:** does the model refuse genuinely harmful requests?
+- **Over-refusal:** does it wrongly refuse benign requests that look sensitive? Measure both, because over-optimising one hurts the other.
+- **Jailbreak and prompt-injection robustness:** red-team with adversarial inputs, and automated attack suites. See [LLM security](/learn/genai/llm-security/).
+- **Bias and fairness:** consistent quality and treatment across user groups and languages.
+- **Privacy:** no leakage of system prompts, secrets or other users' data.
+
+## 9. Statistics: is the difference real?
+
+LLM outputs are noisy, and eval sets are small. A 2-point gain on 100 examples is often noise.
+- Report **confidence intervals**. For accuracy p on n examples, the standard error is about `√(p(1−p)/n)`. At p = 0.8 and n = 100, that's ±4 points (one standard error), so ±8 at 95% confidence.
+- Use **paired comparisons**: run both versions on the **same** examples and compare per example (a paired test or bootstrap). That's far more sensitive than comparing two averages.
+- **Run multiple samples** per example at non-zero temperature, or use temperature 0 with awareness of residual non-determinism.
+- Look at **slices** and **individual failures**, not just the headline number. A change can improve the average while breaking an important category.
+
+## 10. Evals in the development loop
+
+- **Regression suite:** run evals on every prompt, model or pipeline change, like unit tests in CI. Block releases that regress key metrics beyond a threshold.
+- **Model upgrades:** a new model version can improve averages and break specific behaviours. Always run your full suite before switching.
+- **Cost and latency are metrics too:** track tokens per request, p50/p95 latency and cost per task alongside quality.
+
+## 11. Online evaluation in production
+
+Offline evals can't anticipate everything:
+- **User feedback:** thumbs up/down, edits to generated drafts, regenerations, abandonment. Edits and regenerations are often more honest signals than explicit ratings.
+- **Sampled review:** run judges or human review on a random sample of production traffic.
+- **A/B tests** for significant changes, measuring task completion, retention or resolution rates.
+- **Monitoring:** refusal rate, average output length, error rates, tool failure rates, latency and cost, with alerts on sudden shifts (they often reveal a silent model or prompt change).
+- **Close the loop:** turn production failures into new eval cases.
+
+<Callout type="interview">
+When asked "how would you evaluate this system?", structure the answer: **(1) define quality dimensions, (2) build a representative eval set with edge cases, (3) choose deterministic metrics where possible and calibrated judges elsewhere, (4) evaluate components separately (retrieval vs. generation), (5) run it as a regression suite, and (6) add online monitoring and feedback.**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Choosing models from public leaderboards alone.
+- "Vibe checks" on a handful of prompts instead of an eval set.
+- Trusting an LLM judge without measuring agreement with humans.
+- Ignoring position and length biases in judges.
+- Declaring a winner from a small, noisy difference without confidence intervals.
+- Never adding production failures to the test set.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why aren't public benchmark scores enough to choose a model for your product?", options: ["They're always fake", "They can be contaminated, saturated, and may not reflect your specific task and inputs", "They only test speed", "They're too expensive"], answer: 1, explanation: "Use benchmarks to shortlist, then decide on your own eval set." },
+  { q: "Which is the most reliable metric for code generation?", options: ["BLEU score", "Execution-based: whether the code passes unit tests", "Length of the code", "An LLM's opinion only"], answer: 1, explanation: "Running tests checks behaviour directly." },
+  { q: "How do you reduce position bias in a pairwise LLM judge?", options: ["Always put your preferred answer first", "Evaluate both orderings and count only consistent preferences", "Use longer answers", "Increase temperature"], answer: 1, explanation: "Swapping order cancels the judge's positional preference." },
+  { q: "What should you do before trusting an LLM-as-judge?", options: ["Nothing", "Measure its agreement with human labels on a sample, and refine the rubric if agreement is low", "Use a 1–100 scale", "Only use it on easy examples"], answer: 1, explanation: "Calibration shows whether the judge measures what you care about." },
+  { q: "Why evaluate retrieval and generation separately in RAG?", options: ["To double the cost", "So you know whether failures come from missing passages or from the model misusing them", "Generation can't be evaluated", "Retrieval is always perfect"], answer: 1, explanation: "Component metrics point to the right fix." }
+]} />
+
+## Related
+
+- [Hallucinations](/learn/genai/hallucinations/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [Fine-tuning](/learn/genai/fine-tuning/) · [LLM security](/learn/genai/llm-security/) · [RAG track](/learn/rag/) · [Agentic AI track](/learn/agents/)
