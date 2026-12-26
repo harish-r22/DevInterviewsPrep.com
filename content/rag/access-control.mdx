@@ -1,0 +1,153 @@
+---
+title: Metadata Filtering & Access Control
+description: How to make RAG respect permissions and use metadata, covering why the LLM must never be the permission check, modelling ACLs on chunks, syncing permissions from source systems, enforcing filters at query time across every retriever, multi-tenant isolation strategies, performance of permission filters, caching risks, deletion and right-to-be-forgotten, auditing, and testing for leaks.
+track: rag
+type: concept
+difficulty: hard
+tags: [access-control, permissions, multi-tenancy, metadata, security, filtering]
+order: 90
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An enterprise RAG system **must only retrieve what the asking user can see** in the source system. Once a chunk is in the prompt, the model can reveal it, so **permission checks happen at retrieval**, in code, never in the prompt.
+- Store **ACL metadata on every chunk** (tenant, allowed users and groups, or a reference to the source document's permissions), and apply a **filter on every query**, in **every retriever** (vector **and** keyword).
+- **Sync permissions** from source systems continuously, and handle changes and revocations quickly. Stale ACLs are a leak.
+- For **multi-tenant** systems, isolate tenants by **separate indexes or namespaces** (strongest) or a **mandatory tenant filter** (cheaper), and design so a missing filter fails closed.
+- Watch secondary leak paths: **caches** keyed without the user, **conversation memory**, **logs**, **evaluation data**, and **deleted documents** still in the index. **Test** for leaks explicitly.
+</TLDR>
+
+## 1. Why this is critical
+
+A company indexes its wiki, shared drives, Slack and HR system. An intern asks "What are the salary bands for senior engineers?" If retrieval returns the confidential HR spreadsheet, the model will cheerfully summarise it. Asking the model to "not reveal confidential information" isn't a control: it can't know what this user may see, and [prompt injection](/learn/genai/llm-security/) can override such instructions anyway.
+
+**The rule:** the set of chunks that can **ever** reach the prompt is decided by deterministic code that knows the user's identity and permissions.
+
+## 2. Modelling permissions on chunks
+
+Every chunk inherits its document's access rules:
+
+```json
+{
+  "chunk_id": "doc_552#c3",
+  "tenant_id": "acme",
+  "acl": {
+    "allow_groups": ["hr-team", "execs"],
+    "allow_users": ["u_8812"],
+    "deny_users": []
+  },
+  "classification": "confidential",
+  "source": "sharepoint",
+  "document_id": "doc_552"
+}
+```
+
+Common models:
+
+| Approach | How | Trade-off |
+|---|---|---|
+| **Denormalised ACLs on chunks** | Store allowed users and groups directly; filter in the index | Fast queries; permission changes require updating every chunk of the document |
+| **Document-level ACL lookup** | Chunks store `document_id`; check permissions in a separate ACL service after retrieval | Easy updates; post-filtering can return too few results, and adds latency |
+| **Hybrid** | Coarse filters in the index (tenant, department, classification); fine-grained check in an ACL service on the candidates | Common in practice |
+| **Query the source system** | Ask the source (SharePoint, Google Drive) whether the user can access each candidate | Always current; slow and rate-limited, so use only for final verification of a few results |
+
+**Groups, not users,** wherever possible: "allow group hr-team" stays valid when people join the team. Resolve the user's group memberships at query time, from your identity provider, and cache them briefly.
+
+## 3. Syncing permissions
+
+Permissions live in the source systems and change constantly: people change teams, documents get re-shared, access is revoked.
+- **Ingest ACLs with content**, using the source's APIs.
+- **Listen for permission changes** (webhooks, change feeds) and update affected chunks quickly. A revoked share that still shows in search for a day is a real incident.
+- **Periodic full reconciliation** catches missed events.
+- When the source system's permission model is complex (inheritance, links shared with "anyone in the org", external guests), map it carefully and **default to deny** for anything you can't interpret.
+
+## 4. Enforcing at query time
+
+```mermaid
+flowchart LR
+  U[User request<br/>+ auth token] --> ID[Resolve identity<br/>user, groups, tenant]
+  ID --> F[Build mandatory filter]
+  F --> V[Vector search<br/>with filter]
+  F --> K[Keyword search<br/>with filter]
+  V --> M[Fuse + rerank]
+  K --> M
+  M --> CHK[Optional final ACL check<br/>on top results]
+  CHK --> LLM[LLM context]
+```
+
+- Derive identity from the **authenticated session**, never from anything the client or the model says.
+- Build the filter **in one place** (a shared library or retrieval service) and apply it to **every** retriever: vector, keyword, any graph or SQL source. A filter applied in one path but not another is a classic leak.
+- **Fail closed:** if identity can't be resolved or the ACL service is down, return no results rather than unfiltered ones.
+- Make it **impossible to query without a filter**, for example a retrieval API that requires a user context and adds the filter itself, instead of trusting each caller.
+
+## 5. Multi-tenant isolation
+
+For SaaS products serving many customers:
+
+| Strategy | Isolation | Cost and ops |
+|---|---|---|
+| **Index (or database) per tenant** | Strongest: queries can't cross tenants | Many indexes; harder for very many small tenants |
+| **Namespace / partition per tenant** within a shared cluster | Strong, if the store enforces namespaces | Good balance; supported by many vector stores |
+| **Shared index + mandatory tenant_id filter** | Depends entirely on the filter always being applied | Cheapest and simplest to scale; highest risk from bugs |
+
+Large tenants can get dedicated indexes, and small ones share partitioned indexes. Whatever the approach, **embeddings, caches, conversation memory and fine-tuned models** must respect tenant boundaries too.
+
+## 6. Performance of permission filters
+
+Permission filters can be **very selective** (a user sees 0.1% of documents) or very broad. That interacts badly with ANN indexes:
+- **Post-filtering** ANN results: with selective filters, almost all of the top-k are dropped, and users see few or no results. See [vector search](/learn/rag/vector-search/).
+- Prefer stores with **filter-aware ANN search**, and use **partitioning** for coarse dimensions (tenant, department).
+- For users with access to very few documents, **exact search over their accessible set** can be fast and perfectly accurate.
+- Keep ACL fields **indexed** for fast filtering, and test latency with realistic permission distributions, not with an admin account that can see everything.
+
+## 7. Secondary leak paths
+
+| Path | Risk | Fix |
+|---|---|---|
+| **Response and retrieval caches** | A cached answer computed for an admin is served to an intern | Include user (or permission-set) identity in cache keys, or cache only public content |
+| **Conversation memory and summaries** | Shared or cross-user memory carries restricted facts | Scope memory per user; never share across users |
+| **Query suggestions / autocomplete** | Suggests titles of documents the user can't open | Filter suggestions by permissions too |
+| **Logs, traces, eval datasets** | Contain restricted text visible to engineers | Access controls and retention on logs; redact sensitive data in eval sets |
+| **Fine-tuned models** | Trained on restricted data, which can then come out for anyone | Don't fine-tune on data that's not visible to all users of the model |
+| **Deleted documents** | Still in the index after deletion in the source | Propagate deletes promptly; periodic reconciliation |
+| **Citations and links** | Reveal titles or URLs of restricted documents | Only cite retrieved, permitted chunks |
+
+## 8. Deletion and data rights
+
+- **Deletes must propagate:** when a document is deleted at the source, remove its chunks, embeddings and cached answers promptly.
+- **Right to be forgotten / data deletion requests:** be able to find and remove all chunks derived from a person's data or a given document, which needs `document_id` and source links on every chunk.
+- **Retention policies:** expire content when the source does.
+
+## 9. Auditing and testing
+
+- **Audit log** per request: user, resolved groups, filters applied, chunk IDs retrieved and returned. It makes investigations possible and proves compliance.
+- **Leak tests** in CI: create test users with specific permissions and restricted canary documents, and assert they're **never** retrieved or mentioned for unauthorised users, through every retriever and cache.
+- **Red-team** with prompt injection attempts to extract restricted data (which should be impossible by design, since restricted data never enters the context).
+
+## 10. Metadata filtering beyond permissions
+
+The same machinery powers useful **relevance** filters: document type, product, version, language, region, date ranges, source system and status (current or deprecated). Extract them from queries (see [query transformation](/learn/rag/query-transformation/)) or expose them in the UI as facets. Unlike permission filters, these can be **relaxed** when they return nothing. Permission filters never are.
+
+<Callout type="interview">
+State the principle first: **"The LLM is never the access-control layer. I attach ACLs to every chunk, resolve the user's identity and groups from the session, and enforce a mandatory filter in every retriever, failing closed. Then I check caches, memory and logs, because those are the leaks people forget."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Asking the model to hide restricted content instead of never retrieving it.
+- Applying permission filters in the vector path but not the keyword path (or the reverse).
+- Caching answers without the user's permissions in the key.
+- Slow or missing propagation of permission revocations and deletions.
+- Testing with an admin account that can see everything.
+</Callout>
+
+<Quiz questions={[
+  { q: "Where must permission checks happen in a RAG system?", options: ["In the system prompt", "At retrieval time in code, so restricted chunks never reach the prompt", "After the answer is generated", "In the user interface only"], answer: 1, explanation: "Once text is in the context, the model may reveal it." },
+  { q: "Why apply the permission filter to both vector and keyword retrievers?", options: ["For speed", "A filter missing from either path leaks documents into fused results", "Keyword search doesn't need permissions", "To improve recall"], answer: 1, explanation: "Every retrieval path must enforce the same rules." },
+  { q: "What should happen if the ACL service is unavailable?", options: ["Return unfiltered results", "Fail closed: return no restricted results rather than unfiltered ones", "Ask the model to guess", "Retry forever"], answer: 1, explanation: "Unavailability must never widen access." },
+  { q: "Which is a common secondary leak path?", options: ["Tokenization", "A response cache keyed only by question text, serving an admin's answer to other users", "Chunk overlap", "BM25 scoring"], answer: 1, explanation: "Caches must include permission context in their keys." },
+  { q: "What's the strongest tenant isolation option?", options: ["A shared index with no filter", "A separate index or database per tenant", "Asking tenants to be careful", "Rate limiting"], answer: 1, explanation: "Queries physically can't reach another tenant's data." }
+]} />
+
+## Related
+
+- [LLM security](/learn/genai/llm-security/) · [Vector search](/learn/rag/vector-search/) · [Hybrid search](/learn/rag/hybrid-search/) · [Query transformation](/learn/rag/query-transformation/) · [RAG in production](/learn/rag/rag-in-production/)

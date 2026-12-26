@@ -1,0 +1,155 @@
+---
+title: Query Transformation & Routing
+description: How to turn what users type into effective retrieval, covering the query–document mismatch, conversational rewriting into standalone questions, query expansion and multi-query retrieval, HyDE, decomposition of multi-part questions, step-back prompting, extracting metadata filters, routing to indexes and tools, deciding when not to retrieve, and the latency and cost of each technique.
+track: rag
+type: concept
+difficulty: medium
+tags: [query-rewriting, hyde, multi-query, routing, decomposition, retrieval]
+order: 80
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- User queries are often **short, vague, conversational or multi-part**, and phrased differently from documents. Transforming the query before retrieval fixes many "the answer was in the docs but we didn't find it" failures.
+- **Conversational rewriting** is essential in chat: turn "what about contractors?" into a **standalone question** using the conversation history.
+- **Multi-query / expansion** generates several phrasings and fuses results, boosting recall. **HyDE** embeds a **hypothetical answer** instead of the question, matching document style.
+- **Decompose** compound questions into sub-questions retrieved separately. **Extract filters** (dates, products, document types) into structured metadata constraints.
+- **Route** each query to the right source: a vector index, SQL, an API, a web search, or no retrieval at all. Each transformation adds an LLM call (latency and cost), so apply them **selectively**.
+</TLDR>
+
+## 1. The query–document mismatch
+
+| User query | What the document says |
+|---|---|
+| "how long do I get off when I have a baby" | "Eligible employees receive 16 weeks of paid parental leave" |
+| "it keeps crashing" (third message in a chat about the mobile app) | "Known issue: iOS app crashes on launch after update 5.2" |
+| "compare the pro and enterprise plans and tell me which has SSO" | Two separate pricing pages, plus a security page |
+| "policy changes last quarter" | Documents with `updated_at` dates and no word "changes" |
+
+Retrieval matches the query **as written**. If the query is vague, conversational or structured differently from the documents, the right passages rank low. Query transformation closes that gap.
+
+## 2. Conversational rewriting
+
+In multi-turn chat, follow-ups depend on context:
+
+```text
+User:      What's the parental leave policy?
+Assistant: Employees get 16 weeks of paid leave…
+User:      And for contractors?
+```
+
+Searching "And for contractors?" retrieves garbage. A small, fast LLM call rewrites it, using recent history, into a **standalone query**: "What is the parental leave policy for contractors?"
+
+- Always do this for chat-based RAG. It's the highest-value transformation.
+- Keep the rewrite prompt focused: resolve pronouns and references, keep the user's intent, don't answer the question.
+- Use the rewritten query for retrieval, but show the model the **original conversation** when generating the answer.
+
+## 3. Expansion and multi-query retrieval
+
+Generate **several reformulations** of the query, retrieve for each, and fuse the results (with [RRF](/learn/rag/hybrid-search/)):
+
+```text
+original:  "how long do I get off when I have a baby"
+variants:  "parental leave duration"
+           "maternity and paternity leave policy"
+           "paid leave after childbirth or adoption"
+```
+
+- Improves **recall** by covering vocabulary the user didn't use.
+- Costs one LLM call plus several searches (run in parallel).
+- Classic **keyword expansion** (synonyms, acronym dictionaries, spelling correction) is a cheaper version for BM25.
+
+## 4. HyDE: hypothetical document embeddings
+
+Questions and answers look different: a question is short and interrogative, and a document passage is declarative and detailed. **HyDE** bridges this:
+1. Ask an LLM to write a **hypothetical answer** to the query, without retrieval. It may contain made-up details.
+2. **Embed the hypothetical answer** and search with that vector.
+3. Use the **real** retrieved documents for the final answer.
+
+The hypothetical answer "looks like" the documents you're looking for, so its embedding lands near them. Even if its facts are wrong, its **style and vocabulary** help.
+- Works well when queries are short and documents are long and technical.
+- Risks: the generated answer can drift toward the model's assumptions and retrieve the wrong things. It adds latency. Never show the hypothetical text to users.
+
+## 5. Decomposition
+
+Compound questions need information from several places:
+
+> "Which plan includes SSO, and how much more is it than the Pro plan per year?"
+
+Decompose into sub-questions:
+1. "Which plans include SSO?"
+2. "What is the annual price of the Pro plan?"
+3. "What is the annual price of the Enterprise plan?"
+
+Retrieve for each, and give all the results to the model, which composes the answer. For **multi-hop** questions, where sub-question 2 depends on the answer to sub-question 1, retrieve **iteratively**: answer the first, then form the next query from it. That leads naturally into [agentic RAG](/learn/rag/advanced-rag/).
+
+**Step-back prompting** goes the other way: for a very specific question, also retrieve for a more **general** version ("What are the rules for leave eligibility?" for "Can I take leave in my second month?"), so the model gets the principle as well as the detail.
+
+## 6. Extracting filters (self-querying)
+
+Many queries contain **constraints** that should be **metadata filters**, not search terms:
+
+```text
+"security policy changes in the last 3 months for the EU team"
+→ query:   "security policy changes"
+→ filters: { doc_type: "policy", topic: "security", updated_at >= 2026-09-26, region: "EU" }
+```
+
+An LLM with **structured output** (see [structured outputs](/learn/genai/structured-outputs/)), given the list of filterable fields and allowed values, turns natural language into a search query plus filters. Filtering is precise in a way semantic similarity isn't, especially for **dates**, **versions**, **products** and **document types**.
+
+Validate extracted filters (known fields, allowed values, sensible dates), and fall back to unfiltered search if the filtered search returns nothing.
+
+## 7. Routing
+
+Not every question should go to the same vector index:
+
+```mermaid
+flowchart LR
+  Q[Query] --> RT[Router<br/>classifier or LLM]
+  RT -->|policy / how-to| V[Docs index<br/>hybrid search]
+  RT -->|numbers, aggregates| SQL[SQL over<br/>analytics tables]
+  RT -->|account-specific| API[Account API<br/>tool call]
+  RT -->|current events| WEB[Web search]
+  RT -->|chit-chat / general| NONE[Answer directly<br/>no retrieval]
+```
+
+- **Index routing:** separate indexes for HR, engineering and legal, or for different products. Search the relevant one(s) to improve precision and speed.
+- **Tool routing:** "How many tickets did we close last week?" is a **database query**, not a document search. "What's the status of my order?" is an **API call**.
+- **No retrieval:** greetings, simple general knowledge, or follow-ups fully answered by the conversation. Skipping retrieval saves latency and avoids irrelevant context.
+- **Implementation:** a small classifier (fast, cheap) for common cases, or an LLM with tool definitions that chooses (flexible, slower). An LLM choosing among tools over several steps is [agentic RAG](/learn/rag/advanced-rag/).
+
+## 8. Costs and when to use what
+
+| Technique | Extra cost | Use when |
+|---|---|---|
+| Conversational rewrite | 1 small LLM call | **Always** in multi-turn chat |
+| Filter extraction | 1 small LLM call (structured output) | Queries often mention dates, products or types |
+| Multi-query | 1 LLM call + several parallel searches | Recall is the bottleneck; vocabulary mismatch is common |
+| HyDE | 1 LLM call (writing a passage) | Short queries over long technical documents |
+| Decomposition / iterative | Several LLM calls and searches | Compound and multi-hop questions |
+| Routing | Classifier or 1 LLM call | Multiple sources or tools |
+
+Combine transformations into **one** LLM call where possible (rewrite + filters + route in a single structured output), and use **small, fast models** for them. Skip them for simple queries. Measure whether each technique actually improves **recall@k** on your eval set before keeping it.
+
+<Callout type="interview">
+In a design discussion, mention at least **conversational rewriting** and **filter extraction**, the most practical wins, and **routing** to SQL or APIs for questions documents can't answer. Then note the latency cost and say you'd evaluate each technique's recall gain.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Searching with raw follow-up messages ("and for contractors?").
+- Using semantic search for constraints that should be filters (dates, versions).
+- Running every expensive transformation on every query.
+- Showing HyDE's hypothetical answer to users, or using it as the answer.
+- Sending numeric and aggregate questions to a document index instead of a database.
+</Callout>
+
+<Quiz questions={[
+  { q: "A user's third message is 'what about for contractors?'. What should happen before retrieval?", options: ["Search the message as is", "Rewrite it into a standalone question using the conversation history", "Ignore it", "Use only keyword search"], answer: 1, explanation: "Follow-ups lack the context retrieval needs." },
+  { q: "What does HyDE embed for searching?", options: ["The raw question", "A hypothetical answer generated by an LLM, which resembles the target documents", "The document titles", "Random text"], answer: 1, explanation: "Answer-like text lands closer to answer-containing passages." },
+  { q: "'Security policy updates from the last 3 months' — how should '3 months' be handled?", options: ["As part of the semantic query", "Extracted as a date filter on updated_at", "Ignored", "Sent to BM25 only"], answer: 1, explanation: "Structured constraints belong in metadata filters." },
+  { q: "'How many support tickets did we close last week?' — where should this be routed?", options: ["The document vector index", "A SQL or analytics query tool", "Web search", "HyDE"], answer: 1, explanation: "Aggregates come from databases, not document passages." }
+]} />
+
+## Related
+
+- [Hybrid search](/learn/rag/hybrid-search/) · [Access control & filtering](/learn/rag/access-control/) · [Advanced RAG](/learn/rag/advanced-rag/) · [Structured outputs](/learn/genai/structured-outputs/) · [RAG evaluation](/learn/rag/rag-evaluation/)

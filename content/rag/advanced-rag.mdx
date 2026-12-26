@@ -1,0 +1,155 @@
+---
+title: "Advanced RAG: Agentic, Graph & Multimodal"
+description: Patterns beyond single-shot retrieval, covering iterative and multi-hop retrieval, agentic RAG where the model plans searches and uses tools, corrective and self-reflective RAG, knowledge graphs and GraphRAG for relationship and global questions, structured data and text-to-SQL, multimodal RAG over images, tables and page screenshots, long-context hybrids, and when the added complexity pays off.
+track: rag
+type: concept
+difficulty: hard
+tags: [agentic-rag, graphrag, knowledge-graph, multimodal, text-to-sql, multi-hop]
+order: 110
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Single-shot RAG** (retrieve once, answer once) fails on **multi-hop** questions, questions needing **structured data**, and **global** questions about a whole corpus. Advanced patterns address each.
+- **Iterative / agentic RAG:** the model decides **what to search next** based on what it found, uses tools (search, SQL, APIs), and stops when it has enough. It's more capable, but slower, costlier and harder to evaluate.
+- **Corrective / self-reflective RAG:** grade retrieved passages and the draft answer, then **re-retrieve or rewrite** when they're weak.
+- **Knowledge graphs and GraphRAG** capture **entities and relationships**, helping with "how is X connected to Y" and corpus-wide summary questions that chunk retrieval handles poorly.
+- **Structured data** belongs in databases queried with **text-to-SQL** or APIs. **Multimodal RAG** retrieves images, charts and page screenshots for vision-capable models. Add complexity only when evaluation shows simple RAG is failing.
+</TLDR>
+
+## 1. Where single-shot RAG breaks
+
+| Question type | Example | Why simple RAG fails |
+|---|---|---|
+| **Multi-hop** | "Who manages the team that owns the payments service?" | Needs one lookup (owner team), then another (its manager). The second query depends on the first answer |
+| **Comparison across sources** | "How did our refund policy change between 2024 and 2026?" | Needs both versions, explicitly |
+| **Aggregation / numbers** | "How many enterprise customers churned last quarter?" | The answer is in a database, not a passage |
+| **Global / thematic** | "What are the main complaints across all customer feedback this year?" | No single chunk contains it; it needs synthesis across thousands |
+| **Relationship** | "Which suppliers are linked to both of these incidents?" | Relationships are scattered across documents |
+| **Visual** | "What does the architecture diagram show for the auth flow?" | The information is in an image |
+
+## 2. Iterative and multi-hop retrieval
+
+Let retrieval happen **in a loop**:
+1. Retrieve for the question.
+2. Read the results. Is there enough to answer? If not, what's missing?
+3. Form a **new query** from what was learned ("payments service is owned by Team Atlas" → "Who manages Team Atlas?").
+4. Repeat until enough information is gathered, or a step limit is hit.
+
+This can be a fixed pipeline (decompose, then retrieve each sub-question; see [query transformation](/learn/rag/query-transformation/)), or decided by the model at each step, which is agentic RAG.
+
+## 3. Agentic RAG
+
+The LLM acts as an **agent** with retrieval and other tools, choosing which to call and when:
+
+```mermaid
+flowchart LR
+  Q[Question] --> A[LLM agent<br/>plan next step]
+  A -->|search docs| S[Hybrid search tool]
+  A -->|query data| SQL[SQL tool]
+  A -->|look up record| API[Internal API tool]
+  S --> A
+  SQL --> A
+  API --> A
+  A -->|enough evidence| ANS[Answer with citations]
+```
+
+- **Tools:** document search (with filters), SQL over analytics tables, internal APIs, web search, a calculator.
+- **Planning:** the model decomposes the question, chooses tools, reads results, and adapts.
+- **Stopping:** when it has sufficient evidence, or after a **step and cost budget**.
+
+**Benefits:** handles multi-hop, mixed-source and exploratory questions. Recovers from a bad first search by trying another.
+
+**Costs and risks:**
+- **Latency:** several LLM calls and tool calls, so seconds to tens of seconds.
+- **Cost:** many more tokens per question.
+- **Reliability:** loops, redundant searches, premature stopping, tool misuse.
+- **Evaluation:** whole **trajectories** must be judged, not just final answers. See [evaluation](/learn/genai/evaluation/).
+- **Security:** more tools mean more ways for [prompt injection](/learn/genai/llm-security/) to cause harm.
+
+A common design: **route** simple questions to fast single-shot RAG, and complex ones to the agentic path. See the [Agentic AI track](/learn/agents/).
+
+## 4. Corrective and self-reflective RAG
+
+Add **quality checks** inside the pipeline:
+- **Grade retrieval:** after retrieving, a small model (or reranker scores) judges whether passages are relevant. If not, **rewrite the query** and retry, broaden filters, or fall back to another source (such as web search for public questions).
+- **Grade the answer:** after drafting, check that it's **supported** by the passages and **answers the question**. If not, retrieve more or revise.
+- **Decide whether to retrieve at all:** some questions don't need retrieval, and skipping it saves time and avoids irrelevant context.
+
+These "check, then correct" loops improve robustness at the cost of extra calls. Use cheap graders (small models, reranker scores) to keep latency reasonable.
+
+## 5. Knowledge graphs and GraphRAG
+
+**Knowledge graphs** store **entities** (people, teams, products, services, customers) as nodes and **relationships** (owns, manages, depends-on, mentioned-in) as edges.
+
+**When they help:**
+- **Relationship and multi-hop questions:** "What services depend on the auth service, and who owns them?" is a graph traversal, not a similarity search.
+- **Disambiguation:** "Mercury" the project vs. "Mercury" the vendor become separate entities.
+- **Corpus-wide questions.** **GraphRAG** approaches:
+  1. Use an LLM to **extract entities and relationships** from every chunk, building a graph.
+  2. Detect **communities** (clusters of densely connected entities).
+  3. Pre-generate **summaries** of each community at several levels.
+  4. For **global** questions ("main themes across all feedback"), answer from community summaries (map-reduce over them), not individual chunks.
+  5. For **local** questions about specific entities, combine graph neighbourhoods with the relevant text chunks.
+
+**Trade-offs:**
+- **Expensive indexing:** LLM calls over the whole corpus for extraction and summarisation.
+- **Extraction errors** become graph errors (missing or wrong relationships).
+- **Maintenance:** updates require re-extracting, and re-summarising affected communities.
+- Overkill for straightforward fact lookup. Use it when relationship and global questions are a real, measured need.
+
+A lighter alternative: maintain a **small curated graph** (org chart, service catalogue, product hierarchy) from existing structured sources, and expose it as a tool alongside document search.
+
+## 6. Structured data: text-to-SQL and APIs
+
+Tables of facts (sales, tickets, inventory, usage) don't belong in a vector index:
+- **Text-to-SQL:** give the model the schema (tables, columns, descriptions, example queries) and let it write SQL, executed **read-only** with **row-level permissions** and timeouts. Return the results for the model to explain.
+- Improve reliability with **semantic layers** (well-named views and metrics with definitions), **few-shot examples** of tricky queries, validation of generated SQL, and showing the query to users for transparency.
+- **APIs** for operational data: order status, account details, live system state, with authorisation enforced in code. See [structured outputs & tool calling](/learn/genai/structured-outputs/).
+- **Mixed questions** combine document retrieval ("what's our churn definition?") with SQL ("compute it for last quarter").
+
+## 7. Multimodal RAG
+
+Many documents carry information in **images, charts, diagrams, scanned pages and slides**:
+- **Caption at ingestion:** a vision model describes images and charts; index the descriptions as text, linked to the image. Simple, and it works with existing text retrieval.
+- **Multimodal embeddings:** embed images (or whole **page screenshots**) into the same space as text queries (CLIP-style or document-image retrieval models), and retrieve pages visually. This avoids lossy parsing of complex layouts.
+- **Vision-capable generation:** pass retrieved page images (plus any text) to a multimodal LLM, which reads tables and diagrams directly.
+- **Trade-offs:** image tokens are expensive (see [multimodal models](/learn/genai/multimodal/)), and visual retrieval quality varies. Many systems combine text parsing for most content with page-image retrieval for visually complex pages.
+
+## 8. Long-context hybrids
+
+As context windows grow, a useful pattern is **retrieve coarsely, read deeply**: retrieve the top few **whole documents** (or large sections) rather than small chunks, and let a long-context model read them. Retrieval only needs to find the right documents, not the exact paragraph. The model handles detail. Combined with **prefix caching** for frequently used documents, this can be simpler and more accurate than fine-grained chunk retrieval for some corpora. See [long context](/learn/genai/long-context/).
+
+## 9. When is the complexity worth it?
+
+1. Start with **solid basic RAG**: good parsing, chunking with context, hybrid search, reranking, grounded prompts.
+2. **Evaluate**, and categorise failures (see [debugging RAG](/learn/rag/debugging-rag/)).
+3. Add advanced patterns **for the failure categories you actually see**:
+   - Many multi-part or multi-hop failures: decomposition or agentic retrieval.
+   - Numeric and aggregate questions: text-to-SQL tools.
+   - Relationship and global questions: graph-based approaches.
+   - Information locked in visuals: multimodal ingestion or retrieval.
+4. **Route**, so simple questions stay on the fast path.
+
+<Callout type="interview">
+Interviewers like hearing **restraint**: "I'd start with a well-tuned single-shot pipeline, measure where it fails, and add agentic retrieval, SQL tools or a graph only for those categories, routing simple questions to the fast path to protect latency and cost."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Jumping to agents or GraphRAG before basic retrieval is solid.
+- Putting tabular metrics into a vector index instead of using SQL.
+- Unbounded agent loops with no step or cost limits.
+- Building a knowledge graph without measuring the extraction quality.
+- Sending every question down the slow agentic path.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which question most needs iterative (multi-hop) retrieval?", options: ["What is our refund window?", "Who manages the team that owns the payments service?", "Define RAG", "What's the office address?"], answer: 1, explanation: "The second lookup depends on the result of the first." },
+  { q: "What kind of question is GraphRAG especially designed for?", options: ["Single fact lookups", "Global questions across a whole corpus and relationship questions between entities", "Spelling correction", "Image generation"], answer: 1, explanation: "Community summaries and entity links support synthesis no single chunk can." },
+  { q: "'How many enterprise customers churned last quarter?' — what's the right tool?", options: ["Vector search", "Text-to-SQL over the customer database, with permissions", "HyDE", "A larger chunk size"], answer: 1, explanation: "Aggregates come from structured data." },
+  { q: "What's a key cost of agentic RAG?", options: ["It can't use tools", "More latency, tokens and evaluation complexity from multiple planning and tool steps", "It only works offline", "It prevents citations"], answer: 1, explanation: "Flexibility comes from many sequential model and tool calls." }
+]} />
+
+## Related
+
+- [Query transformation](/learn/rag/query-transformation/) · [Structured outputs & tool calling](/learn/genai/structured-outputs/) · [Multimodal models](/learn/genai/multimodal/) · [Long context](/learn/genai/long-context/) · [Debugging RAG](/learn/rag/debugging-rag/) · [Agentic AI track](/learn/agents/)
