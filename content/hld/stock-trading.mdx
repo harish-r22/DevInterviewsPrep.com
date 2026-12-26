@@ -1,0 +1,248 @@
+---
+title: Design a Stock Trading App (Robinhood)
+description: Design a retail brokerage app like Robinhood, covering live price distribution to millions of clients with per-symbol pub/sub and conflation, reliable order placement with idempotency and an outbox, the order state machine driven by exchange execution reports, reserving buying power against concurrent orders, cancel-versus-fill races, the market-open spike and end-of-day reconciliation.
+track: hld
+type: problem
+difficulty: hard
+tags: [real-time, pub-sub, idempotency, state-machine, ledger, consistency, outbox]
+order: 126
+prompt: |
+  Design a stock trading app like Robinhood. Users see live prices for stocks they watch, place market and limit orders to buy or sell, and see the status of their orders (pending, filled, partially filled, cancelled) update in real time. The app is a broker: it sends orders to exchanges or market makers rather than matching them itself. Assume 20 million users, up to 5 million connected at market open, about 10,000 tradable symbols, and 10 million orders a day with a large spike in the first minutes after the market opens.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **We're a broker, not an exchange.** We don't match orders. We validate them, **reserve buying power**, send them to an exchange or market maker over a FIX-style gateway, and track the **execution reports** that come back.
+- **Live prices:** ingest the market-data feed, then publish per-symbol updates to **pub/sub channels**. Connection servers subscribe only to symbols their clients watch, and **conflate** updates (send the latest price at most a few times a second), because a phone doesn't need every tick.
+- **Orders must never be lost or duplicated.** The client sends an **idempotency key**. The order service writes the order **before** sending it, via a **transactional outbox**, and uses a unique **client order ID** that the venue also dedupes, so a crash at any point is recoverable by reconciliation.
+- **Buying power** is reserved atomically when the order is accepted (a conditional update on the account), so two concurrent orders can't spend the same cash. Fills convert the reservation into positions in a **double-entry ledger**.
+- Plan for the **9:30 market open** spike, **cancel-versus-fill races** (the venue's answer wins), and **end-of-day reconciliation** against the clearing firm.
+</TLDR>
+
+Robinhood-style problems test two very different halves. One is a **massive read fan-out**: millions of phones watching prices tick. The other is a **low-volume but zero-tolerance write path**: orders that involve real money and an external system you don't control. Strong answers keep the two separate and treat the order path with the care of a [payment system](/learn/hld/payment-system/).
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. See **live prices** for symbols on your watchlist and on a stock's detail page.
+2. **Place orders:** market or limit, buy or sell, for a quantity of shares.
+3. **Cancel** an open order.
+4. See **order status** update in real time: accepted, partially filled, filled, cancelled, rejected.
+5. See **positions and buying power** (cash available to trade).
+
+**Out of scope**
+- Running an exchange or matching engine, options and crypto, margin lending, charting history in depth, tax documents, fraud.
+
+## 2. Non-functional requirements
+
+- **Correctness of orders and money:** no lost orders, no duplicated orders, no spending the same cash twice. This is the top priority, above latency.
+- **Low-latency order submission:** from tap to reaching the venue in well under a second.
+- **Price freshness:** prices on screen within ~1 second of the market. Retail users don't need microsecond feeds.
+- **Availability at market open:** the busiest minutes of the day are exactly when outages hurt most, and they attract regulatory attention.
+- **Scale:** 5M concurrent connections, 10,000 symbols, 10M orders a day.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Orders | 10M/day over a 6.5-hour session | **~430/s** average |
+| Market open spike | A large share of orders in the first minutes, including ones queued overnight | **~5–10k orders/s** for a short time |
+| Market data | 10,000 symbols; active ones tick many times a second | **Hundreds of thousands of updates/s** into our system |
+| Conflated client updates | Each client watches ~20 symbols, updated at most ~2×/s | 5M × 20 × 2 = **~200M messages/s** at worst, so conflation and subscription scoping are essential |
+| Connections | 5M concurrent WebSockets, ~50k per server | **~100 connection servers** |
+
+**Takeaways:**
+- Orders are modest in volume but need **strong consistency** and durability. Ordinary sharded relational databases suffice.
+- Price fan-out is the scaling problem, and **conflation** (dropping intermediate ticks) is what makes it tractable.
+
+## 4. Core entities and API
+
+- `Account` (account_id, user_id, cash_balance, reserved_cash, status)
+- `Position` (account_id, symbol, quantity, reserved_quantity, average_cost)
+- `Order` (order_id, client_order_id, account_id, symbol, side, type: market | limit, quantity, limit_price, status, filled_quantity, avg_fill_price, venue, created_at, version)
+- `Execution` (execution_id, order_id, quantity, price, executed_at): from venue reports, append-only
+- `LedgerEntry` (entry_id, account_id, amount, type, reference): double-entry money movements
+
+```http
+GET    /v1/quotes?symbols=AAPL,MSFT                            → latest prices (snapshot)
+WS     /v1/stream    → subscribe { symbols: [...] }; receive price updates and my order events
+POST   /v1/orders    { idempotencyKey, symbol, side, type, quantity, limitPrice? }
+                      → 202 { orderId, status: "accepted" }
+DELETE /v1/orders/{id}                                         → 202 { status: "cancel_requested" }
+GET    /v1/orders?status=open                                  → my orders
+GET    /v1/portfolio                                           → positions + buying power
+```
+
+Placing and cancelling return **202 Accepted**. The final outcome arrives later from the venue, over the stream.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  MD[Market data feed<br/>exchanges, SIP] --> NORM[Feed handlers<br/>normalise, latest per symbol]
+  NORM --> PS[[Pub/sub<br/>channel per symbol]]
+  PS --> CS[Connection servers<br/>WebSockets, conflation]
+  CS --> APP[Mobile app]
+  APP --> GW[API gateway]
+  GW --> OS[Order service]
+  OS --> ODB[(Orders + accounts<br/>PostgreSQL, sharded by account)]
+  ODB -- outbox --> OR[Order router]
+  OR --> FIX[FIX gateway] --> VEN[Exchanges /<br/>market makers]
+  VEN -- execution reports --> FIX --> ER[Execution processor]
+  ER --> ODB
+  ER --> LED[(Ledger)]
+  ER -- order events --> PS
+  EOD[End-of-day reconciliation] --> ODB
+  CLR[Clearing firm files] --> EOD
+```
+
+**Price path.** Feed handlers consume the market-data feed, keep the **latest price per symbol**, and publish to per-symbol channels. Connection servers subscribe to the symbols their connected clients want, and push updates at a capped rate.
+
+**Order path.**
+1. The order service validates the order (market open, symbol tradable, quantity) and, in **one transaction**: reserves buying power or shares, inserts the `Order` row (`accepted`), and writes an **outbox** message.
+2. The **order router** reads the outbox and sends the order to a venue through the **FIX gateway**, tagged with a unique `client_order_id`.
+3. The venue replies with **execution reports**: acknowledged, partially filled, filled, cancelled, rejected. The **execution processor** applies them to the order state, updates positions and the ledger, and publishes events to the user's channel.
+
+## 6. Deep dives
+
+### Deep dive 1: Distributing live prices to millions of phones
+
+**Bad: clients poll a quotes endpoint every second.** 5M clients × 1 request a second = 5M requests a second, nearly all returning a price that changed by a cent or not at all.
+
+**Good: WebSockets with a broadcast of every tick.** Push instead of poll, but if every connection server receives **every tick for every symbol** and forwards them, each server processes hundreds of thousands of updates a second, most for symbols none of its clients watch.
+
+**Great: per-symbol subscriptions with conflation.**
+- **Per-symbol channels.** Each connection server tracks which symbols its clients watch, and **subscribes only to those** (Redis pub/sub, NATS or Kafka topic partitions). Popular symbols (AAPL, TSLA) are subscribed by every server; obscure ones by few.
+- **Conflation.** For each symbol, a server keeps only the **latest** price and flushes to clients on a timer (every 250–500 ms). If AAPL ticks 40 times in 500 ms, each client gets **one** message with the newest price. Updates are bounded by `clients × watched symbols × flush rate`, however busy the market is.
+- **Conflate at the source too.** Feed handlers can publish at most N updates a second per symbol to the internal pub/sub, which caps internal traffic.
+- **Snapshot on subscribe.** When a client subscribes, send the current price immediately (from a latest-price cache), then deltas. A reconnecting client never shows a blank or stale screen.
+- **Batching:** send one WebSocket frame containing all changed symbols for that client per flush, not one frame per symbol.
+
+See [real-time updates](/learn/hld/real-time-updates/) and [live comments](/learn/hld/live-comments/) for the same fan-out shape.
+
+<Callout type="tip">
+State the product reasoning: **a human looking at a phone can't perceive 40 updates a second.** Conflation isn't a compromise. It's the correct output for this audience. Professional traders on direct feeds are a different product.
+</Callout>
+
+### Deep dive 2: Placing an order without losing or duplicating it
+
+The order touches three systems: our database, our router and an external venue. Any step can fail.
+
+**Bad: send to the venue, then record it.** If the service crashes after sending but before saving, a real order exists at the exchange that **we don't know about**. The user sees nothing, and might place it again.
+
+**Also bad: record, then send in the same request without care.** If saving succeeds and the send fails silently, or succeeds but the response is lost, we don't know whether the venue has it, and a naive retry **sends it twice**.
+
+**Great: idempotency key, outbox, and a client order ID the venue dedupes.**
+1. **Idempotency at the API.** The app generates `idempotencyKey` per order tap. A retried request with the same key returns the original order. Double taps and flaky mobile networks can't create two orders.
+2. **Transactional outbox.** In one database transaction: insert the order, reserve buying power, and insert an outbox row. Nothing is sent yet. If the transaction commits, the order **will** be sent. If it doesn't, nothing happened. See [multi-step processes](/learn/hld/multi-step-processes/).
+3. **Router sends with `client_order_id`.** The router picks up outbox rows and sends them over FIX. Each carries a **unique client order ID** (our order ID). Venues reject duplicate client order IDs, so if the router crashes and re-sends, the venue says "duplicate" rather than creating a second order.
+4. **Reconcile unknowns.** If no acknowledgement arrives within a timeout, the router **asks the venue for the order's status** (an order status request using the client order ID), rather than guessing. The order stays `pending_ack` until it knows.
+
+The result: exactly one order at the venue for each user intent, even with crashes at every step.
+
+### Deep dive 3: The order state machine
+
+The venue drives the order's life through execution reports. Model it as an explicit **state machine**, and reject transitions that don't make sense:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Accepted: validated, reserved
+  Accepted --> Sent: routed to venue
+  Sent --> Open: venue acknowledged
+  Sent --> Rejected: venue rejected
+  Open --> PartiallyFilled: execution report
+  PartiallyFilled --> PartiallyFilled: more fills
+  Open --> Filled: full execution
+  PartiallyFilled --> Filled: remaining filled
+  Open --> CancelPending: user cancels
+  PartiallyFilled --> CancelPending: user cancels
+  CancelPending --> Cancelled: venue confirms
+  CancelPending --> Filled: fill won the race
+  Rejected --> [*]
+  Filled --> [*]
+  Cancelled --> [*]
+```
+
+- **Apply each report idempotently.** Every execution report has a unique `execution_id`. Insert it into `Execution` with a unique constraint and skip duplicates. FIX sessions can redeliver messages after reconnecting.
+- **Ordering:** reports for one order should be applied in sequence. Route all reports for an order to one processor (partition by `order_id`), and use the order's `version` with conditional updates so a late, older report can't overwrite a newer state.
+- **Partial fills:** a 100-share order might fill as 30 + 50 + 20 at different prices. Track `filled_quantity` and a running average price, and settle each fill in the ledger as it happens.
+
+### Deep dive 4: Buying power and concurrent orders
+
+A user with $1,000 places two $800 buy orders from two devices at the same moment.
+
+**Bad: check the balance, then create the order.** Both requests read $1,000 and both pass. The user has committed $1,600.
+
+**Good: a conditional reservation.** Reserve inside the order transaction:
+
+```sql
+UPDATE accounts
+   SET reserved_cash = reserved_cash + :estimated_cost
+ WHERE account_id = :acct
+   AND cash_balance - reserved_cash >= :estimated_cost;
+-- 0 rows → insufficient buying power → reject the order
+```
+
+The second order fails cleanly. Sells work the same way against `reserved_quantity` on the position, so you can't sell the same shares twice.
+
+**Great: reservations plus a double-entry ledger.**
+- **Estimating a market order's cost:** the fill price is unknown until execution. Reserve `quantity × current price × (1 + buffer)` to allow for price movement, and release the difference after the fill.
+- **On each fill:** in one transaction, decrease `reserved_cash` by the reserved amount for those shares, write **ledger entries** (cash out of the user's account, into the settlement account), and increase the position. Money moves only through ledger entries, so balances can always be recomputed and audited. See [payment system](/learn/hld/payment-system/).
+- **On cancel or rejection:** release whatever reservation remains.
+- Shard accounts, orders and positions **by account ID**. Every transaction above then touches one shard.
+
+### Deep dive 5: Cancel versus fill races
+
+A user taps "Cancel" on a limit order just as the market reaches the limit price. Our system marks it `cancel_pending` and sends a cancel request, but the venue had already filled the order a millisecond earlier.
+
+- **The venue is the source of truth.** We can only **request** a cancel. The venue answers with either "cancelled" or "too late, filled". Never show "Cancelled" to the user until the venue confirms it.
+- The state machine allows `CancelPending → Filled` for exactly this reason. When the fill report arrives, apply it normally: the user owns the shares, and the reservation converts to a position.
+- **Partial cancels:** if 30 of 100 shares filled before the cancel took effect, the order ends as cancelled with 30 filled. Release the reservation only for the unfilled 70.
+- **UX:** show "Cancel requested" as a distinct state, so users understand the outcome isn't final yet.
+
+### Deep dive 6: The market-open spike
+
+At 9:30 Eastern, every order queued overnight is sent, and millions of users open the app at once.
+
+- **Pre-open queue.** Orders placed outside market hours are accepted, reserved and stored with status `queued`. At the open, the router **drains them at a controlled rate** per venue connection, rather than everything at once. Venue gateways and FIX sessions have their own throughput limits.
+- **Pre-scale** connection servers, the order service and the database **before** 9:30. The spike is completely predictable, and reactive autoscaling would be minutes late.
+- **Protect the order path.** Give the order service and its database **dedicated capacity**, isolated from charts, news and search. Shed non-essential features (news, social features) first if load climbs. Users can live without news at the open, not without placing orders.
+- **Rate-limit per user** to stop scripts submitting thousands of orders. See [rate limiter](/learn/hld/rate-limiter/).
+- **Connection storms:** 5M clients reconnecting at once (after a deploy or network blip) can overwhelm servers. Clients reconnect with **jittered exponential backoff**.
+
+### Deep dive 7: Reconciliation
+
+Our records, the venue's records and the clearing firm's records must agree.
+- **During the day:** compare open orders in our database with the venue's open orders (via status requests) on a schedule. An order stuck in `sent` with no acknowledgement is investigated and resolved, never left alone.
+- **End of day:** the clearing firm sends files of all executions and positions. A reconciliation job compares them line by line with our `Execution` table and positions. Any break, such as a missing fill or a quantity mismatch, raises an alert for operations and is fixed with an explicit, audited ledger adjustment, never a silent update.
+- The **append-only execution and ledger tables** make this possible: you can always explain how a balance came to be.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | WebSockets for prices, an orders table, sending orders to an exchange, updating status when the exchange responds. |
+| Senior | Per-symbol pub/sub with conflation, idempotency keys, outbox before sending, client order IDs, an explicit order state machine, conditional buying-power reservation, sharding by account. |
+| Staff | Crash analysis at every step of order placement with venue status queries, idempotent and ordered execution report handling, market-order cost estimation and reservation release, cancel-vs-fill semantics, market-open drain and isolation, double-entry ledger and end-of-day reconciliation with clearing. |
+
+## Common mistakes
+
+- Designing a **matching engine** when the prompt describes a broker.
+- Pushing **every tick to every client**, or having clients poll.
+- Sending the order to the venue **before** recording it.
+- No idempotency, so retries create **duplicate orders**.
+- Checking buying power without reserving it atomically.
+- Showing "cancelled" before the venue confirms it.
+- Ignoring the predictable **9:30 spike**.
+
+<Quiz questions={[
+  { q: "Why conflate price updates before sending them to phones?", options: ["To save the exchange money", "Clients only need the latest price a few times a second; conflation bounds fan-out regardless of tick rate", "WebSockets can't send many messages", "To delay prices deliberately"], answer: 1, explanation: "Dropping intermediate ticks is correct for human-facing displays and makes fan-out tractable." },
+  { q: "The order service crashes after the venue received an order but before it was recorded. Which design prevents this?", options: ["Sending first, then saving", "Recording the order and an outbox entry in one transaction before sending, using a unique client order ID", "Retrying until it works", "Asking the user to check"], answer: 1, explanation: "The outbox makes 'recorded' a precondition of 'sent', and client order IDs make resends safe." },
+  { q: "A user with $1,000 places two $800 orders at once. What prevents both being accepted?", options: ["Reading the balance in the app", "A conditional UPDATE reserving cash only if cash_balance - reserved_cash >= cost", "Sorting the orders", "Waiting for settlement"], answer: 1, explanation: "Atomic reservation makes the check and the commitment one step." },
+  { q: "A user cancels a limit order, but the venue reports it filled. What's the correct final state?", options: ["Cancelled, because the user asked first", "Filled: the venue is the source of truth, and the order was executed before the cancel took effect", "Rejected", "Both"], answer: 1, explanation: "A cancel is only a request; the venue's report determines the outcome." },
+  { q: "How should orders queued overnight be sent at the market open?", options: ["All at the same instant", "Drained at a controlled rate per venue connection, with capacity pre-scaled before 9:30", "Randomly through the day", "Cancelled"], answer: 1, explanation: "The spike is predictable, so prepare for it and pace what you send." }
+]} />
+
+## Related
+
+- [Payment system](/learn/hld/payment-system/) · [Real-time updates](/learn/hld/real-time-updates/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Online auction](/learn/hld/online-auction/) · [Kafka](/learn/hld/kafka/) · [Rate limiter](/learn/hld/rate-limiter/)
