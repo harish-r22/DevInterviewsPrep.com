@@ -1,0 +1,239 @@
+---
+title: Design an Online Auction (eBay)
+description: Design an online auction platform, covering consistent bid acceptance under concurrency, conditional updates vs. per-auction serialisation, proxy (automatic) bidding, never losing an accepted bid, live price updates to watchers, closing auctions exactly on time, last-second sniping and hot auctions.
+track: hld
+type: problem
+difficulty: medium
+tags: [consistency, contention, real-time, pub-sub, scheduling, kafka, websockets]
+order: 122
+prompt: |
+  Design an online auction platform like eBay. Sellers list an item with a starting price and an end time. Buyers place bids, and each bid must be higher than the current highest bid. Everyone viewing an auction should see the current price update in real time, and when the auction ends, the highest bidder wins. Assume 10 million active auctions at any time, about 100 million bids a day, and popular auctions that receive thousands of bids in their final minute.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Accepting a bid is a compare-and-set on the auction's current price.** Two bids for the same amount must not both win. Use a **conditional update** on the auction row (`WHERE current_price < :amount AND status = 'open'`), or **serialise all bids for an auction** through a single partition of a log (Kafka keyed by auction ID) processed by one consumer.
+- **Never lose an accepted bid.** Persist it (database commit, or a durable log write) **before** telling the bidder they're winning. Keep every bid in an append-only table for audit and disputes.
+- Support **proxy bidding**: bidders enter a **maximum**, and the system bids for them in increments. The price becomes the **second-highest maximum plus one increment**, which also removes most bid storms.
+- **Live prices** go out over WebSockets or SSE through **pub/sub per auction**, so each connection server subscribes only to the auctions its clients watch.
+- **Close auctions on time** with a scheduler or delayed queue, and judge every bid against an **authoritative server-side timestamp**. The close itself is a conditional state change that bids race against.
+</TLDR>
+
+An auction is a good problem for testing **consistency under contention**. Unlike a ticket system, where many people compete for many seats, here **everyone competes for one value**: the current price of a single auction. In the final seconds, thousands of people try to change that one value at once.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Sellers **create an auction**: item details, starting price, end time.
+2. Buyers **place bids**. A bid is accepted only if it's **higher than the current price** (by at least the minimum increment) and the auction is still open.
+3. Viewers see the **current price and bid count update in real time**.
+4. When the end time passes, the auction **closes** and the **highest bidder wins**. Seller and winner are notified.
+
+**Out of scope**
+- Payments and shipping, "buy it now", fraud detection, seller ratings, search ranking (we'll mention the read path briefly).
+
+## 2. Non-functional requirements
+
+- **Strong consistency for bids:** the order of accepted bids must be unambiguous, the current price must never go backwards, and two bidders can't both be told they're winning.
+- **Durability:** an accepted bid is never lost. People make real financial commitments, and disputes need a full record.
+- **Fairness at the deadline:** a bid arriving after the end time is rejected, whatever a client's clock says.
+- **Low latency:** bid acceptance feedback in under ~200 ms, and price updates to viewers within ~1 second.
+- **Scale:** 10M active auctions, ~100M bids a day, and **hot auctions with thousands of bids a minute** near the end.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Bids | 100M/day ÷ 86,400 s | **~1,200/s** average, a few thousand per second at peak |
+| Hot auction | Thousands of bids in the last minute | **~50–100 bids/s on one auction** |
+| Auction views | ~100× bids | **~100k/s** read traffic, most for a small set of popular auctions |
+| Concurrent viewers | A popular auction might have 50k people watching the end | Fan-out of each price change to **50k connections** |
+| Bid storage | 100M × ~100 bytes | **~10 GB/day** |
+
+**Takeaways:**
+- Total bid volume is modest. The challenge is **per-auction contention** and **per-auction fan-out**.
+- Reads dwarf writes. Auction pages should come from caches, with live updates pushed rather than polled.
+
+## 4. Core entities and API
+
+- `Auction` (auction_id, seller_id, title, starting_price, current_price, high_bidder_id, bid_count, ends_at, status: open | closed, version)
+- `Bid` (bid_id, auction_id, bidder_id, amount, max_amount (for proxy bids), status: accepted | rejected | outbid, created_at): append-only
+- `MaxBid` (auction_id, bidder_id, max_amount): the hidden ceiling for proxy bidding
+
+```http
+POST /v1/auctions                    { title, startingPrice, endsAt, ... }   → { auctionId }
+GET  /v1/auctions/{id}                                                       → item, current price, ends_at
+POST /v1/auctions/{id}/bids          { maxAmount, idempotencyKey }           → { status: "winning" | "outbid", currentPrice }
+GET  /v1/auctions/{id}/stream        (SSE: price changes, bid count, closed)
+```
+
+`idempotencyKey` stops a double tap or retry from submitting the same bid twice.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[Bidders and viewers] --> GW[API gateway]
+  GW --> AS[Auction service] --> ADB[(Auctions + bids<br/>PostgreSQL, sharded by auction_id)]
+  GW --> BS[Bid service] --> ADB
+  BS -- price changed --> PS[[Pub/sub<br/>channel per auction]]
+  PS --> RT[Real-time servers<br/>WebSocket / SSE]
+  RT --> U
+  AS --> CACHE[(Auction page cache)]
+  SCH[Closing scheduler<br/>delay queue by ends_at] --> CL[Closer] --> ADB
+  CL -- auction closed --> PS
+  CL --> NS[Notifications]
+  ADB -- CDC --> SRCH[(Search index)]
+```
+
+**Placing a bid.**
+1. The bid service validates the request (authentication, amount format, auction exists).
+2. It runs the **bid acceptance step** (deep dive 1) against the auction's current state, atomically.
+3. If accepted, it commits the new price **and** the bid record in one transaction, then publishes a `PriceChanged` event to the auction's channel.
+4. It responds to the bidder: `winning` or `outbid`.
+
+**Watching.** A viewer's browser opens an SSE or WebSocket connection to a real-time server, which subscribes to that auction's pub/sub channel and forwards every event.
+
+**Closing.** When an auction is created, its `ends_at` is registered with a **scheduler**. At that time, the closer flips the status to `closed`, records the winner, and notifies everyone.
+
+## 6. Deep dives
+
+### Deep dive 1: Accepting bids consistently
+
+Alice and Bob both see a price of $100 and both bid $110 within the same millisecond.
+
+**Bad: read the price, then write.** Read `current_price = 100`, decide 110 is higher, and write `current_price = 110`. Both requests read 100 and both succeed, so both are told they're winning. This is the textbook lost-update race. See [dealing with contention](/learn/hld/dealing-with-contention/).
+
+**Good: a conditional update (optimistic concurrency).** Make the check part of the write:
+
+```sql
+BEGIN;
+UPDATE auctions
+   SET current_price = 110, high_bidder_id = :alice, bid_count = bid_count + 1
+ WHERE auction_id = :id AND status = 'open' AND ends_at > now()
+   AND current_price + :min_increment <= 110;
+-- 1 row updated → accepted; 0 rows → outbid or closed
+INSERT INTO bids (auction_id, bidder_id, amount, status, created_at)
+VALUES (:id, :alice, 110, 'accepted', now());
+COMMIT;
+```
+
+The database's row lock serialises the two `UPDATE`s. The first one wins. The second re-evaluates its `WHERE` against the new price, matches zero rows, and is reported as outbid. Price and bid record commit together, so there's never an accepted bid without a price change, or the reverse.
+
+This is the right default. Normal auctions get a few bids an hour, so contention is effectively zero.
+
+**Hot auctions.** At 100 bids/s on one auction, every bid queues on **one row lock**. Each transaction holds it for a few milliseconds, which caps throughput at a few hundred a second and pushes latency up as the queue grows. Two ways to go further:
+
+**Great (for extreme contention): serialise bids per auction through a log.**
+- Bids are appended to a **Kafka topic partitioned by `auction_id`**. Every bid for one auction lands on the **same partition**, in order.
+- A **bid processor** consumes the partition and keeps each auction's current state **in memory**. It processes bids one at a time, with no locks: accept or reject, then batch-write the results to the database.
+- The bid service waits for the processor's decision, returned via a reply topic or a request/response map keyed by bid ID, so the bidder still gets a synchronous answer.
+- Durability: once Kafka has accepted the bid (`acks=all`), it can't be lost. If the processor crashes, a replacement rebuilds state from the database plus the log.
+- Throughput: a single in-memory processor easily handles thousands of bids a second for one auction.
+
+The trade-off is complexity: an extra hop, consumer rebalancing and request/reply plumbing. **Most designs should start with conditional updates** and mention the log-based approach as the scale-up path for hot auctions. See [Kafka](/learn/hld/kafka/).
+
+<Callout type="interview">
+Whichever approach you pick, state the invariant: **for each auction, bids are applied one at a time, against the latest state, and an accepted bid is durable before anyone is told about it.** Row locks, conditional writes and single-consumer partitions are just different ways to enforce that.
+</Callout>
+
+### Deep dive 2: Proxy bidding
+
+Real auction sites don't make people bid in $1 steps. A bidder enters the **most** they're willing to pay, and the system bids on their behalf only as much as needed:
+
+- Alice sets a maximum of $150. The price is $100 with no other bidders, so the price **stays at the starting price**, or one increment above the previous high bid, with Alice winning.
+- Bob sets a maximum of $130. The system bids for Alice up to beat him: the price becomes **$131** ($130 + a $1 increment). Alice is still winning, and Bob is immediately outbid.
+- Carol sets a maximum of $200. The price becomes **$151** (Alice's max + increment). Carol is winning.
+
+So the **current price = second-highest maximum + one increment** (capped at the highest maximum). That's a second-price auction.
+
+Implementation:
+- Store each bidder's maximum in a `MaxBid` row. Maximums are **secret**: only the resulting price is public.
+- Acceptance compares the new maximum with the current leader's maximum, in the same atomic step as deep dive 1. Under the log-based approach, it's just in-memory logic in the processor.
+- Record **both** the bidder's maximum and every price change in the `Bid` log, for transparency and disputes.
+
+A useful side effect: proxy bidding removes most **bid wars** of tiny increments, because the system resolves them instantly. That cuts the bid rate on hot auctions.
+
+### Deep dive 3: Live price updates
+
+A hot auction has 50k people watching the last minute, and each price change should reach all of them within a second.
+
+**Bad: clients poll `GET /auctions/{id}` every second.** That's 50k requests a second for one auction, nearly all returning the same data. With caching it survives, but updates arrive up to a second late, plus cache staleness.
+
+**Good: SSE or WebSockets from one service.** Push changes over open connections. But which server holds which viewer's connection? With 100+ real-time servers, a bid processed on one machine has to reach connections spread across all of them.
+
+**Great: pub/sub channels per auction.**
+- Each real-time server **subscribes** to the channels of the auctions its connected clients are watching (Redis pub/sub, NATS, or a Kafka topic with filtering).
+- The bid service **publishes** `PriceChanged(auction, price, bidCount, highBidderAnonymised)` to the auction's channel once.
+- Each subscribed server forwards it to its local connections. One publish reaches 50k viewers through maybe 100 server-level fan-outs.
+- **Coalesce** under extreme load: if an auction changes 50 times a second, send viewers at most a few updates a second, each with the **latest** price. Nobody needs every intermediate value, and coalescing caps the fan-out cost.
+- On reconnect, the client fetches the current state with a normal `GET`, then resumes the stream. Updates carry a version number so clients ignore anything older than what they have.
+
+See [real-time updates](/learn/hld/real-time-updates/) and [live comments](/learn/hld/live-comments/).
+
+The **bidder's own result** (winning or outbid) is returned synchronously by `POST /bids`, so it never depends on the stream.
+
+### Deep dive 4: Closing auctions exactly on time
+
+**Bad: a cron job that scans for expired auctions every minute.** Auctions would close up to a minute late, and bids would keep being accepted after the advertised end. Bidders would rightly see that as unfair.
+
+**Good: the bid path enforces the deadline itself.** Every acceptance checks `ends_at > now()` using the **database server's clock**, or the processor's, never the client's. So even if closing runs late, **no late bid can win**. That makes correctness independent of the closer's timeliness.
+
+**Great: the deadline check plus a timely closer.**
+- When an auction is created, its `ends_at` is registered with a **delay queue** (see [job scheduler](/learn/hld/job-scheduler/)). At that time, the closer runs:
+
+```sql
+UPDATE auctions SET status = 'closed'
+ WHERE auction_id = :id AND status = 'open' AND ends_at <= now();
+```
+
+- This conditional update **races cleanly** with in-flight bids: a bid transaction either committed before the close (and counts) or sees `status = 'closed'` and is rejected. There's no window where both happen.
+- After closing, the closer reads the final state, records the **winner**, publishes `AuctionClosed`, and triggers notifications and payment.
+- 10M auctions spread over a week of end times means ~16 closings a second on average, easy for a delay queue. Sellers favour round end times like Sunday evening, so expect spikes and pre-load the queue.
+
+**What does "on time" mean for a bid in flight?** Decide and document it: a bid counts if it's **received and committed by the server** before `ends_at`. Network latency is the bidder's risk. Show a server-synced countdown in the UI so clients' clock drift doesn't mislead people.
+
+### Deep dive 5: Sniping and the final seconds
+
+**Sniping**, bidding in the last second so nobody can respond, concentrates load right at the deadline. Two policy options, each with system consequences:
+
+- **Hard close** (eBay's model): the auction ends exactly at `ends_at`. Proxy bidding is the defence: if you entered your true maximum early, a sniper has to beat it, not just your last visible bid. The system must handle a burst of bids in the final seconds, so this is where per-auction serialisation (deep dive 1) earns its keep.
+- **Soft close** (anti-sniping): any bid in the last N minutes **extends** `ends_at` by N minutes. That spreads the bidding out. Implementation: the bid transaction also updates `ends_at` when it's close to the end, and the closer's conditional `ends_at <= now()` simply doesn't match until the extended time. Re-register the new end time with the delay queue, or let the closer re-check and re-schedule itself.
+
+Either way, rate-limit per bidder (a bot shouldn't send 100 bids a second) and protect hot auctions' pages with caching. See [rate limiter](/learn/hld/rate-limiter/).
+
+### Deep dive 6: Storage and the read path
+
+- **Shard by `auction_id`**: an auction's row and its bids live together, so the bid transaction is local to one shard. Bids are append-only and grow fast. Partition the bids table by time and archive closed auctions' bids to cheaper storage.
+- **Auction pages** (descriptions, images, seller info) are read-heavy and change rarely. Cache them, and serve images from a CDN. The **current price** is the only fast-changing field, and the live stream covers it.
+- **Search and browse** ("ending soon in Cameras") come from a search index fed by [change data capture](/learn/hld/change-data-capture/), with prices refreshed every few seconds. It's OK for a search result to show a price that's a few seconds old.
+- **Audit:** the append-only bid log, including rejected bids and proxy maximums, is what you show in disputes. Never update or delete bid rows.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Auctions and bids tables, a check that the bid is higher than the current price, some form of real-time updates, a job to close auctions. |
+| Senior | Spots the read-then-write race and fixes it with a conditional update or locking, commits bid and price together, pub/sub-based fan-out of price changes, enforces the deadline in the bid path with server time, closes with a conditional state change. |
+| Staff | Per-auction serialisation through a partitioned log for hot auctions, proxy bidding and second-price logic, update coalescing for huge audiences, soft vs. hard close and the load implications of sniping, append-only audit trail, explicit invariants. |
+
+## Common mistakes
+
+- **Read-then-write** bid acceptance, which lets two bidders both "win".
+- Telling a bidder they're winning **before** the bid is durably stored.
+- Polling for prices instead of pushing them.
+- Trusting the **client's clock** for the deadline.
+- Closing auctions with a periodic scan and accepting late bids in the meantime.
+- Treating proxy bidding as out of scope when it changes both the logic and the load.
+
+<Quiz questions={[
+  { q: "Two bidders bid $110 on a $100 auction at the same moment. What prevents both from winning?", options: ["Client-side validation", "A conditional update: WHERE current_price + increment <= 110 AND status = 'open', so only the first UPDATE matches", "A cache", "Sorting bids later"], answer: 1, explanation: "Making the check part of the atomic write removes the race." },
+  { q: "When is partitioning bids through Kafka by auction ID worth the complexity?", options: ["Always", "For hot auctions where row-lock contention limits throughput; one consumer per partition applies bids sequentially in memory", "Never, Kafka loses data", "Only for closed auctions"], answer: 1, explanation: "Single-writer processing removes lock contention for very hot keys." },
+  { q: "With proxy bidding, Alice's max is $150 and Bob bids a max of $130 (increment $1). What's the new price and who leads?", options: ["$130, Bob", "$131, Alice", "$150, Alice", "$151, Bob"], answer: 1, explanation: "The price is the second-highest maximum plus one increment, and the higher maximum wins." },
+  { q: "How should the system decide whether a bid arrived before the auction ended?", options: ["The bidder's device clock", "The server's authoritative time when the bid is committed", "The time the page was loaded", "Whatever the closer decides later"], answer: 1, explanation: "Only the server's clock is trustworthy and consistent." },
+  { q: "50k viewers watch an auction getting 50 bids a second. What keeps fan-out manageable?", options: ["Each viewer polls every 100 ms", "Pub/sub per auction to subscribed connection servers, coalescing to a few updates a second with the latest price", "Emailing each change", "Disabling updates"], answer: 1, explanation: "Viewers need the latest price, not every intermediate value." }
+]} />
+
+## Related
+
+- [Dealing with contention](/learn/hld/dealing-with-contention/) · [Ticket booking](/learn/hld/ticket-booking/) · [Real-time updates](/learn/hld/real-time-updates/) · [Live comments](/learn/hld/live-comments/) · [Job scheduler](/learn/hld/job-scheduler/) · [Kafka](/learn/hld/kafka/) · [Flash sale](/learn/hld/flash-sale/)
