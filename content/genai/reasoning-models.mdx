@@ -1,0 +1,125 @@
+---
+title: Reasoning Models
+description: How reasoning models work and when to use them, covering chain-of-thought as extra computation, test-time compute as a scaling axis, training with reinforcement learning on verifiable rewards, thinking budgets and effort controls, parallel sampling, verifiers and search, cost and latency trade-offs, failure modes like overthinking and unfaithful reasoning, and how to prompt and deploy them.
+track: genai
+type: concept
+difficulty: medium
+tags: [reasoning, chain-of-thought, test-time-compute, reinforcement-learning, verifiers]
+order: 160
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Reasoning models** generate an extended **thinking** process (often thousands of tokens) before their final answer: planning, trying approaches, checking work and backtracking.
+- Why it works: each token is a fixed amount of computation, so **more tokens means more computation** for hard problems. This is **test-time compute**, a second scaling axis alongside model size and training data.
+- They're trained largely with **reinforcement learning on verifiable rewards**: maths with known answers, code with tests, checkable puzzles. Long, self-correcting reasoning **emerges** because it gets more answers right.
+- Big gains on **maths, coding, science and multi-step planning**. Little gain (and wasted cost) on simple lookups, chit-chat and short creative tasks. Thinking tokens cost **latency and money**.
+- Control the cost with **effort or budget settings**, and route easy requests to faster models. Watch for **overthinking**, and remember the visible reasoning isn't guaranteed to be a **faithful** account of how the answer was reached.
+</TLDR>
+
+## 1. From chain-of-thought to reasoning models
+
+**Chain-of-thought prompting** showed that asking a standard model to "think step by step" improves multi-step problems (see [prompt engineering](/learn/genai/prompt-engineering/)). Reasoning models make this **native and much stronger**:
+- They're **trained** to reason, not just prompted to.
+- Their reasoning is **long**: thousands to tens of thousands of tokens on hard problems.
+- It includes behaviours a single pass rarely shows: **exploring alternatives**, noticing mistakes ("wait, that's wrong because…"), **verifying** intermediate results, and **backtracking**.
+- Many APIs keep the raw thinking separate from the answer: it may be hidden, summarised, or returned in a separate field.
+
+## 2. Why more tokens means more intelligence
+
+A transformer does a **fixed amount of computation per token** (see [how LLMs work](/learn/genai/how-llms-work/)). Answering a hard maths problem in one token gives the model one forward pass of computation. Writing 3,000 tokens of working gives it 3,000 passes, each able to read everything written so far: a **scratchpad**.
+
+So reasoning trades **inference compute** for **capability**:
+
+```text
+quality ≈ f(model size, training, compute spent at inference)
+```
+
+Performance on hard benchmarks improves steadily as models are allowed to think longer. This is **test-time scaling**. Companies now scale both training compute and inference compute.
+
+## 3. How they're trained
+
+The key ingredient is **reinforcement learning with verifiable rewards** (see [alignment](/learn/genai/alignment/)):
+1. Collect problems with **checkable answers**: maths with known results, code with unit tests, logic puzzles, formatted tasks.
+2. The model generates a reasoning trace and an answer. A **verifier** checks the answer: correct or not (sometimes with partial credit).
+3. RL (for example PPO or GRPO, which compares a group of attempts) increases the probability of reasoning that led to **correct** answers.
+
+Over training, the model's reasoning gets **longer** and develops self-checking and backtracking, without anyone writing those behaviours by hand: they're rewarded because they work.
+
+Supporting techniques:
+- **Distillation:** reasoning traces from a large reasoning model are used to fine-tune smaller models, which gain much of the ability cheaply.
+- **Process reward models** score individual **steps**, not just final answers, giving denser feedback (harder to build and more hackable than outcome checks).
+- **Cold-start SFT** on some curated reasoning examples before RL, for readability and stability.
+
+Rewards based on verifiable outcomes are much harder to game than learned reward models, which is one reason this approach scales well. The challenge is extending it to domains without clear right answers (writing, open-ended analysis), where learned judges or rubrics are used.
+
+## 4. Ways to spend test-time compute
+
+| Approach | How | Notes |
+|---|---|---|
+| **Longer sequential reasoning** | One long chain with self-correction | What reasoning models do natively |
+| **Parallel sampling + majority vote** (self-consistency) | Sample N independent answers, take the most common | Simple, robust; works for answers that can be compared |
+| **Best-of-N with a verifier** | Sample N, choose the one a verifier or reward model scores highest | Great when a verifier exists: run the unit tests, check the maths |
+| **Search** (tree search, beam over steps) | Explore and prune reasoning branches using step scores | Powerful but complex and costly |
+| **Iterative refinement** | Generate, critique, revise | Helps when feedback is informative, such as compiler errors or tests |
+
+These combine: a reasoning model sampled several times, with tests choosing the winner, is a strong setup for coding tasks.
+
+## 5. When to use a reasoning model
+
+| Good fit | Poor fit |
+|---|---|
+| Competition-style maths, proofs, quantitative analysis | Simple factual lookups |
+| Complex coding: algorithms, debugging, multi-file changes | Classification and extraction at high volume |
+| Multi-step planning, scheduling, constraint problems | Chit-chat, short rewrites, translation of simple text |
+| Scientific reasoning, careful analysis of long documents | Latency-critical interactions (autocomplete, voice) |
+| Agent tasks needing planning and error recovery | Tasks a smaller model already does perfectly |
+
+**Cost and latency:** thinking tokens are billed as output and take time to generate. A reply that's 200 visible tokens might cost 5,000 tokens of thinking: **25× the cost** and many seconds of latency. Use reasoning where accuracy is worth it.
+
+**Effort and budget controls:** many APIs let you set **reasoning effort** (low / medium / high) or a **thinking-token budget**. Low effort for routine requests, high effort for hard ones.
+
+**Routing:** a common production pattern is a cheap classifier or small model deciding whether a request needs a reasoning model at all, saving most of the cost on easy traffic.
+
+## 6. Failure modes
+
+- **Overthinking:** long reasoning on easy questions. It wastes tokens and can even talk the model out of a correct first answer.
+- **Underthinking:** switching between approaches too quickly without finishing any on hard problems.
+- **Unfaithful reasoning:** the visible chain-of-thought isn't guaranteed to reflect the actual computation that produced the answer. Models can reach an answer for one reason and present a different rationale, or omit factors that influenced them. Treat reasoning as **helpful evidence, not proof**, and verify answers independently where it matters.
+- **Confident errors in long chains:** an early mistake can propagate through thousands of tokens of plausible-looking work.
+- **Reward hacking in training:** for example, code that special-cases tests instead of solving the problem. Verifiers must be robust.
+- **Reasoning about instructions:** highly capable reasoners can over-interpret or creatively work around instructions in agentic settings, which is a safety consideration.
+
+## 7. Prompting and deploying them
+
+- **State the goal, constraints and what "done" looks like.** Don't micromanage the steps: their own planning is usually better.
+- **Give full context** up front, as for a skilled colleague tackling a hard problem.
+- **Skip "think step by step"** and few-shot reasoning examples, which can constrain their native reasoning.
+- **Ask for verification** where it's cheap: "check your answer against the constraints before finalising".
+- **Handle thinking tokens:** budget context and max tokens for them, stream the visible answer, and decide whether to show summaries of reasoning to users.
+- **Evaluate on your tasks:** reasoning models aren't uniformly better. Compare accuracy, cost and latency against a standard model with good prompting.
+
+See [evaluating LLMs](/learn/genai/evaluation/).
+
+<Callout type="interview">
+A one-line summary: **"Reasoning models are trained with RL on verifiable tasks to spend more inference tokens thinking, which buys accuracy on hard problems at the cost of latency and money, so you route only the requests that need it."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Using a reasoning model for everything, and paying 10–50× more for simple requests.
+- Assuming the visible reasoning is a faithful explanation.
+- Prompting with rigid step-by-step scripts.
+- Forgetting to budget max tokens for thinking, so answers get truncated.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why does letting a model generate more reasoning tokens improve accuracy on hard problems?", options: ["It reads the internet", "Each token adds computation and a scratchpad the model can build on and check", "It increases model size", "It lowers temperature"], answer: 1, explanation: "Compute per token is fixed, so more tokens means more total computation." },
+  { q: "What's the main training signal for modern reasoning models?", options: ["Next-token prediction only", "Reinforcement learning on tasks with verifiable answers, such as maths results and unit tests", "Human typing speed", "Random rewards"], answer: 1, explanation: "Correctness checks give hard-to-game rewards that encourage useful reasoning." },
+  { q: "Which task is the poorest fit for a reasoning model?", options: ["Debugging a complex algorithm", "Classifying millions of short support tickets into five categories", "A multi-step scheduling problem", "A competition maths problem"], answer: 1, explanation: "High-volume simple classification gains little and costs much more." },
+  { q: "What does 'unfaithful reasoning' mean?", options: ["The model refuses to reason", "The visible reasoning may not reflect what actually determined the answer", "The answer is always wrong", "Reasoning is in another language"], answer: 1, explanation: "Treat chain-of-thought as evidence, not a guaranteed explanation." },
+  { q: "What's a cost-effective way to use reasoning models in production?", options: ["Send every request at maximum effort", "Route only requests that need deep reasoning, and use effort or budget settings", "Disable thinking entirely", "Use them only for chat"], answer: 1, explanation: "Routing and effort controls keep cost proportional to difficulty." }
+]} />
+
+## Related
+
+- [Alignment: RLHF, DPO & GRPO](/learn/genai/alignment/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [Decoding & sampling](/learn/genai/decoding-sampling/) · [Pretraining & scaling laws](/learn/genai/pretraining/) · [Evaluating LLMs](/learn/genai/evaluation/) · [Agentic AI track](/learn/agents/)

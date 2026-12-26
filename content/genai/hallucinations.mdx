@@ -1,0 +1,137 @@
+---
+title: Hallucinations
+description: Why LLMs produce fluent but false content and how to reduce it, covering types of hallucination (factual, faithfulness, fabricated citations, tool and code), root causes in training and decoding, why "I don't know" is hard, mitigation through grounding, retrieval, prompting, structured output, verification and calibration, detection methods, measuring hallucination rates, and product design for residual risk.
+track: genai
+type: concept
+difficulty: medium
+tags: [hallucinations, grounding, rag, factuality, calibration, verification]
+order: 170
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- A **hallucination** is fluent output that's **false or unsupported**: invented facts, fake citations, wrong numbers, non-existent APIs, or claims that contradict the provided documents.
+- Root cause: models generate the **most plausible continuation**, not verified truth. Training rewards **confident answers**, rare facts are stored weakly, and once a wrong token is sampled, the model **commits** to it.
+- **Two kinds** to separate: **factual** errors (against world knowledge) and **faithfulness** errors (against the given context, as in RAG or summarisation).
+- Reduce them with **grounding** (retrieve sources and require answers from them), **permission to abstain**, **quotes and citations**, **low temperature**, **structured output with nullable fields**, **tools** for facts and maths, and **verification** steps.
+- You can't drive hallucinations to zero, so **measure** them on a labelled eval set, and **design the product** for residual risk: show sources, flag uncertainty, and put humans in the loop for high-stakes outputs.
+</TLDR>
+
+## 1. What counts as a hallucination
+
+| Type | Example | Typical setting |
+|---|---|---|
+| **Factual error** | "The Eiffel Tower was completed in 1899" (it was 1889) | Open-domain Q&A |
+| **Fabricated entity** | A made-up court case, paper, person or product | Research, legal, citations |
+| **Fake citation** | A real-looking reference or URL that doesn't exist, or doesn't support the claim | Reports, academic writing |
+| **Faithfulness error** | A summary adds a detail that isn't in the source, or a RAG answer contradicts the retrieved document | Summarisation, RAG |
+| **Instruction / context drift** | Ignores constraints given earlier in a long context | Long conversations, agents |
+| **Code hallucination** | Calls a function or library version that doesn't exist | Coding assistants |
+| **Tool hallucination** | Claims to have run a tool or checked something it didn't | Agents |
+
+**Factuality** asks "is this true about the world?". **Faithfulness** asks "is this supported by the source I gave you?". A RAG answer can be true in general but unfaithful to the documents, or faithful to an outdated document but false today. Evaluate them separately.
+
+## 2. Why models hallucinate
+
+1. **The objective is plausibility.** Pretraining rewards predicting likely text. A confident, fluent answer is usually more "likely-looking" than an admission of ignorance, even when wrong (see [how LLMs work](/learn/genai/how-llms-work/)).
+2. **Knowledge is stored lossily.** Popular facts appear thousands of times in training data and are recalled reliably. Rare facts (a small company's founding year, a niche paper's author) appear a few times, so recall is fuzzy, and the model fills gaps with plausible patterns.
+3. **Training incentives reward guessing.** Many benchmarks and preference judgments give credit for correct answers and none for "I don't know", so a guess scores better on average than abstaining. Models learn to guess. Human raters also tend to prefer confident, detailed answers.
+4. **Autoregressive commitment.** Once a wrong token is sampled ("published in 20…"), the model continues consistently with it. It rarely goes back, though reasoning models self-correct more.
+5. **Sampling randomness.** Higher temperature makes lower-probability (often wrong) tokens more likely.
+6. **Fine-tuning on unfamiliar facts.** Training a model on facts it didn't learn in pretraining can teach it to **produce answers it doesn't know**, which increases hallucination elsewhere. That's one reason [fine-tuning](/learn/genai/fine-tuning/) is a poor way to add knowledge.
+7. **Missing or conflicting context:** in RAG, if retrieval misses the relevant document, the model may answer from (wrong) memory instead of saying the context lacks it.
+
+## 3. Mitigation: a layered approach
+
+No single technique solves hallucination. Combine several.
+
+### Grounding with retrieval
+
+Give the model the **source material** at query time, and instruct it to answer **only** from it:
+- Retrieval quality is the ceiling: if the right passage isn't retrieved, the model can't use it. Most RAG hallucinations are retrieval failures. See the [RAG track](/learn/rag/).
+- Ask for **citations** to specific passages (document IDs, quoted spans), so claims are checkable.
+- **"Quote, then answer":** have the model first extract the relevant quotes, then answer using only those. This reduces faithfulness errors noticeably.
+
+### Permission to abstain
+
+Explicitly allow and instruct: "If the documents don't contain the answer, say you don't know." Give an example of a good "I can't find that" response. Without this, models feel pressure to answer.
+
+### Prompting and decoding
+
+- **Low temperature** for factual tasks (see [decoding & sampling](/learn/genai/decoding-sampling/)).
+- Ask the model to **separate** what the sources say from its own inferences.
+- For long documents, put the question after the documents and keep context focused (see [long context](/learn/genai/long-context/)).
+
+### Structured output with nullable fields
+
+In extraction, make fields **nullable** with clear descriptions ("null if not stated"). Required fields force invention. See [structured outputs](/learn/genai/structured-outputs/).
+
+### Tools for facts and computation
+
+Don't ask the model to **remember** what can be **looked up** or **computed**: prices, dates, account balances, arithmetic, unit conversions. Give it a database, search or calculator tool, and ground the answer in the tool's result.
+
+### Verification steps
+
+- **Self-check:** a second pass asks "is each claim supported by the sources?". Use a separate prompt, ideally a different or stronger model.
+- **Claim-level verification:** split the answer into atomic claims and check each against the sources (an entailment or judge model). Remove or flag unsupported claims.
+- **Self-consistency:** sample several answers. If they disagree on a fact, confidence is low.
+- **Deterministic checks:** citations must point to real retrieved documents; quoted spans must appear verbatim; code must compile and pass tests; URLs must resolve.
+
+### Model choice and training
+
+Larger, newer models generally hallucinate less on common knowledge. Training that rewards **calibrated abstention** (for example, preference data where "I'm not sure" beats a confident wrong answer) reduces it further. See [alignment](/learn/genai/alignment/).
+
+## 4. Detecting hallucinations
+
+| Signal | How | Reliability |
+|---|---|---|
+| **Token log-probabilities** | Low-probability tokens in key spans (names, numbers) | Weak but cheap; models are often overconfident |
+| **Sampling disagreement** | Generate several answers; inconsistent facts suggest guessing | Good signal, multiplies cost |
+| **Entailment / NLI checks** | Does the source **entail** each claim? | Good for faithfulness in RAG and summaries |
+| **LLM-as-judge** | A judge model rates support for each claim against the sources | Flexible; needs calibration against human labels |
+| **Citation verification** | Do cited documents exist, and do they contain the quoted text? | Deterministic, very effective for fabricated citations |
+| **External lookup** | Check entities and facts against a trusted database or search | Strong where a reference source exists |
+
+## 5. Measuring hallucination
+
+- Build a **labelled evaluation set** from real queries, including ones where the right answer is "not in the documents" or "unknown".
+- Measure separately:
+  - **Faithfulness / groundedness:** the share of claims supported by provided context.
+  - **Factual accuracy:** the share of answers that are correct.
+  - **Abstention quality:** does the model say "I don't know" when it should, and **not** when it could have answered? Over-abstention is a failure too.
+  - **Citation precision:** do citations support the claims they're attached to?
+- Track these over prompt and model versions. See [evaluating LLMs](/learn/genai/evaluation/).
+
+## 6. Designing products around residual risk
+
+Hallucinations will still happen. Design for that:
+- **Show sources** next to answers, with links to the exact passage, so users can verify.
+- **Communicate uncertainty**: "I couldn't find this in your documents" is better than a guess.
+- **Scope the assistant:** a support bot that only answers from the help centre, and hands off otherwise.
+- **Human in the loop** for high-stakes domains (medical, legal, financial): the model drafts, a qualified person approves.
+- **Feedback loops:** let users flag wrong answers, and feed them into evaluation sets.
+- **Never let generated text trigger irreversible actions** without validation.
+
+<Callout type="interview">
+A strong answer frames hallucination as an **engineering problem with layers**: "Ground answers in retrieved sources with citations, let the model abstain, keep temperature low, use tools for facts and maths, verify claims against sources, measure faithfulness on a labelled set, and design the UI so users can check sources."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Claiming RAG eliminates hallucinations (retrieval misses and unfaithful answers still happen).
+- Fine-tuning on new facts to fix hallucinations.
+- Never testing questions whose correct answer is "I don't know".
+- Trusting citations without checking they exist and support the claim.
+- Using high temperature for factual tasks.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the fundamental reason LLMs hallucinate?", options: ["They have bugs in tokenization", "They generate plausible continuations rather than verified facts, and training often rewards confident answers", "They run out of memory", "They are trained on too little data"], answer: 1, explanation: "Plausibility and verified truth usually align, but not always." },
+  { q: "A summary includes a detail that's true in the world but not in the source document. What kind of error is it?", options: ["Factual error", "Faithfulness error", "Tokenization error", "Not an error"], answer: 1, explanation: "Faithfulness measures support by the provided source, not truth in general." },
+  { q: "Which technique most directly reduces fabricated values in extraction?", options: ["Higher temperature", "Nullable fields with instructions to use null when the value isn't stated", "Longer prompts", "More required fields"], answer: 1, explanation: "Required non-nullable fields push the model to invent values." },
+  { q: "Why does fine-tuning on facts the model didn't know tend to increase hallucination?", options: ["It deletes knowledge", "It teaches the model to produce confident answers beyond its knowledge", "It changes the tokenizer", "It lowers temperature"], answer: 1, explanation: "The model learns to answer whether or not it actually knows." },
+  { q: "What's a deterministic way to catch fabricated citations?", options: ["Ask the model if it's sure", "Check cited documents exist in the retrieved set and contain the quoted text", "Increase top-p", "Use a bigger model"], answer: 1, explanation: "Mechanical verification catches what self-assessment misses." }
+]} />
+
+## Related
+
+- [RAG track](/learn/rag/) · [Structured outputs](/learn/genai/structured-outputs/) · [Evaluating LLMs](/learn/genai/evaluation/) · [Decoding & sampling](/learn/genai/decoding-sampling/) · [Alignment](/learn/genai/alignment/) · [How LLMs work](/learn/genai/how-llms-work/)

@@ -1,0 +1,168 @@
+---
+title: Prompt Engineering
+description: How to write prompts that work reliably, covering the anatomy of a good prompt, system prompts and roles, clear instructions and context, few-shot examples and their pitfalls, chain-of-thought and when it helps, decomposition and prompt chaining, output formatting, prompting reasoning models, iterating against an evaluation set, prompt caching, and versioning prompts in production.
+track: genai
+type: concept
+difficulty: easy
+tags: [prompting, few-shot, chain-of-thought, system-prompt, context-engineering]
+order: 140
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- A prompt is a **specification**. Write it as you would brief a capable new colleague: the **goal**, the **audience**, the **context** they need, **constraints**, and the **output format**, with examples where format or judgment is subtle.
+- Put durable behaviour in the **system prompt**, and keep the user turn for the task. Use **clear structure** (headings or tags) to separate instructions, documents and examples.
+- **Few-shot examples** are powerful for format and judgment calls, but the model copies their quirks: make them **diverse** and representative.
+- **Chain-of-thought** ("think step by step", or a reasoning field before the answer) improves multi-step reasoning for standard models. **Reasoning models** think on their own, so give them goals and constraints rather than step-by-step scripts.
+- For complex tasks, **decompose** into a chain of simpler prompts. Treat prompts as code: **evaluate** changes against a test set, **version** them, and design for **prompt caching**.
+</TLDR>
+
+## 1. Prompting is specification
+
+Most bad outputs come from **underspecified** prompts, not weak models. "Summarise this" leaves open: for whom? How long? What to emphasise? Bullet points or prose? What if the document is irrelevant?
+
+A useful test: **would a smart human contractor, given only this prompt, produce what you want?** If they'd need to ask questions, the model needs those answers too.
+
+## 2. Anatomy of a good prompt
+
+| Part | Purpose | Example |
+|---|---|---|
+| **Role and goal** | Frame the task and the standard | "You review pull requests for a payments team. Your goal is to catch correctness and security issues before merge." |
+| **Context** | Information the model can't know | The codebase conventions, who the users are, why the task matters |
+| **Instructions** | What to do, step by step if order matters | "Check for unhandled errors, then for missing tests, then for style issues." |
+| **Constraints** | Boundaries and priorities | "Only comment on issues you're confident about. Don't restate the diff." |
+| **Input data** | The material to work on, clearly delimited | The diff, inside tags |
+| **Output format** | Exactly what to return | "Return a JSON list of comments with file, line, severity and message." |
+| **Examples** | Show the format and judgment | One or two sample reviews |
+
+**Explain why.** "Keep answers under 100 words, because they're shown on a phone lock screen" works better than "keep answers short": the model can generalise from the reason to cases you didn't list.
+
+**Say what to do, not only what not to do.** "Write in plain prose paragraphs" beats "don't use bullet points".
+
+## 3. System prompts and roles
+
+Chat APIs separate **system**, **user** and **assistant** messages:
+- **System prompt:** persistent behaviour, persona, rules, tool descriptions, safety constraints and output conventions. Models are trained to give it priority over user turns, though this isn't a security boundary (see [LLM security](/learn/genai/llm-security/)).
+- **User turn:** the specific request and its data.
+- **Assistant turns:** prior replies. In few-shot setups, you can include example user/assistant pairs as real turns.
+
+Keep the system prompt **stable** across requests: it's the prefix that **prompt caching** reuses, which cuts cost and latency. See [inference optimization](/learn/genai/inference-optimization/).
+
+## 4. Structure and delimiters
+
+Separate instructions from data so the model doesn't confuse them:
+
+```text
+<instructions>
+Answer the question using only the documents. If they don't contain the answer, say so.
+</instructions>
+
+<documents>
+<document id="1" title="Refund policy">…</document>
+<document id="2" title="Shipping times">…</document>
+</documents>
+
+<question>Can I return an opened item?</question>
+```
+
+- **Tags or headings** make long prompts navigable for the model, and let you refer to parts ("using the documents above").
+- Put **long documents before the question** in long-context prompts, and keep instructions clear at the start, repeating critical ones near the end if the prompt is very long. See [long context](/learn/genai/long-context/).
+- Delimiters also reduce, but don't eliminate, the risk of **instructions hidden in data** being followed.
+
+## 5. Few-shot examples
+
+Examples teach **format, tone and judgment** more precisely than descriptions.
+
+**Do:**
+- Use **2–5 diverse** examples covering typical cases and at least one edge case (including a "none" or "can't answer" case).
+- Make examples **exactly** match the output format you want.
+- Wrap them clearly (`<example>` tags) so they aren't mistaken for the real input.
+
+**Watch out for:**
+- **Over-copying:** the model imitates surface features. If every example answer is three sentences, every answer will be three sentences. If all examples are about shoes, it may lean toward shoe-related interpretations.
+- **Label bias:** in classification, the label distribution and **order** of examples bias predictions (toward the last example's label, or the majority label). Balance and shuffle.
+- **Cost:** examples add tokens to every request. Caching helps; fine-tuning removes the need if the volume is high (see [fine-tuning](/learn/genai/fine-tuning/)).
+
+**Zero-shot first.** Strong modern models often do well with clear instructions alone. Add examples when output format or judgment calls are inconsistent.
+
+## 6. Chain-of-thought
+
+Asking a model to **reason before answering** improves multi-step problems: maths, logic, planning, careful analysis. Each generated token gives the model more computation and a written scratchpad to build on (see [how LLMs work](/learn/genai/how-llms-work/)).
+
+- **Zero-shot CoT:** "Think through this step by step before giving the final answer."
+- **Structured CoT:** have the model write its reasoning in a `<thinking>` section or a `reasoning` field, then the answer in `<answer>`. Your code shows only the answer.
+- **Order matters for structured output:** put the reasoning field **before** the answer field. A model that writes the answer first can't benefit from reasoning written afterwards.
+- **Self-consistency:** sample several reasoning paths and take the majority answer for extra reliability (see [decoding & sampling](/learn/genai/decoding-sampling/)).
+
+**When not to:** simple lookups, classification with obvious answers, and latency-sensitive tasks. CoT costs output tokens, which means latency and money.
+
+## 7. Prompting reasoning models
+
+**Reasoning models** (see [reasoning models](/learn/genai/reasoning-models/)) generate their own extended thinking before answering. Prompting them is different:
+- **Give the goal, constraints and success criteria**, not step-by-step procedures. Detailed "first do X, then Y" scripts can make results worse than letting the model plan.
+- Don't add "think step by step": it's already doing that.
+- Provide **complete context** up front, since they're often used for harder, longer tasks.
+- Use **reasoning effort** or budget settings where available, to trade quality for cost and latency.
+
+## 8. Decomposition and prompt chaining
+
+One giant prompt doing five things is hard to debug and often unreliable. Split it:
+
+```mermaid
+flowchart LR
+  IN[Customer email] --> C1[1. Classify intent<br/>small fast model]
+  C1 --> C2[2. Extract order details<br/>structured output]
+  C2 --> T[Look up order<br/>in code, not the LLM]
+  T --> C3[3. Draft reply<br/>with policy context]
+  C3 --> C4[4. Check reply<br/>against policy rubric]
+  C4 --> OUT[Send or escalate]
+```
+
+- Each step has a **narrow job**, its own prompt, and its own evaluation.
+- Put **deterministic work in code** (lookups, arithmetic, validation), and use the model only where language understanding is needed.
+- Use **cheaper models** for easy steps (classification), and stronger ones for hard steps (drafting).
+- Failures are **localised**: you can see which step went wrong.
+
+This is the bridge to [agents](/learn/agents/), where the model decides the steps itself.
+
+## 9. Iterating like an engineer
+
+1. **Write an evaluation set first:** 30–200 realistic inputs with expected outputs or grading criteria, including hard and edge cases.
+2. Write a clear prompt, run it on the whole set, and **read the failures**.
+3. Change **one thing at a time**, and rerun. Track scores per version.
+4. Watch for **overfitting the prompt** to your eval cases: keep a held-out portion.
+5. **Version prompts** in source control alongside code, with the model version they were tested on. A model upgrade can change behaviour, so rerun the evals.
+
+See [evaluating LLMs](/learn/genai/evaluation/).
+
+**Let the model help:** ask a strong model to critique your prompt, suggest edge cases, or rewrite instructions more clearly. Then verify with evals.
+
+## 10. Techniques that matter less than people think
+
+- **Magic phrases** ("You're an expert with 20 years of experience", threats, bribes, all-caps urgency). A role can help set context, but clarity and specifics matter far more. Excessive emphasis can make modern models **over-apply** a rule.
+- **Very long lists of rules.** Models follow a clear, prioritised brief better than 50 bullet points of equal weight.
+- **Prompt length as a goal.** Longer isn't better. Every instruction should earn its place.
+
+<Callout type="interview">
+A good answer to "how would you improve this prompt?": **"First I'd build a small eval set from real inputs. Then I'd make the task, audience, constraints and output format explicit, separate data from instructions, add a couple of diverse examples for the tricky judgments, and iterate one change at a time while measuring."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Vague instructions, with the model left to guess the audience, length and format.
+- Mixing instructions and untrusted data with no delimiters.
+- Few-shot examples that are all alike, so the model copies their quirks.
+- Putting the answer field before the reasoning field.
+- Changing prompts without any evaluation set, so "better" is just a feeling.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the most common cause of poor LLM output in practice?", options: ["Model size", "An underspecified prompt: missing goal, context, constraints or format", "Temperature too low", "Tokenizer bugs"], answer: 1, explanation: "Most failures come from the model having to guess what you want." },
+  { q: "Why should a reasoning field come before the answer field in structured output?", options: ["JSON requires it", "The model generates left to right, so reasoning written after the answer can't influence it", "To save tokens", "It's alphabetical"], answer: 1, explanation: "Autoregressive generation means order determines what can inform what." },
+  { q: "What's a known risk of few-shot examples?", options: ["They never help", "The model copies surface features like length, topic or label order", "They remove the system prompt", "They disable caching"], answer: 1, explanation: "Use diverse, balanced, representative examples." },
+  { q: "How should prompting change for reasoning models?", options: ["Add more 'think step by step'", "Give goals, constraints and success criteria rather than rigid step-by-step scripts", "Use only one word", "Always use high temperature"], answer: 1, explanation: "They plan their own reasoning; over-prescribing can hurt." },
+  { q: "Why split a complex task into a chain of prompts?", options: ["To use more tokens", "Each step is simpler, separately testable, can use the right model, and failures are easier to locate", "Chains are always cheaper", "Models can't do multiple things"], answer: 1, explanation: "Decomposition improves reliability and debuggability." }
+]} />
+
+## Related
+
+- [Structured outputs & tool calling](/learn/genai/structured-outputs/) · [Reasoning models](/learn/genai/reasoning-models/) · [Evaluating LLMs](/learn/genai/evaluation/) · [Long context](/learn/genai/long-context/) · [LLM security](/learn/genai/llm-security/) · [Agentic AI track](/learn/agents/)

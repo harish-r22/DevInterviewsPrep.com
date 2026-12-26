@@ -1,0 +1,156 @@
+---
+title: Structured Outputs & Tool Calling
+description: How to get machine-readable output from LLMs and let them call functions, covering prompting for JSON, JSON mode vs. schema-constrained decoding, designing schemas that models fill well, validation and repair loops, tool (function) calling end to end, tool design, parallel calls, errors and retries, security of tool use, and how this leads to agents and MCP.
+track: genai
+type: concept
+difficulty: medium
+tags: [structured-output, json, tool-calling, function-calling, schemas, agents]
+order: 150
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Applications need **data, not prose**. There are three levels of reliability: **prompting** for JSON (usually works, sometimes breaks), **JSON mode** (always valid JSON, any shape), and **schema-constrained decoding** (always matches your schema), which masks invalid tokens during generation.
+- Constraints guarantee **syntax**, not **truth**. Still **validate semantics** (ranges, cross-field rules, IDs that exist), and use a **repair loop** that sends errors back to the model.
+- Design schemas the model can fill well: **descriptive field names and descriptions**, enums for categories, **optional/null** for unknown values (so the model doesn't invent them), and a **reasoning field before the answer**.
+- **Tool calling:** you describe functions with JSON schemas; the model returns a **structured call** (name + arguments); **your code executes it** and sends the result back; the model continues. Loop until it answers.
+- Tools are where LLMs touch the real world, so treat model-generated arguments as **untrusted input**: validate, authorise, limit, and confirm risky actions. Repeated tool loops are the basis of **agents**; **MCP** standardises how tools are exposed.
+</TLDR>
+
+## 1. Why structure matters
+
+An LLM in a product usually feeds **other code**: a database insert, a UI component, a routing decision, an API call. Free text needs fragile parsing. Structured output makes the model a **reliable component**: typed fields you can validate, store and act on.
+
+Typical tasks: extraction (invoices, résumés, support tickets into fields), classification with labels and confidence, generating UI or configuration, and producing inputs for tools.
+
+## 2. Three levels of reliability
+
+| Level | How | Guarantees | Failure modes |
+|---|---|---|---|
+| **Prompting** | "Respond only with JSON matching this example" | Nothing; usually works with strong models | Markdown fences around JSON, trailing commentary, missing fields, invalid JSON on long outputs |
+| **JSON mode** | API flag forcing syntactically valid JSON | Valid JSON | Wrong shape: missing or extra fields, wrong types |
+| **Schema-constrained decoding** ("structured outputs") | Supply a JSON Schema; the decoder only allows tokens that keep the output valid against it | Valid JSON that **matches the schema** | Correct shape but wrong **content**; slight quality cost for awkward schemas |
+
+**How constrained decoding works:** the schema is compiled into a grammar or state machine. At each generation step, tokens that would violate it get probability zero (see [decoding & sampling](/learn/genai/decoding-sampling/)). If the next character must be `"` or `}`, nothing else can be produced. Open-source engines offer the same with JSON schemas, regular expressions or context-free grammars.
+
+Use the strongest level your platform supports for anything programmatic.
+
+## 3. Designing schemas that work
+
+The model reads your schema as part of the prompt, so names and descriptions are instructions.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "reasoning":   { "type": "string", "description": "Brief notes on how you read the invoice" },
+    "vendor_name": { "type": "string" },
+    "invoice_date": { "type": "string", "description": "ISO 8601 date, e.g. 2026-03-14" },
+    "total_amount": { "type": "number", "description": "Grand total including tax" },
+    "currency":    { "type": "string", "enum": ["USD", "EUR", "GBP", "INR", "OTHER"] },
+    "po_number":   { "type": ["string", "null"], "description": "Null if no purchase order number appears" }
+  },
+  "required": ["reasoning", "vendor_name", "invoice_date", "total_amount", "currency", "po_number"]
+}
+```
+
+Guidelines:
+- **Descriptive names and descriptions:** `total_amount_including_tax` or a description beats `amt`.
+- **Enums** for categories, so labels are always valid. Include an "other" or "unknown" option.
+- **Allow null for missing data.** If a field is required and non-nullable, the model **will invent** a value when the input lacks one. Explicit nulls prevent this kind of hallucination.
+- **Reasoning first:** a short reasoning field before the answer fields lets the model think before committing (see [prompt engineering](/learn/genai/prompt-engineering/)).
+- **Keep nesting shallow** and schemas reasonably small. Very deep or huge schemas are harder for models to fill correctly.
+- **Formats in descriptions** (dates, units, currency) prevent ambiguity.
+
+## 4. Validation and repair
+
+Constrained decoding guarantees the shape. Your code must still check **meaning**:
+- **Type and range checks:** amounts positive, dates plausible, percentages from 0 to 100.
+- **Cross-field rules:** line items sum to the total; end date after start date.
+- **Referential checks:** the product ID exists; the category is allowed for this customer.
+- **Grounding checks:** extracted values actually appear in the source document.
+
+**Repair loop:** on a validation failure, send the model its output plus the **specific errors** ("total_amount 1,250 doesn't match the sum of line items, 1,520") and ask for a corrected version. Cap retries (one or two), then fall back to human review. Log failures, since they're your best data for improving prompts or fine-tuning.
+
+Libraries in most languages (Pydantic-based tools in Python, Zod-based ones in TypeScript) define the schema once, generate the JSON Schema for the model, and validate the response.
+
+## 5. Tool (function) calling
+
+Tool calling lets the model **request actions**: look up an order, search the web, run code, send an email. The model **never executes anything itself**. It emits a structured request, and your application decides whether and how to run it.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant A as Your app
+  participant M as LLM
+  participant T as Tool, e.g. order API
+  U->>A: Where's my order 1234?
+  A->>M: messages + tool definitions
+  M-->>A: tool call get_order with order_id 1234
+  A->>A: validate arguments, check user owns order
+  A->>T: GET /orders/1234
+  T-->>A: status shipped, ETA Friday
+  A->>M: tool result
+  M-->>A: Your order shipped and should arrive Friday.
+  A-->>U: final answer
+```
+
+1. **Define tools** with a name, a description of when to use them, and a JSON Schema for arguments.
+2. Send them with the conversation. The model either answers directly or returns one or more **tool calls**.
+3. **Your code validates and executes** each call, then appends the **tool result** to the conversation.
+4. Call the model again. It may call more tools or produce the final answer. **Loop** until done, with a maximum number of iterations.
+
+Models are trained to emit tool calls in a special format, and APIs return them as structured objects, usually with schema-constrained arguments.
+
+## 6. Designing good tools
+
+- **Clear names and descriptions** that say **when** to use the tool and what it returns. "search_orders: find a customer's orders by email or order number. Returns up to 10 orders with status." Descriptions are the model's only documentation.
+- **Few, well-scoped tools** beat many overlapping ones. Too many similar tools confuse selection.
+- **Typed, constrained arguments:** enums, formats and required fields reduce bad calls.
+- **Concise, informative results:** return what the model needs, not a 10,000-line raw payload. Large results waste context and degrade reasoning (see [long context](/learn/genai/long-context/)).
+- **Helpful errors:** "No order found for 1234. Did you mean 1243?" lets the model recover. A raw stack trace doesn't.
+- **Idempotency and safety:** make it safe to retry read tools, and separate read tools from write tools with different permissions.
+
+**Parallel tool calls:** models can request several independent calls at once (look up three orders). Run them concurrently and return all the results, which cuts latency.
+
+**Forcing or preventing tools:** APIs usually let you require a specific tool (handy for using a tool's schema purely for structured extraction), require any tool, or disable tools.
+
+## 7. Security: tools turn text into actions
+
+Once a model can act, prompt injection becomes dangerous: a malicious web page or email the model reads might instruct it to call tools on the attacker's behalf. See [LLM security](/learn/genai/llm-security/).
+- **Treat arguments as untrusted input.** Validate them as you would user input from a form. Use parameterised queries, never string-built SQL or shell commands.
+- **Authorise in code, not in the prompt:** check that **this user** may access **this order**. The model's word isn't authorisation.
+- **Least privilege:** give each tool the narrowest permissions, and expose read-only tools where possible.
+- **Human confirmation** for consequential actions: payments, deletions, sending messages, changing permissions.
+- **Rate limits and budgets** on tool calls per conversation, to stop runaway loops and abuse.
+- **Log every call** with its arguments and results, for audit and debugging.
+
+## 8. From tool calling to agents and MCP
+
+- A **loop** of "model chooses a tool, app runs it, model sees the result" is the core of an **agent**: the model plans and acts over many steps. Design concerns become planning, memory, error recovery and evaluation of whole trajectories. See the [Agentic AI track](/learn/agents/).
+- **MCP (Model Context Protocol)** is an open protocol for exposing tools, resources and prompts to models in a standard way, so a tool server written once can be used by many AI applications. See the [MCP track](/learn/mcp/).
+
+<Callout type="interview">
+Two points interviewers listen for: **"Constrained decoding guarantees the format, not the facts, so I still validate semantics and have a repair loop,"** and **"The model only proposes tool calls; my code validates, authorises and executes them."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Parsing free-form text with regular expressions when structured output is available.
+- Making every field required, which forces the model to invent missing values.
+- Trusting schema-valid output as correct.
+- Letting the model's tool arguments reach databases or shells without validation and authorisation.
+- Dumping huge raw tool outputs back into the context.
+- No iteration limit on the tool loop.
+</Callout>
+
+<Quiz questions={[
+  { q: "What does schema-constrained decoding guarantee?", options: ["Correct facts", "Output that is valid JSON matching the provided schema", "Faster responses", "No hallucinations"], answer: 1, explanation: "It masks tokens that would break the schema; content can still be wrong." },
+  { q: "An invoice has no PO number, but po_number is a required string. What's likely, and what's the fix?", options: ["The model leaves it blank safely", "The model invents a value; allow null and describe when to use it", "The API errors", "Nothing happens"], answer: 1, explanation: "Required non-nullable fields push models to fabricate." },
+  { q: "In tool calling, who executes the function?", options: ["The model", "Your application, after validating and authorising the call", "The API provider always", "The user"], answer: 1, explanation: "The model only proposes a structured call." },
+  { q: "Why validate tool arguments generated by the model?", options: ["They're always wrong", "They're untrusted input that may be malformed or influenced by prompt injection", "To slow the system", "Validation is required by JSON"], answer: 1, explanation: "Treat them like user-submitted form data." },
+  { q: "What makes a good tool result?", options: ["The complete raw API response", "A concise, relevant result, with helpful errors the model can act on", "An empty string", "A stack trace on failure"], answer: 1, explanation: "Compact results save context and help the model reason and recover." }
+]} />
+
+## Related
+
+- [Decoding & sampling](/learn/genai/decoding-sampling/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [LLM security](/learn/genai/llm-security/) · [Hallucinations](/learn/genai/hallucinations/) · [Agentic AI track](/learn/agents/) · [MCP track](/learn/mcp/)
