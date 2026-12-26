@@ -1,0 +1,132 @@
+---
+title: Document Parsing & Preparation
+description: How to turn real-world documents into clean, structured text for RAG, covering why parsing quality caps RAG quality, formats and their pitfalls (PDF, HTML, Office, scans), layout-aware parsing, tables, images and charts, OCR and vision models, cleaning and boilerplate removal, deduplication and versioning, metadata extraction, and a quality checklist.
+track: rag
+type: concept
+difficulty: medium
+tags: [parsing, pdf, ocr, tables, ingestion, data-quality]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Garbage in, garbage out:** if parsing loses a table's structure, merges two columns, or drops a scanned page, no retriever or LLM can recover it. Parsing is often the **biggest hidden source** of RAG failures.
+- **PDFs are the hardest:** they store positioned glyphs, not paragraphs. Use **layout-aware** parsers that recover reading order, headings, lists and tables. Use **OCR** or **vision models** for scans and complex pages.
+- **Preserve structure:** headings (for chunking and context), **tables** (as Markdown or HTML, or row-wise text), and links. Describe or caption **images and charts** if they carry information.
+- **Clean** away boilerplate (navigation, footers, cookie banners, repeated headers), **normalise** text, **deduplicate**, and handle **versions** so old copies don't compete with current ones.
+- Extract **metadata** (title, author, dates, document type, section path, permissions) during parsing: it powers filtering, ranking and citations. **Inspect** parsed output on a sample before indexing millions of pages.
+</TLDR>
+
+## 1. Why parsing matters so much
+
+Consider a pricing table in a PDF:
+
+| Plan | Monthly | Annual |
+|---|---|---|
+| Basic | $10 | $100 |
+| Pro | $25 | $250 |
+
+A naive text extractor might output `Plan Monthly Annual Basic $10 $100 Pro $25 $250`, or worse, columns read top to bottom: `Plan Basic Pro Monthly $10 $25 …`. Ask "How much is Pro annually?" and the model must guess which number goes with which label. Many "the LLM got it wrong" bugs are really "the parser scrambled it".
+
+## 2. Formats and their pitfalls
+
+| Format | What's hard | Approach |
+|---|---|---|
+| **Digital PDFs** | No paragraph structure, just positioned text; multi-column layouts; headers and footers on every page; hyphenation; tables as loose text | Layout-aware PDF parsers that reconstruct reading order, detect headings, lists and tables |
+| **Scanned PDFs / images** | No text layer at all | OCR; or a vision-language model to transcribe and structure |
+| **HTML / web pages** | Navigation, ads, cookie banners, scripts; content split across tabs or accordions | Main-content extraction; keep heading levels, lists, tables and links |
+| **Word / Google Docs** | Usually good structure (styles), but tracked changes, comments, embedded objects | Use the document's structure (heading styles) directly |
+| **Slides** | Fragmented text in shapes, meaning in layout and images, speaker notes | Extract per slide, with title and notes; caption diagrams |
+| **Spreadsheets** | Meaning is in rows, columns and headers, not prose | Convert rows to text with headers ("Product: X, Price: Y"), or route to a SQL/table tool instead of RAG |
+| **Email and chat** | Quoted replies, signatures, threads | Strip quotes and signatures; keep thread structure and participants |
+| **Code** | Semantics in structure (functions, classes) | Parse by language syntax; keep file paths and symbol names |
+
+## 3. Layout-aware parsing
+
+Good parsers recover the **logical** structure from the **visual** layout:
+- **Reading order:** detect columns, sidebars and footnotes, and order text as a human would read it.
+- **Headings and hierarchy:** from font sizes, weights and numbering. Output Markdown headings (`#`, `##`) that chunking can use.
+- **Lists:** keep bullets and numbering.
+- **Headers, footers, page numbers:** detect repeated elements across pages and remove them.
+- **Hyphenation and line breaks:** join words broken across lines and re-flow paragraphs.
+
+Options range from rule-based PDF libraries, to ML layout-detection models (trained to detect titles, paragraphs, tables and figures on page images), to sending page images to a **vision-language model** that returns structured Markdown. The last is the most robust on complex layouts, but slower and costlier per page, so many pipelines use cheap parsing by default and escalate hard pages.
+
+## 4. Tables
+
+Tables carry dense, precise information, and they're where parsing fails most.
+- **Detect** tables (layout models or parser heuristics), then extract them as **structured** Markdown or HTML tables, keeping header rows.
+- **Small tables:** keep them inline as Markdown inside the chunk. LLMs read Markdown tables well.
+- **Large tables:** split by rows, **repeating the header** in every chunk, or convert each row into a self-contained sentence ("Pro plan: $25 monthly, $250 annually").
+- **Add a short description** ("Table 3: pricing by plan") to help retrieval match questions.
+- **Very large or numeric tables** (sales data, inventories) are often better handled by putting them in a database and letting the model query them with SQL, rather than embedding them as text. See [advanced RAG](/learn/rag/advanced-rag/).
+
+## 5. Images, charts and diagrams
+
+Text extraction ignores figures, but some carry the key information (an architecture diagram, a chart of quarterly revenue).
+- Use a **vision model to caption or describe** images during ingestion, and index the description with a reference to the image.
+- For charts, ask for the **underlying data** and the key takeaway.
+- Skip decorative images (logos, stock photos) to save cost.
+- Alternatively, use **multimodal embeddings** and retrieve page images directly, then let a vision-capable LLM read them. See [advanced RAG](/learn/rag/advanced-rag/) and [multimodal models](/learn/genai/multimodal/).
+
+## 6. OCR and scanned documents
+
+- Detect pages with no text layer (or garbage text) and route them to **OCR**.
+- Classic OCR engines work well on clean printed text. **Vision-language models** handle messy scans, handwriting, stamps and complex layouts better, at higher cost.
+- Keep **confidence scores** where available, and flag low-confidence pages for review.
+- Watch for **rotated pages**, multi-language documents and low resolution: preprocess (deskew, upscale) before OCR.
+
+## 7. Cleaning and normalisation
+
+- **Remove boilerplate:** navigation menus, footers, "Related articles", legal disclaimers repeated on every page, cookie notices. Boilerplate creates near-identical chunks that pollute retrieval.
+- **Normalise text:** Unicode normalisation, consistent quotes and dashes, collapsing whitespace, fixing encoding errors (mojibake).
+- **Keep useful markup:** headings, lists, tables, links and code blocks, in Markdown.
+- **Language detection:** tag each document or chunk with its language for filtering and model choice.
+
+## 8. Deduplication and versions
+
+Real corpora are full of copies: the same policy in three folders, an email quoted in 40 replies, v1, v2 and v3 of a spec.
+- **Exact duplicates:** hash normalised content and index once, keeping all source locations if they're needed for permissions.
+- **Near duplicates:** MinHash or SimHash at document or chunk level (see [data structures for big data](/learn/hld/probabilistic-data-structures/)).
+- **Versions:** prefer the **latest** version by default. Mark superseded documents, exclude them from retrieval or down-rank them, and keep them only if users ask about history. Retrieving both an old and a new policy is a classic source of contradictory answers.
+
+## 9. Metadata extraction
+
+Capture metadata while parsing. It's much harder to add later:
+- **Title**, **section headings path**, **page numbers**.
+- **Author / owner**, **created and updated dates**, **document type** (policy, FAQ, ticket, contract), **product or team**.
+- **Permissions:** which users and groups can see the document, synced from the source system. See [access control](/learn/rag/access-control/).
+- **Source URL** for citations and "open the original" links.
+- Optionally, **LLM-extracted** fields: a one-line summary, key entities, topics, or likely questions the document answers. They help retrieval and filtering, at extra ingestion cost.
+
+## 10. A quality checklist
+
+Before indexing a large corpus:
+1. **Sample** 50–100 documents across types and sources.
+2. **Look at the parsed output** next to the original. Are tables intact, headings present, reading order right, scans transcribed?
+3. Check for **empty or near-empty** documents (failed parses) and **giant** ones (concatenated junk).
+4. Measure **duplicate rates** and boilerplate.
+5. Track parse failures and **re-process** with a better parser when you improve the pipeline. Store the raw files, so re-parsing is possible.
+
+<Callout type="interview">
+When asked why a RAG system answers poorly, mention parsing early: **"Before tuning retrieval, I'd look at what the chunks actually contain. Broken tables, missing scanned pages and boilerplate are common root causes."** It shows practical experience.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Using a basic text extractor on complex PDFs and never inspecting the output.
+- Flattening tables into unstructured text.
+- Indexing navigation and footer boilerplate.
+- Indexing multiple versions of the same document with no preference for the latest.
+- Not keeping the raw source files, so the corpus can't be re-parsed later.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why are PDFs hard to parse for RAG?", options: ["They're encrypted", "They store positioned text rather than logical paragraphs, so reading order, columns and tables must be reconstructed", "They can't contain text", "They're too small"], answer: 1, explanation: "Layout-aware parsing recovers structure from positions." },
+  { q: "What's a good way to keep a large table retrievable?", options: ["Flatten it into one line", "Split by rows, repeating the header row in each chunk (or convert rows to self-contained sentences)", "Drop it", "Embed only the column names"], answer: 1, explanation: "Each chunk must be understandable on its own." },
+  { q: "How should scanned documents with no text layer be handled?", options: ["Skip them", "Run OCR or a vision-language model to extract text and structure", "Embed the raw image bytes", "Ask users to retype them"], answer: 1, explanation: "Without extraction, they're invisible to retrieval." },
+  { q: "Why handle document versions explicitly?", options: ["To save money", "Otherwise outdated and current versions are retrieved together and produce contradictory answers", "Versions break embeddings", "It's required by vector databases"], answer: 1, explanation: "Prefer the latest version by default." }
+]} />
+
+## Related
+
+- [RAG architecture](/learn/rag/rag-architecture/) · [Chunking](/learn/rag/chunking/) · [Access control](/learn/rag/access-control/) · [Advanced RAG](/learn/rag/advanced-rag/) · [Multimodal models](/learn/genai/multimodal/)

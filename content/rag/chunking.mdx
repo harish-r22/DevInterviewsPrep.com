@@ -1,0 +1,155 @@
+---
+title: Chunking Strategies
+description: How to split documents into retrievable chunks, covering why chunking exists, the size trade-off between precision and context, fixed-size, recursive, structure-aware, semantic and LLM-based chunking, overlap, adding context to chunks (titles, section paths, contextual summaries), small-to-big and parent-document retrieval, special content like tables and code, and how to choose and evaluate a strategy.
+track: rag
+type: concept
+difficulty: medium
+tags: [chunking, rag, retrieval, embeddings, indexing]
+order: 30
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Chunks are the **unit of retrieval**: what gets embedded, matched and put into the prompt. Chunking decides whether the answer is **findable** and **understandable** once found.
+- **Size trade-off:** small chunks (100–300 tokens) give **precise** matches but lose context; large chunks (800–1,500) keep context but **dilute** the embedding and waste prompt space. **~300–800 tokens** is a common starting range, but **evaluate on your data**.
+- Prefer **structure-aware** splitting (headings, sections, paragraphs, list items) with a **recursive** fallback, plus modest **overlap** (10–20%). Use semantic or LLM-based splitting where structure is poor.
+- **Give chunks context:** prepend the **document title and section path**, or a short **LLM-written context** sentence, before embedding. This fixes chunks like "it increases by 5%" that mean nothing alone.
+- **Decouple retrieval and generation units:** retrieve small chunks for precision, then pass the **parent section** or neighbouring chunks to the LLM (small-to-big).
+</TLDR>
+
+## 1. Why chunk at all?
+
+- **Embedding models have input limits** (often 512–8,192 tokens), and one vector for a 50-page document averages away every specific detail.
+- **Precision:** retrieval should find the **paragraph** that answers the question, not a whole manual.
+- **Prompt budget:** context windows and costs are finite. Sending only relevant passages is cheaper and often more accurate (see [long context](/learn/genai/long-context/)).
+- **Citations:** smaller units make it clear exactly which passage supports a claim.
+
+## 2. The size trade-off
+
+| | Small chunks (~100–300 tokens) | Large chunks (~800–1,500 tokens) |
+|---|---|---|
+| Embedding | Focused on one idea, so matches precisely | Mixes several topics, so the vector is diluted |
+| Self-containedness | Often lacks context ("this setting", "the above") | Usually understandable alone |
+| Recall of multi-part answers | The answer may be split across chunks | More likely to contain the full answer |
+| Prompt cost per chunk | Low, so more chunks fit | High, so fewer chunks fit |
+| Index size | More vectors | Fewer vectors |
+
+There's no universal best size. It depends on documents (FAQ entries vs. legal contracts), query types (fact lookups vs. "explain the process"), and the embedding model. Start around **400–600 tokens** with structure-aware splits, then test a smaller and a larger setting on your evaluation set (see [RAG evaluation](/learn/rag/rag-evaluation/)).
+
+## 3. Chunking methods
+
+### Fixed-size
+
+Split every N tokens (or characters), optionally with overlap. It's simple and fast, but it cuts through sentences, tables and sections without regard for meaning. Use it only as a baseline, or for unstructured text with no better option.
+
+### Recursive
+
+Try to split on the **largest natural boundary** that keeps chunks under the size limit: first section breaks, then paragraphs (blank lines), then sentences, then words. Chunks respect natural boundaries most of the time. This is a sensible default for general text.
+
+### Structure-aware (document-based)
+
+Use the document's own structure, recovered during [parsing](/learn/rag/document-processing/):
+- **Markdown/HTML headings:** one chunk per section or subsection, splitting big sections recursively.
+- **FAQs:** one chunk per question-and-answer pair.
+- **Legal and policy documents:** one chunk per clause or numbered section.
+- **Tickets, emails and chat:** one chunk per message or per thread, with participants and dates.
+- **Code:** split by function or class using a syntax parser, keeping file path and signatures.
+
+This is usually the **best** option when structure exists, because document authors already grouped related content.
+
+### Semantic chunking
+
+Embed each sentence, and start a new chunk where the similarity between consecutive sentences **drops** (a topic shift). It helps for long unstructured text (transcripts, essays), but costs more at ingestion time, and the gains over good structural chunking are often modest.
+
+### LLM-based (agentic) chunking
+
+Ask an LLM to split a document into self-contained sections, perhaps with titles. It gives high quality on messy documents, but it's expensive and slow at scale. Use it selectively, for high-value or very messy content.
+
+## 4. Overlap
+
+Overlap repeats some text between consecutive chunks (say 50–100 tokens), so a sentence near a boundary appears in both. It reduces the chance of splitting an answer, and keeps a little context.
+- Typical: **10–20%** of chunk size.
+- Too much overlap inflates the index and produces near-duplicate results that crowd the top-k.
+- With **structure-aware** splits, overlap matters less, because boundaries already fall at natural breaks.
+
+## 5. Adding context to chunks
+
+A chunk taken out of its document often loses meaning:
+
+> "The limit is raised to 10,000 per day for verified accounts."
+
+Which limit? Which product? Fixes:
+
+**Prepend metadata before embedding** (and when sending to the LLM):
+
+```text
+Document: Payments API Guide › Rate limits › Verified accounts
+The limit is raised to 10,000 per day for verified accounts.
+```
+
+Including the **title and section path** dramatically improves both retrieval and the LLM's understanding, at almost no cost.
+
+**Contextual chunk summaries.** For each chunk, ask an LLM (given the whole document) to write a short sentence situating it, and prepend that before embedding and keyword indexing:
+
+```text
+This chunk is from the Payments API guide's section on rate limits; it describes the daily
+transaction limit for accounts that have completed identity verification.
+```
+
+Reported gains in retrieval accuracy are substantial. The cost is one LLM call per chunk at ingestion time, which **prompt caching** of the document makes much cheaper.
+
+**Other enrichment:** generate **likely questions** each chunk answers and index them too (helps match user phrasing), or add extracted entities and keywords.
+
+## 6. Decoupling retrieval and generation: small-to-big
+
+What's best to **match** isn't always what's best to **read**.
+- **Small-to-big / parent-document retrieval:** index small chunks (or single sentences) for precise matching, but when one is retrieved, send its **parent section** or full chunk to the LLM.
+- **Sentence-window retrieval:** retrieve a sentence, then expand to the N sentences around it.
+- **Neighbour expansion:** include the previous and next chunks of a retrieved chunk, when they belong to the same section.
+- **Multi-granularity indexing:** index sections and their summaries as well as paragraphs, and retrieve at the level that fits the question (summaries for "what is this document about?", paragraphs for specific facts).
+
+These techniques give precise retrieval **and** enough context for good answers.
+
+## 7. Special content
+
+| Content | Strategy |
+|---|---|
+| **Tables** | Keep small tables whole as Markdown; split large ones by rows with headers repeated; add a caption |
+| **Code** | Split on functions and classes; include file path, imports and signatures; don't split mid-function |
+| **Lists and procedures** | Keep a procedure's steps together; a step is meaningless without its sequence |
+| **Conversations** | Chunk by thread or time window with speaker names and timestamps |
+| **Very short documents** (FAQ entries, product descriptions) | One chunk each, with no splitting |
+| **Slides** | One chunk per slide, with title and speaker notes |
+
+## 8. Choosing and evaluating
+
+1. Start with **structure-aware + recursive** chunking, **~400–600 tokens**, **~10–15% overlap**, with **title and section path prepended**.
+2. Build a retrieval eval set: questions with the passages that answer them.
+3. Measure **recall@k** for a few configurations: smaller and larger sizes, with and without contextual summaries, and small-to-big.
+4. Check **end-to-end answer quality** too. A configuration with slightly lower recall but more self-contained chunks can give better answers.
+5. Re-evaluate when your document types or embedding model change.
+
+**Changing chunking means re-embedding** the whole corpus, so evaluate on a representative sample before a full re-index.
+
+<Callout type="interview">
+When asked "what chunk size?", don't give a single number. Say: **"It's a precision-vs-context trade-off. I'd start with structure-aware chunks of around 500 tokens with the title and section path prepended, use small-to-big retrieval if precision matters, and choose the final setting by measuring recall@k and answer quality on our own questions."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Fixed-size splitting that cuts through tables, code and sentences.
+- Chunks with no document context, so they're ambiguous to both retriever and LLM.
+- Heavy overlap that fills the top-k with near-duplicates.
+- Choosing a size by intuition without measuring.
+- Forgetting that re-chunking requires re-embedding everything.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the main downside of very large chunks?", options: ["They can't be embedded", "Their embeddings mix several topics, reducing retrieval precision, and they use more prompt space", "They're always wrong", "They require OCR"], answer: 1, explanation: "Diluted vectors match specific questions less well." },
+  { q: "Why prepend the document title and section path to each chunk?", options: ["To make chunks longer", "It gives the chunk context, improving retrieval and the LLM's understanding of ambiguous passages", "It's required by vector databases", "To remove overlap"], answer: 1, explanation: "A chunk out of context can be meaningless; headings restore it." },
+  { q: "What is small-to-big retrieval?", options: ["Using bigger models", "Matching on small chunks for precision, then giving the LLM the larger parent section for context", "Splitting large files first", "Increasing top-k"], answer: 1, explanation: "It decouples the retrieval unit from the generation unit." },
+  { q: "What's a sensible way to chunk an FAQ page?", options: ["Fixed 2,000-token windows", "One chunk per question-and-answer pair", "One chunk per sentence", "Don't index it"], answer: 1, explanation: "Each Q&A pair is a natural, self-contained unit." }
+]} />
+
+## Related
+
+- [Document processing](/learn/rag/document-processing/) · [Embedding models](/learn/rag/embedding-models/) · [RAG evaluation](/learn/rag/rag-evaluation/) · [Grounded generation](/learn/rag/grounded-generation/) · [Long context](/learn/genai/long-context/)

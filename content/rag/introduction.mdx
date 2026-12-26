@@ -1,0 +1,112 @@
+---
+title: "Introduction: Why RAG"
+description: What retrieval-augmented generation is and why it exists, covering the problems it solves (stale, private and unverifiable knowledge), how it compares with fine-tuning and long context, the anatomy of a RAG system, where RAG goes wrong, what interviewers expect, and how this track is organised.
+track: rag
+type: concept
+difficulty: easy
+tags: [rag, retrieval, llm, fundamentals, interviews]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Retrieval-augmented generation (RAG)** fetches relevant information from your own data at query time and puts it in the model's context, so answers are **grounded** in sources instead of the model's memory.
+- It fixes three weaknesses of plain LLMs: knowledge that's **stale** (training cutoff), **missing** (private or niche data), and **unverifiable** (no sources). It also enables **per-user access control** and cheap updates: re-index, don't retrain.
+- **RAG adds knowledge; fine-tuning changes behaviour; long context is the brute-force alternative.** Most production systems use RAG, and many combine all three.
+- The quality ceiling is set by **retrieval**: if the right passage isn't retrieved, the model can't use it. Most RAG work is ingestion, chunking, search and evaluation, not prompting.
+- In interviews, show you can design the **whole pipeline**, explain the trade-offs at each stage, and **measure** it with retrieval and generation metrics separately.
+</TLDR>
+
+## 1. The problem RAG solves
+
+Ask a general-purpose LLM "What's our parental leave policy?" or "What changed in last week's release?" and it can't know: that information was never in its training data, or it changed after training. It may still answer, confidently and wrongly (see [hallucinations](/learn/genai/hallucinations/)).
+
+| Limitation of plain LLMs | How RAG addresses it |
+|---|---|
+| **Knowledge cutoff:** nothing after training | Retrieve current documents at query time |
+| **No private knowledge:** your wikis, tickets, contracts, code | Index your own data |
+| **Hallucination on rare facts** | Ground answers in retrieved text, and allow "not found" |
+| **No sources** | Cite the passages used, so users can verify |
+| **One model for everyone** | Filter retrieval by the **user's permissions** |
+| **Updating knowledge means retraining** | Update the index in minutes |
+
+## 2. How it works, in one picture
+
+```mermaid
+flowchart LR
+  subgraph Offline[Indexing, offline]
+    D[Documents] --> P[Parse + clean] --> C[Chunk] --> E[Embed] --> IX[(Index<br/>vector + keyword)]
+  end
+  subgraph Online[Query time]
+    Q[User question] --> QT[Query processing] --> R[Retrieve top-k]
+    IX --> R
+    R --> RR[Rerank] --> CTX[Build context] --> LLM[LLM generates<br/>answer + citations]
+  end
+```
+
+1. **Indexing (offline):** parse documents, split them into **chunks**, compute **embeddings**, and store them in a **vector index** (often alongside a keyword index).
+2. **Retrieval (online):** turn the user's question into a search, find the most relevant chunks, and often **rerank** them.
+3. **Generation:** put the best chunks into the prompt with instructions to answer **only from them**, with **citations**.
+
+The details of each step are covered in [RAG architecture](/learn/rag/rag-architecture/).
+
+## 3. RAG vs. fine-tuning vs. long context
+
+| | RAG | Fine-tuning | Long context |
+|---|---|---|---|
+| Best for | **Knowledge**: facts, documents, current data | **Behaviour**: format, style, task skill | A few long documents, used whole |
+| Freshness | Update the index | Retrain | Resend each time |
+| Scale of knowledge | Millions of documents | Limited; facts learned unreliably | Bounded by the window |
+| Citations | Natural | No | Possible |
+| Access control | Filter per user | Can't "unlearn" per user | Must assemble per user |
+| Cost per query | Low to moderate | Low (no extra context) | High for big inputs, unless cached |
+| Main failure | Retrieval misses | Hallucinating half-learned facts | Lost in the middle, cost |
+
+**Typical combinations:** RAG for knowledge plus a fine-tuned model that's good at citing and refusing; or RAG that retrieves **whole relevant documents** into a long context. See [fine-tuning](/learn/genai/fine-tuning/) and [long context](/learn/genai/long-context/).
+
+## 4. Where RAG goes wrong
+
+RAG looks simple in a demo and gets hard in production. Common failures:
+- **Bad parsing:** tables flattened into nonsense, headers lost, scanned PDFs with no text.
+- **Bad chunking:** the answer is split across two chunks, or a chunk lacks the context that makes it understandable ("it increases by 5%", but what does?).
+- **Retrieval misses:** semantic search misses exact terms (product codes, error messages, names); the question's wording doesn't match the documents'.
+- **Wrong passages ranked first:** similar-looking but irrelevant chunks crowd out the right one.
+- **Unfaithful answers:** the model ignores the context, blends in its own memory, or over-generalises.
+- **Stale or conflicting sources:** old versions of a policy retrieved alongside the new one.
+- **Permission leaks:** retrieving documents the user isn't allowed to see.
+
+Each has a fix, and each is covered in this track. The overarching rule: **measure retrieval and generation separately**, so you know which to fix. See [debugging RAG](/learn/rag/debugging-rag/).
+
+## 5. What interviewers expect
+
+| Level | Expectations |
+|---|---|
+| Junior / mid | The basic pipeline: chunk, embed, store in a vector database, retrieve top-k, prompt with context |
+| Senior | Chunking trade-offs, hybrid search, reranking, metadata filters and access control, citations, evaluation of retrieval and generation separately |
+| Staff | Ingestion at scale with incremental updates, multi-tenant permissions, query routing and agentic retrieval, latency and cost budgets, an evaluation and debugging methodology, failure-mode thinking |
+
+Common interview prompts: "Design a chatbot over our internal docs", "Why does our RAG system give wrong answers?", "How would you evaluate it?", "Chunking: how big?", and "When would you not use RAG?".
+
+## 6. How this track is organised
+
+1. **Getting started:** this page and [RAG architecture](/learn/rag/rag-architecture/).
+2. **Ingestion & indexing:** [document processing](/learn/rag/document-processing/), [chunking](/learn/rag/chunking/), [embedding models](/learn/rag/embedding-models/), [vector search](/learn/rag/vector-search/).
+3. **Retrieval quality:** [hybrid search](/learn/rag/hybrid-search/), [reranking](/learn/rag/reranking/), [query transformation](/learn/rag/query-transformation/), [access control](/learn/rag/access-control/).
+4. **Generation:** [grounded generation](/learn/rag/grounded-generation/), [advanced RAG](/learn/rag/advanced-rag/).
+5. **Evaluation & production:** [evaluation](/learn/rag/rag-evaluation/), [debugging](/learn/rag/debugging-rag/), [production](/learn/rag/rag-in-production/).
+
+Background from other tracks that helps: [embeddings](/learn/genai/embeddings/), [hallucinations](/learn/genai/hallucinations/), [vector databases](/learn/hld/vector-databases/) and [Elasticsearch](/learn/hld/elasticsearch/).
+
+<Callout type="interview">
+A one-sentence definition to open with: **"RAG retrieves relevant passages from an external index at query time and conditions the model's answer on them, so it can answer from current, private data with citations, while the hard engineering is in making retrieval reliable."**
+</Callout>
+
+<Quiz questions={[
+  { q: "Which problem is RAG best suited to solve?", options: ["Making the model write in a specific tone", "Answering from private or frequently changing knowledge, with citations", "Reducing model size", "Speeding up decoding"], answer: 1, explanation: "RAG supplies knowledge at query time; tone is a fine-tuning or prompting concern." },
+  { q: "What usually sets the quality ceiling of a RAG system?", options: ["The temperature", "Retrieval: if the right passage isn't retrieved, the model can't use it", "The font size", "The number of GPUs"], answer: 1, explanation: "Generation can only be as good as the context it gets." },
+  { q: "Why is RAG better than fine-tuning for per-user access control?", options: ["Fine-tuning is illegal", "Retrieval can filter documents by the user's permissions, while a fine-tuned model can't 'unknow' data for specific users", "RAG uses less memory", "They're the same"], answer: 1, explanation: "Permissions are enforced at retrieval time." }
+]} />
+
+## Related
+
+- [RAG architecture](/learn/rag/rag-architecture/) · [Hallucinations](/learn/genai/hallucinations/) · [Fine-tuning](/learn/genai/fine-tuning/) · [Long context](/learn/genai/long-context/) · [Vector databases](/learn/hld/vector-databases/)

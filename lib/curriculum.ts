@@ -183,6 +183,58 @@ export const curriculum: Partial<Record<TrackSlug, CurriculumSection[]>> = {
       ],
     },
   ],
+  rag: [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "What RAG is, when to use it, and how the pieces fit together.",
+      items: [
+        { slug: "introduction", title: "Introduction: why RAG" },
+        { slug: "rag-architecture", title: "RAG architecture end to end" },
+      ],
+    },
+    {
+      id: "ingestion",
+      title: "Ingestion & indexing",
+      description: "Turning messy documents into a searchable index.",
+      items: [
+        { slug: "document-processing", title: "Document parsing & preparation" },
+        { slug: "chunking", title: "Chunking strategies" },
+        { slug: "embedding-models", title: "Embedding models" },
+        { slug: "vector-search", title: "Vector search & ANN indexes" },
+      ],
+    },
+    {
+      id: "retrieval",
+      title: "Retrieval quality",
+      description: "Finding the right passages, every time.",
+      items: [
+        { slug: "hybrid-search", title: "Hybrid search (BM25 + dense)" },
+        { slug: "reranking", title: "Reranking" },
+        { slug: "query-transformation", title: "Query transformation & routing" },
+        { slug: "access-control", title: "Metadata filtering & access control" },
+      ],
+    },
+    {
+      id: "generation",
+      title: "Generation",
+      description: "Turning retrieved context into grounded, cited answers.",
+      items: [
+        { slug: "grounded-generation", title: "Context building & grounded answers" },
+        { slug: "advanced-rag", title: "Advanced RAG: agentic, graph & multimodal" },
+      ],
+    },
+    {
+      id: "production",
+      title: "Evaluation & production",
+      description: "Measuring, debugging and running RAG at scale.",
+      items: [
+        { slug: "rag-evaluation", title: "Evaluating RAG" },
+        { slug: "debugging-rag", title: "Debugging RAG failures" },
+        { slug: "rag-in-production", title: "RAG in production" },
+      ],
+    },
+  ],
 };
 
 export const getCurriculum = (track: string) => curriculum[track as TrackSlug];

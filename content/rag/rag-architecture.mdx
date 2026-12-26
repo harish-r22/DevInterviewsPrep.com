@@ -1,0 +1,170 @@
+---
+title: RAG Architecture End to End
+description: The full architecture of a production RAG system, covering the indexing pipeline (connectors, parsing, chunking, enrichment, embedding, indexing), the query pipeline (understanding, retrieval, fusion, reranking, context assembly, generation, post-processing), the data model for chunks, a reference design with components and stores, latency and cost budgets, and the decisions that matter most.
+track: rag
+type: concept
+difficulty: medium
+tags: [rag, architecture, pipeline, indexing, retrieval, system-design]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- A RAG system is **two pipelines**: an **indexing pipeline** (offline or streaming) that turns documents into searchable chunks, and a **query pipeline** (online, latency-sensitive) that retrieves and generates.
+- Indexing: **connect → parse → clean → chunk → enrich with metadata → embed → index** (vector **and** keyword), with incremental updates and deletions.
+- Query: **understand the query → retrieve** (hybrid, with filters) **→ fuse → rerank → assemble context → generate with citations → validate**.
+- Each chunk carries **text, embedding, source, position, metadata and permissions**, so it can be filtered, cited and traced back.
+- A typical latency budget is **~100–300 ms for retrieval and reranking**, with the LLM dominating the rest. Most quality gains come from **parsing, chunking, hybrid search and reranking**, not prompt tweaks.
+</TLDR>
+
+## 1. Two pipelines
+
+```mermaid
+flowchart TB
+  subgraph IDX[Indexing pipeline]
+    SRC[Sources<br/>wikis, PDFs, tickets, DBs] --> CON[Connectors<br/>full + incremental sync]
+    CON --> PAR[Parse<br/>text, tables, layout, OCR]
+    PAR --> CLN[Clean + normalise]
+    CLN --> CHK[Chunk]
+    CHK --> ENR[Enrich<br/>metadata, titles, summaries]
+    ENR --> EMB[Embed]
+    EMB --> VS[(Vector index)]
+    ENR --> KW[(Keyword index<br/>BM25)]
+    ENR --> DS[(Chunk + document store)]
+  end
+  subgraph QRY[Query pipeline]
+    UQ[User query + identity] --> QU[Query understanding<br/>rewrite, route, filters]
+    QU --> RET[Hybrid retrieval]
+    VS --> RET
+    KW --> RET
+    RET --> FUS[Fusion]
+    FUS --> RR[Rerank]
+    RR --> CA[Context assembly]
+    DS --> CA
+    CA --> GEN[LLM generation<br/>grounded, cited]
+    GEN --> POST[Post-process<br/>citation checks, safety]
+    POST --> ANS[Answer]
+  end
+```
+
+They have different requirements:
+- **Indexing** is throughput-oriented, can take minutes, and must be **reliable and incremental**: new, changed and deleted documents must flow through.
+- **Querying** is latency-sensitive (users wait), and must enforce **permissions** on every request.
+
+## 2. The indexing pipeline
+
+| Stage | What it does | Key decisions | Deep dive |
+|---|---|---|---|
+| **Connectors** | Pull from sources (Confluence, Google Drive, SharePoint, ticketing systems, databases, websites) | Full vs. incremental sync; change detection; permission sync | [Production](/learn/rag/rag-in-production/) |
+| **Parsing** | Extract text and structure from PDFs, HTML, Office files, scans | Layout-aware parsing, table handling, OCR | [Document processing](/learn/rag/document-processing/) |
+| **Cleaning** | Remove boilerplate, normalise whitespace and encoding, deduplicate | What counts as noise | [Document processing](/learn/rag/document-processing/) |
+| **Chunking** | Split into retrievable units | Size, overlap, structure-aware splits | [Chunking](/learn/rag/chunking/) |
+| **Enrichment** | Add titles, headings path, dates, authors, document type, ACLs; sometimes summaries or generated questions | Which metadata enables filtering and better retrieval | [Access control](/learn/rag/access-control/) |
+| **Embedding** | Turn each chunk into a vector | Model choice, dimensions, batching, cost | [Embedding models](/learn/rag/embedding-models/) |
+| **Indexing** | Store in a vector index **and** a keyword index | ANN algorithm, filtering support, hybrid | [Vector search](/learn/rag/vector-search/), [Hybrid search](/learn/rag/hybrid-search/) |
+
+## 3. The query pipeline
+
+1. **Query understanding.** Clean the query, rewrite conversational follow-ups into standalone questions ("what about for contractors?" becomes "What is the parental leave policy for contractors?"), extract **filters** (dates, products, document types), and **route** to the right index or tool. See [query transformation](/learn/rag/query-transformation/).
+2. **Retrieval.** Run **dense** (vector) and **sparse** (BM25 keyword) searches in parallel, each with the user's **permission filter** and any metadata filters, retrieving maybe 50–100 candidates each.
+3. **Fusion.** Merge the result lists, usually with **reciprocal rank fusion**. See [hybrid search](/learn/rag/hybrid-search/).
+4. **Reranking.** Score the top ~50 candidates with a **cross-encoder** reranker, keeping the best 5–10. This is often the single biggest precision gain. See [reranking](/learn/rag/reranking/).
+5. **Context assembly.** Expand chunks with neighbouring text or their parent section where useful, deduplicate, order sensibly, attach source IDs, and fit the token budget.
+6. **Generation.** Prompt the model to answer **only** from the provided sources, cite them, and say when the answer isn't there. See [grounded generation](/learn/rag/grounded-generation/).
+7. **Post-processing.** Verify that citations point to retrieved chunks, optionally check faithfulness, apply safety filters, and format links back to source documents.
+
+## 4. The chunk data model
+
+Every chunk should carry enough to **filter, cite, trace and update** it:
+
+```json
+{
+  "chunk_id": "doc_8812#c14",
+  "document_id": "doc_8812",
+  "text": "Employees are eligible for 16 weeks of paid parental leave...",
+  "embedding": [0.012, -0.08, "..."],
+  "title": "Parental Leave Policy",
+  "section_path": ["Benefits", "Leave", "Parental leave"],
+  "position": { "page": 3, "chunk_index": 14 },
+  "source_url": "https://wiki.example.com/hr/parental-leave",
+  "doc_type": "policy",
+  "updated_at": "2026-09-01",
+  "language": "en",
+  "acl": { "groups": ["all-employees"], "tenant_id": "acme" },
+  "content_hash": "9f2c..."
+}
+```
+
+- **`section_path` and `title`** give the chunk context, and can be prepended to the text before embedding (see [chunking](/learn/rag/chunking/)).
+- **`acl` and `tenant_id`** enable permission filtering at retrieval time.
+- **`updated_at` and `doc_type`** support filters and recency ranking.
+- **`content_hash`** lets incremental indexing skip unchanged chunks.
+- Keep a **document store** with the full text, so you can expand context around a chunk or show the source.
+
+## 5. A reference deployment
+
+| Component | Typical choices |
+|---|---|
+| Connectors and orchestration | Workers on a queue; scheduled syncs plus webhooks for changes |
+| Parsing | Layout-aware parsers for PDFs, HTML-to-text tools, OCR for scans, vision models for complex pages |
+| Embeddings | A hosted embedding API or a self-hosted open model on GPUs, batched |
+| Vector index | A dedicated vector database, or vector support in Postgres (pgvector), Elasticsearch/OpenSearch, or a managed search service |
+| Keyword index | BM25 in Elasticsearch/OpenSearch, or the hybrid features of the vector store |
+| Reranker | A hosted rerank API or a self-hosted cross-encoder |
+| LLM | Hosted or self-hosted, with streaming |
+| Caches | Query embedding cache, retrieval result cache, response cache for repeated questions |
+| Observability | Traces of every stage: query, retrieved IDs and scores, final context, answer, feedback |
+
+**One store or two?** Many teams start with one system that does both vector and keyword search (Elasticsearch/OpenSearch, Postgres with pgvector plus full-text search, or a vector database with hybrid support). Separate specialised stores make sense at large scale or with special requirements.
+
+## 6. Latency and cost budgets
+
+A typical interactive budget:
+
+| Stage | Typical latency |
+|---|---|
+| Query rewrite (small LLM) | 100–400 ms (optional; skip for simple queries) |
+| Query embedding | 10–50 ms |
+| Vector + keyword search (parallel) | 10–100 ms |
+| Reranking ~50 candidates | 50–200 ms |
+| Context assembly | under 10 ms |
+| LLM time to first token | 300–1,500 ms |
+| LLM generation | Seconds, streamed |
+
+The **LLM dominates**, so retrieval improvements that cost 100 ms are usually worth it. Cost is similar: the generation call (input tokens from the context, plus output) usually dwarfs embedding and search costs. Fewer, better chunks save money **and** improve answers.
+
+## 7. The decisions that matter most
+
+In rough order of impact on quality:
+1. **Parsing quality**, especially tables, headings and scanned documents.
+2. **Chunking with context**: structure-aware chunks, with titles and section paths included.
+3. **Hybrid retrieval**: dense plus keyword.
+4. **Reranking.**
+5. **Metadata and filters**: recency, document type, permissions.
+6. **Prompting for grounded answers** with citations and abstention.
+7. **Evaluation** to tell whether any of the above actually helped.
+
+Model choice matters too, but teams often over-focus on the LLM and embedding model while underinvesting in parsing, chunking and evaluation.
+
+<Callout type="interview">
+In a design interview, draw **both pipelines**, then go deep on two or three stages the interviewer cares about: typically chunking, hybrid retrieval with reranking, permissions, and evaluation. Always say how you'd keep the index **fresh** and how you'd **measure** quality.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Designing only the query path, with no plan for incremental updates and deletions.
+- Chunks without metadata, so no filtering, citations or permission checks.
+- Vector-only search.
+- Stuffing 30 chunks into the prompt instead of reranking down to the best few.
+- No tracing of which chunks were retrieved, so failures can't be debugged.
+</Callout>
+
+<Quiz questions={[
+  { q: "What are the two pipelines in a RAG system?", options: ["Training and serving", "Indexing (documents to searchable chunks) and querying (retrieve and generate)", "Frontend and backend", "Upload and download"], answer: 1, explanation: "Indexing prepares data; querying uses it under latency constraints." },
+  { q: "Why does each chunk store ACL or tenant metadata?", options: ["To make embeddings better", "So retrieval can filter out documents the user isn't allowed to see", "To reduce storage", "For reranking only"], answer: 1, explanation: "Permissions must be enforced at retrieval time." },
+  { q: "Where does most of the latency in a RAG request usually go?", options: ["Vector search", "LLM generation", "Embedding the query", "Fusion"], answer: 1, explanation: "Retrieval is typically tens to hundreds of milliseconds; generation takes seconds." },
+  { q: "Why store a content hash for each chunk?", options: ["For security", "So incremental indexing can skip unchanged chunks and only re-embed what changed", "To sort results", "For citations"], answer: 1, explanation: "Hashing makes re-syncs cheap." }
+]} />
+
+## Related
+
+- [Introduction](/learn/rag/introduction/) · [Document processing](/learn/rag/document-processing/) · [Chunking](/learn/rag/chunking/) · [Hybrid search](/learn/rag/hybrid-search/) · [Reranking](/learn/rag/reranking/) · [RAG in production](/learn/rag/rag-in-production/)
