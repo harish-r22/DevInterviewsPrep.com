@@ -40,10 +40,14 @@ npx serve out
 ## Deploy
 
 **GitHub Pages (included):** push to `main`, then in the repo go to *Settings → Pages → Source: GitHub Actions*.
-- With the custom domain **DevInterviewsPrep.com**, add it under *Settings → Pages → Custom domain*
-  and leave `BASE_PATH` unset.
-- Without a custom domain (served at `username.github.io/<repo>`), add a repository variable
-  `BASE_PATH` = `/<repo>` under *Settings → Secrets and variables → Actions → Variables*.
+
+The site currently lives at **https://harish-r22.github.io/DevInterviewsPrep.com/**, which needs the repository
+variable `BASE_PATH` = `/DevInterviewsPrep.com` (*Settings → Secrets and variables → Actions → Variables*).
+
+To move to a custom domain later:
+1. Point the domain's DNS at GitHub Pages (A records for `@` → `185.199.108.153`, `.109.153`, `.110.153`, `.111.153`; CNAME `www` → `harish-r22.github.io`).
+2. Add the domain under *Settings → Pages → Custom domain*.
+3. Delete the `BASE_PATH` variable, and change `url` in `lib/site.ts` to the new domain.
 
 **Vercel / Cloudflare Pages:** import the repo, build command `npm run build`, output directory `out`.
 

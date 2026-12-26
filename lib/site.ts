@@ -1,7 +1,7 @@
 export const site = {
   name: "DevInterviewsPrep",
   domain: "DevInterviewsPrep.com",
-  url: "https://devinterviewsprep.com",
+  url: "https://harish-r22.github.io/DevInterviewsPrep.com",
   tagline: "Free, open-source interview prep for system design and modern AI engineering.",
   description:
     "Learn high-level system design, GenAI, RAG, agentic AI, MCP and machine learning for interviews. Free, open source and community-written.",
