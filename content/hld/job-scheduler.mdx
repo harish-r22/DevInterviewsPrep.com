@@ -1,0 +1,245 @@
+---
+title: Design a Distributed Job Scheduler
+description: Design a distributed job scheduler that runs one-off and recurring (cron) jobs on time, covering how to find due jobs efficiently, a two-tier database plus delay-queue design, leases and at-least-once execution, fencing zombie workers, partitioned schedulers, top-of-the-hour spikes, retries and execution history.
+track: hld
+type: problem
+difficulty: hard
+tags: [scheduling, queues, leases, idempotency, partitioning, workers, reliability]
+order: 121
+prompt: |
+  Design a distributed job scheduler that other teams use to run background work. Users can schedule a one-off job to run at a specific time, or a recurring job with a cron expression (for example "every day at 09:00 in Europe/London"). Jobs should start within a few seconds of their scheduled time, failed jobs should be retried, and users can see the status and history of each run. The system should handle about 100 million job executions a day, with large spikes at the top of every hour.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Separate **job definitions** (what to run, its schedule) from **executions** (one row per run, with a `scheduled_at` time and a status). For recurring jobs, **materialise only the next execution**, and create the following one when it's dispatched.
+- Use a **two-tier design**. The database holds all future executions, indexed by time. A **scanner** periodically moves executions due in the next few minutes into a fast **delay queue** (a Redis sorted set scored by timestamp, or a broker with delayed delivery). A **dispatcher** pops due items to a work queue every ~100 ms.
+- Execution is **at-least-once**. Workers take a **lease** with a **visibility timeout** and heartbeat it. If the lease expires, the job is redelivered, so job handlers must be **idempotent**. A **fencing token** stops a slow "zombie" worker from overwriting a newer attempt.
+- **Partition** the scheduler by hash of job ID, with one owner per partition (via leader election or leases), so no execution is dispatched twice by two schedulers.
+- **Top-of-the-hour spikes** are the main scaling issue. Absorb them with queues, pre-scaled workers, priorities, and optional **jitter** for jobs that don't need exact times.
+</TLDR>
+
+Every large company eventually builds this: cron, but distributed, reliable and observable. The interesting questions are **how you find the jobs that are due without scanning everything**, **what "exactly once" really means**, and **what happens when a worker or scheduler dies mid-job**.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Schedule a one-off job** to run at a specific time (or immediately).
+2. **Schedule a recurring job** with a cron expression and a **time zone**.
+3. **Run jobs** within a few seconds of their scheduled time, on a pool of workers.
+4. **Retry** failed jobs according to a policy (max attempts, backoff), and send exhausted ones to a dead-letter state.
+5. **Query status and history**: the state of each execution, its attempts, start and end times, and errors.
+6. **Cancel or pause** a job.
+
+**Out of scope**
+- DAG dependencies between jobs (that's a [workflow engine](/learn/hld/workflow-engines/)), the job code itself, and multi-tenant billing.
+
+## 2. Non-functional requirements
+
+- **Reliability:** a scheduled job **must run**. Losing a job is the worst failure, so prefer running one twice (made safe by idempotency) over not running it.
+- **Timeliness:** start within **~2–5 seconds** of `scheduled_at`, even at spikes.
+- **Scale:** ~100M executions a day, with **10× spikes** at the top of the hour.
+- **Availability:** scheduling and dispatch keep working through individual node failures.
+- **Observability:** every attempt is recorded, for debugging and audit.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Executions | 100M/day ÷ 86,400 s | **~1,200/s** average |
+| Top-of-the-hour spike | Many jobs use `0 * * * *`; a large share lands in the first second of each hour | **~20–50k due at once**, i.e. bursts of 10k+/s |
+| Midnight UTC spike | Daily jobs cluster at 00:00 | Even larger, tens of thousands in one second |
+| Execution records | 100M × ~500 bytes (status, timestamps, attempt info) | **~50 GB/day** of history |
+| Job definitions | ~10M active jobs × ~1 KB | ~10 GB, fits one replicated database |
+
+**Takeaways:**
+- The definitions are small. The **execution history** is large and write-heavy, so it may need a separate, time-partitioned store.
+- Average load is easy. **Spikes** drive the design: the dispatch path must be able to release tens of thousands of jobs in a second.
+
+## 4. Core entities and API
+
+- `Job` (job_id, owner, name, payload, handler / queue, schedule: one-off time or cron + time zone, retry_policy, timeout_s, status: active | paused)
+- `Execution` (execution_id, job_id, scheduled_at, status: scheduled | queued | running | succeeded | failed | dead, attempt, lease_owner, lease_expires_at, fencing_token, started_at, finished_at, error)
+
+```http
+POST   /v1/jobs     { name, payload, handler, runAt? , cron? , timezone? , retry, timeoutS }  → { jobId }
+GET    /v1/jobs/{id}                                                                     → definition + next run
+PATCH  /v1/jobs/{id}   { status: "paused" }
+DELETE /v1/jobs/{id}
+GET    /v1/jobs/{id}/executions?cursor=…                                                 → history
+```
+
+Worker protocol (internal):
+
+```text
+lease(queue, max=10)                     → executions + fencing tokens, lease for timeoutS
+heartbeat(executionId, token)            → extends the lease
+complete(executionId, token, result)     → succeeded | failed (rejected if token is stale)
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[Client teams] --> API[Scheduler API]
+  API --> DB[(Jobs + upcoming executions<br/>PostgreSQL, partitioned by job_id)]
+  SC[Scanner<br/>per partition] -- due in next 5 min --> DQ[(Delay queue<br/>Redis sorted sets, by time)]
+  DB --> SC
+  DQ --> DP[Dispatcher<br/>every 100 ms]
+  DP --> WQ[[Work queues<br/>per handler, priority]]
+  WQ --> W[Worker fleet<br/>lease, heartbeat, run]
+  W -- complete / fail --> API
+  API --> HIST[(Execution history<br/>time-partitioned store)]
+  DP -- recurring job dispatched --> DB
+```
+
+**Scheduling a job.** The API stores the `Job` and creates its **first execution** with `scheduled_at` set. For a cron job, that's the next occurrence after now, computed in the job's time zone.
+
+**Moving work forward in time.**
+1. Each **scanner** owns some partitions of the execution table. Every minute or so it selects executions due in the **next ~5 minutes** and adds them to the **delay queue**, scored by `scheduled_at`. It marks them `queued` in the database.
+2. The **dispatcher** checks the delay queue every ~100 ms for items with score ≤ now, and pushes them to the right **work queue**.
+3. For a **recurring** job, dispatching an execution also creates the **next** execution in the database.
+
+**Running.** Workers **lease** executions from work queues, heartbeat while running, and report completion. On failure, the API schedules a retry as a new attempt with a backoff delay. After the maximum number of attempts, the execution is marked `dead` and the owner is alerted.
+
+## 6. Deep dives
+
+### Deep dive 1: Finding due jobs efficiently
+
+The scheduler has to answer, over and over: **which executions are due right now?**
+
+**Bad: scan all jobs every second.** For each of 10M job definitions, evaluate "is it due?". That's 10M cron evaluations a second, and it gets slower as the number of jobs grows.
+
+**Good: an index on `scheduled_at`, polled frequently.** Materialise executions with a `scheduled_at` column and index it. Workers poll:
+
+```sql
+SELECT execution_id, job_id FROM executions
+ WHERE status = 'scheduled' AND scheduled_at <= now()
+ ORDER BY scheduled_at
+ LIMIT 100
+ FOR UPDATE SKIP LOCKED;
+```
+
+`SKIP LOCKED` lets many pollers take different rows without blocking each other. This works well up to perhaps a few thousand jobs a second. Beyond that:
+- Polling every 100 ms from many workers hammers the primary database.
+- At the top of the hour, 50k rows become due at the same instant, and every poller contends on the same index range.
+
+**Great: a two-tier design, database plus in-memory delay queue.**
+- The **database** is the durable store of all future executions, possibly months ahead. Nothing reads it at high frequency.
+- A **scanner** runs every minute per partition, reading the next window: `WHERE scheduled_at < now() + interval '5 minutes' AND status = 'scheduled'`. That's one efficient indexed range query per partition per minute.
+- It loads those executions into a **delay queue**: a Redis sorted set per partition, `ZADD due:{p} <scheduled_at_ms> <execution_id>`.
+- The **dispatcher** runs every ~100 ms: `ZRANGEBYSCORE due:{p} -inf <now_ms> LIMIT 0 1000`, then atomically removes the returned items (a Lua script, or `ZPOPMIN` checked against the score) and pushes them to the work queues.
+- Precision comes from the dispatcher (100 ms). Durability comes from the database. The scanner's look-ahead window means a brief Redis outage doesn't make anything late, because the scanner can refill it.
+
+**Jobs created for the near future.** A job scheduled for "30 seconds from now" would miss the scanner's last pass. So the API writes it to the database **and** directly to the delay queue whenever `scheduled_at` falls inside the current look-ahead window.
+
+**Managed alternatives.** A broker with delayed delivery, such as SQS delay queues (up to 15 minutes) or RabbitMQ delayed messages, can play the role of the delay queue. It's the same two-tier idea.
+
+<Callout type="interview">
+The pattern to name: **durable storage for the far future, a fast in-memory structure for the near future, and a scanner that moves work from one to the other.** Timer wheels, DynamoDB TTL-driven schedulers and Kafka-based delay topics are all variations of it.
+</Callout>
+
+### Deep dive 2: Recurring jobs and time
+
+**Don't pre-create every future run.** A job that runs every minute would need 525,600 rows a year, most of them deleted when the job is edited or cancelled. Materialise **one execution at a time**: when execution N is dispatched, compute and insert execution N+1.
+
+Make that step idempotent. The next execution's ID is derived from `(job_id, scheduled_at)` with a unique constraint, so a retried dispatch can't create two copies of the next run.
+
+**Time zones and daylight saving.** "Every day at 09:00 Europe/London" is 09:00 **local** time: 08:00 UTC in summer and 09:00 UTC in winter. Store the cron expression **and** the IANA time zone, and compute each occurrence in local time before converting to UTC. Decide the DST edge cases explicitly:
+- A time that **doesn't exist** (02:30 on the spring-forward night): run at the next valid time, or skip it.
+- A time that **happens twice** (01:30 on the fall-back night): run once, at the first occurrence.
+
+**Missed runs.** If the scheduler was down for an hour, should a job that runs every minute fire 60 times on recovery? Usually not. Offer a **misfire policy** per job: run once now and continue, or skip missed runs.
+
+**Edits and cancellation.** When a schedule changes, delete or cancel the pending execution and compute a new one. Cancelling must also remove it from the delay queue if it's already there; or the dispatcher checks job status before dispatching, which is simpler and robust.
+
+### Deep dive 3: At-least-once execution with leases
+
+**"Exactly once" isn't achievable** when a worker can crash after doing the work but before reporting success. The scheduler can't tell "crashed before running" from "crashed after running". So:
+- The scheduler guarantees **at-least-once**: a job never silently disappears.
+- **Job handlers must be idempotent**, so running twice has the same effect as once. Pass the `execution_id` as an idempotency key so downstream systems can dedupe.
+
+The result is effectively exactly-once **effects**.
+
+**Leases.**
+1. A worker leases an execution: `lease_owner = worker-17`, `lease_expires_at = now + 30s`, and the work queue hides the message for that time (a visibility timeout).
+2. While running, the worker **heartbeats** every ~10 s to extend the lease. Long jobs stay leased as long as the worker is alive.
+3. If the worker crashes, heartbeats stop, the lease expires, and the execution becomes **visible again** for another worker. That's the redelivery.
+
+**Zombie workers and fencing tokens.** A worker pauses for 40 seconds (a garbage-collection pause or network partition). Its lease expires and another worker takes over. Then the first worker wakes up and reports `succeeded` with stale results.
+
+The fix: each lease grant increments a **fencing token** on the execution row. Completion requests must present the current token:
+
+```sql
+UPDATE executions SET status = 'succeeded', finished_at = now()
+ WHERE execution_id = :id AND fencing_token = :token;   -- 0 rows → stale worker, ignored
+```
+
+Pass the token to downstream systems too, so they can reject writes from a stale attempt. See [dealing with contention](/learn/hld/dealing-with-contention/).
+
+### Deep dive 4: Scaling the scheduler itself
+
+With one scanner and one dispatcher, a single machine is both the bottleneck and a single point of failure. With several, two of them might dispatch the **same execution**.
+
+**Partition the work.**
+- Assign each execution to one of, say, **256 partitions** by `hash(job_id) mod 256`. Store the partition number on the row and index `(partition, status, scheduled_at)`.
+- Each partition has **exactly one owner** at a time: a scheduler instance holding a **lease** on it in etcd or ZooKeeper, or in a database table of partition leases. See [ZooKeeper](/learn/hld/zookeeper/).
+- Scheduler instances divide the partitions among themselves. If an instance dies, its leases expire and the others take over its partitions within seconds.
+- Partitions are fixed, so scaling the scheduler fleet just means spreading the same 256 partitions over more instances. No data moves.
+
+**Belt and braces.** Partition ownership can briefly overlap during a takeover. Make the hand-off from delay queue to work queue **idempotent**: dispatching marks the row with a conditional update (`WHERE status = 'queued'`), and only the instance whose update succeeds pushes to the work queue.
+
+**Database scale.** At 100M executions a day, the hot table only needs **upcoming** executions. Move completed executions to a **history store** (deep dive 6), keeping the operational table small and its indexes in memory.
+
+### Deep dive 5: Top-of-the-hour spikes
+
+Humans love round numbers. A huge share of cron jobs are `0 * * * *` or `0 0 * * *`, so 50k jobs can become due at **exactly** 00:00:00.
+
+- **The delay queue absorbs the spike.** The scanner loaded those 50k items minutes ago, so at 00:00 the dispatcher only moves IDs from one in-memory structure to another, at hundreds of thousands per second.
+- **Work queues buffer** what workers can't start immediately. Starting within a few seconds is the goal, and a queue that drains in five seconds meets it.
+- **Pre-scale workers** a few minutes before known spikes (the top of the hour, midnight). The schedule tells you exactly when demand will arrive, so you don't need to wait for reactive autoscaling.
+- **Priorities.** Separate queues by priority, so a time-critical job ("send the 9am market open alert") isn't stuck behind 40k "nightly cleanup" jobs.
+- **Jitter by opt-in.** Let job owners declare "anywhere in this 10-minute window is fine". The scheduler then spreads those jobs out, flattening the spike. Many internal jobs don't care about exact timing. They just inherited `0 * * * *` from a template.
+- **Per-tenant fairness.** Cap how many concurrent executions one team can have, so one tenant scheduling 30k jobs at midnight doesn't starve everyone else. See [rate limiter](/learn/hld/rate-limiter/).
+
+### Deep dive 6: Retries, timeouts and history
+
+**Retries.** A failed attempt reschedules the execution as a new attempt with **exponential backoff and jitter** (for example 30 s, 2 min, 8 min). The retry goes back through the database and delay queue like any scheduled run. After `max_attempts`, the execution is marked `dead`, which alerts the owner and supports a manual "re-run".
+
+**Timeouts.** Each job declares `timeout_s`. A worker kills the job when it's exceeded. If the worker itself is stuck, its lease expires and the scheduler treats the attempt as failed.
+
+**Distinguish failure types.** A worker crash or lease expiry (infrastructure) shouldn't consume the job's retry budget the same way an exception in the job's own code does.
+
+**History.** Every attempt's record goes to an **append-only, time-partitioned** store: Cassandra partitioned by `job_id` with time-ordered clustering, or PostgreSQL with daily partitions that are dropped after the retention period. "Show me this job's last 100 runs" is one partition read. See [time-series databases](/learn/hld/time-series-databases/).
+
+**Observability.** Track **schedule lag** (dispatch time minus `scheduled_at`) as the headline health metric, along with queue depth per priority, lease expiries and dead executions per tenant.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Jobs table with a next-run time, workers polling for due jobs, retries on failure, recognises the need for multiple workers. |
+| Senior | Executions separate from definitions, materialising one recurring run at a time, `SKIP LOCKED` or a delay queue for due jobs, leases with heartbeats and at-least-once semantics with idempotent handlers, partitioned schedulers with single ownership. |
+| Staff | Two-tier storage with scanner look-ahead, fencing tokens against zombie workers, time zones and DST and misfire policies, spike handling via pre-scaling, priorities and jitter, tenant fairness, schedule lag as the key SLO, history in a separate time-partitioned store. |
+
+## Common mistakes
+
+- Evaluating **every job's cron expression every second**.
+- Pre-creating **all future runs** of recurring jobs.
+- Promising **exactly-once** execution without explaining how a crash after the work is handled.
+- No lease expiry, so a crashed worker's job is stuck "running" forever.
+- No fencing, so a paused worker overwrites the result of a newer attempt.
+- Several schedulers dispatching the same partition with no ownership or idempotent hand-off.
+- Ignoring the top-of-the-hour spike and **time zones**.
+
+<Quiz questions={[
+  { q: "Why materialise only the next execution of a recurring job?", options: ["Databases can't store future rows", "Pre-creating every future run wastes space and must be rewritten whenever the schedule changes", "Cron can't compute more than one", "It makes jobs run faster"], answer: 1, explanation: "Creating run N+1 when run N is dispatched keeps the table small and edits simple." },
+  { q: "What does the two-tier design (database plus delay queue) achieve?", options: ["Exactly-once execution", "Durable storage for the far future and precise, cheap dispatch from memory for the next few minutes", "No need for workers", "No retries"], answer: 1, explanation: "The scanner moves near-future work into a fast structure; the database is read only once per window." },
+  { q: "A worker is paused for 40 s, its lease expires, and another worker re-runs the job. How do you stop the first worker's late result from overwriting the second's?", options: ["Ask workers to hurry", "Fencing tokens: completion must present the current token, so stale ones are rejected", "Disable leases", "Increase the timeout forever"], answer: 1, explanation: "A monotonically increasing token identifies the current attempt." },
+  { q: "What guarantee should the scheduler offer, and what must job owners provide?", options: ["Exactly once; nothing", "At-least-once delivery; idempotent handlers keyed by execution ID", "At-most-once; retries", "Best effort; manual checks"], answer: 1, explanation: "Together these give effectively-once effects." },
+  { q: "Which helps most with 50k jobs due at exactly midnight?", options: ["Polling the database every millisecond", "Pre-loading them into the delay queue, pre-scaling workers, priority queues and opt-in jitter", "Running them all on one worker", "Cancelling them"], answer: 1, explanation: "The spike is predictable, so prepare for it and spread what you can." }
+]} />
+
+## Related
+
+- [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Workflow engines](/learn/hld/workflow-engines/) · [ZooKeeper](/learn/hld/zookeeper/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Redis](/learn/hld/redis/) · [Rate limiter](/learn/hld/rate-limiter/)
