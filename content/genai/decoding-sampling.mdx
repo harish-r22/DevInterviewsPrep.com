@@ -1,0 +1,151 @@
+---
+title: Decoding & Sampling
+description: How LLMs choose each next token, covering greedy and beam search, temperature with worked numbers, top-k, top-p and min-p sampling, repetition, frequency and presence penalties, stop sequences and length limits, why temperature 0 isn't always deterministic, log-probabilities, constrained decoding, and how to set parameters for different tasks.
+track: genai
+type: concept
+difficulty: easy
+tags: [sampling, decoding, temperature, top-p, beam-search, logprobs]
+order: 100
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- At each step the model gives **logits**; decoding turns them into **one chosen token**. The strategy strongly affects quality, diversity and reliability.
+- **Greedy** picks the most likely token. It's deterministic but can be repetitive. **Beam search** keeps several candidate sequences, which helps translation-style tasks but makes open-ended text bland.
+- **Temperature** divides logits before softmax: below 1 sharpens the distribution, above 1 flattens it. **Top-k**, **top-p (nucleus)** and **min-p** cut off the unlikely tail before sampling.
+- Use **low temperature** for extraction, classification, code and factual answers, and **higher** for brainstorming and creative writing. Usually tune temperature *or* top-p, not both aggressively.
+- **Temperature 0 isn't always reproducible** in production, because batching and floating-point differences can change results. **Log-probabilities** give useful confidence signals, and **constrained decoding** guarantees valid formats like JSON.
+</TLDR>
+
+## 1. From logits to a token
+
+The model outputs a **logit** (an unnormalised score) for every token in the vocabulary. **Softmax** turns them into probabilities:
+
+```text
+P(token i) = exp(z_i) / Σ_j exp(z_j)
+```
+
+A **decoding strategy** decides which token to emit. The same model can be dull, creative, or incoherent depending on this choice.
+
+## 2. Deterministic strategies
+
+**Greedy decoding:** always take the highest-probability token.
+- Simple, deterministic, fast.
+- Prone to **repetition loops** in long outputs ("I think that I think that…"), and can miss better sequences where the best first token isn't the best overall start.
+
+**Beam search:** keep the **B** highest-probability partial sequences (beams) at each step, expanding each by its likely next tokens and keeping the top B overall. Return the sequence with the best (length-normalised) total log-probability.
+- Good when there's **one right answer** close to the most probable sequence: translation, speech recognition, short structured outputs.
+- Bad for open-ended text: maximising probability produces **generic, bland, repetitive** text. Human writing isn't the most probable sequence; it's often surprising.
+- Costs B× the compute.
+
+Chat models almost always use **sampling** instead.
+
+## 3. Temperature
+
+Divide logits by a temperature **T** before softmax:
+
+```text
+P(token i) = exp(z_i / T) / Σ_j exp(z_j / T)
+```
+
+Worked example with three tokens whose logits are 2.0, 1.0 and 0.1:
+
+| Temperature | P(token A) | P(token B) | P(token C) | Effect |
+|---|---|---|---|---|
+| **0.5** | 0.86 | 0.12 | 0.02 | Sharper: the top token dominates |
+| **1.0** | 0.66 | 0.24 | 0.10 | The model's raw distribution |
+| **2.0** | 0.50 | 0.30 | 0.19 | Flatter: more randomness |
+| **→ 0** | 1.00 | 0 | 0 | Equivalent to greedy |
+
+- **Low T** (0–0.3): focused, consistent, less creative. Good for facts, extraction, code.
+- **Medium T** (0.5–0.9): natural, varied conversation.
+- **High T** (above 1): more surprising, more mistakes; the long tail of odd tokens gets real probability.
+
+## 4. Truncation: top-k, top-p and min-p
+
+Even at T = 1, the vocabulary's long tail of unlikely tokens adds up to meaningful probability. Sampling one of them can derail a response. Truncation removes the tail **before** sampling, then renormalises.
+
+| Method | Rule | Strength | Weakness |
+|---|---|---|---|
+| **Top-k** | Keep the k most likely tokens (k = 40, say) | Simple | Fixed k is wrong in both directions: too many options when the model is confident, too few when many continuations are valid |
+| **Top-p (nucleus)** | Keep the smallest set of tokens whose probabilities sum to **p** (0.9, say) | **Adapts** to the model's confidence: one token when confident, many when uncertain | Can still include odd tokens when the distribution is very flat |
+| **Min-p** | Keep tokens with probability at least **p_min × the top token's probability** (p_min = 0.05, say) | Scales the cutoff with confidence; works well at higher temperatures | Newer, less universally supported |
+
+A typical pipeline in an inference engine: apply penalties, then temperature, then top-k / top-p / min-p filtering, then sample. Exact order varies between engines, which is one reason identical settings can behave differently across providers.
+
+<Callout type="tip">
+Common advice is to adjust **either** temperature **or** top-p, and leave the other near its default. Changing both at once makes behaviour hard to reason about.
+</Callout>
+
+## 5. Penalties and controls
+
+- **Repetition penalty:** scale down logits of tokens that already appeared. It reduces loops, but too strong a penalty makes the model avoid necessary repeats (variable names in code, a person's name).
+- **Frequency penalty:** subtract an amount proportional to **how many times** a token has appeared.
+- **Presence penalty:** subtract a fixed amount if a token has appeared **at all**, encouraging new topics.
+- **Logit bias:** add or subtract from specific tokens' logits. For example, ban a token, or force the choice among "yes" and "no" for a classifier.
+- **Stop sequences:** end generation when a given string appears, such as the end of a JSON object or a role marker.
+- **Max tokens:** a hard cap on output length. Also a cost and latency control. A response cut off by the cap is **truncated**, so check the finish reason.
+
+## 6. Why temperature 0 isn't always deterministic
+
+You'd expect T = 0 (greedy) to give identical outputs every time. In production it often doesn't, because:
+- **Batching:** your request is batched with others, and different batch sizes or layouts change the order of floating-point operations. Floating-point addition isn't associative, so tiny numerical differences appear.
+- **Near-ties:** when two tokens have almost equal logits, a tiny difference flips which one wins, and every later token then differs.
+- **Different hardware or kernels** across servers, and non-deterministic GPU operations.
+- **MoE routing** can also shift with batch composition.
+
+If you need reproducibility (tests, evaluations), use a fixed **seed** where supported, keep settings constant, and **evaluate over multiple samples** rather than assuming one run is representative. Batch-invariant inference kernels can provide true determinism at some cost.
+
+## 7. Log-probabilities: confidence signals
+
+Many APIs return the **log-probability** of each generated token, and sometimes of the top alternatives. Uses:
+- **Classification with confidence:** constrain the answer to a label token and read its probability. Route low-confidence cases to a human or a stronger model.
+- **Detecting uncertainty:** low-probability tokens in a factual answer (a name, a number) can flag possible [hallucinations](/learn/genai/hallucinations/). It's a weak signal, but useful.
+- **Scoring candidates:** compare the likelihood of several candidate answers under the model.
+- **Calibration caveat:** post-trained models are often **overconfident**: their probabilities don't match actual accuracy. Calibrate on your own data before trusting thresholds.
+
+## 8. Constrained decoding
+
+To **guarantee** output follows a format (valid JSON, a schema, a regular expression, a grammar), the decoder can **mask out** every token that would make the output invalid at each step. The model only ever chooses among tokens that keep the output valid. That's the basis of "structured output" features. See [structured outputs](/learn/genai/structured-outputs/).
+
+Trade-off: forcing a format the model wasn't expecting can lower content quality slightly, so keep schemas natural and give the model room to reason (for example, a "reasoning" field before the "answer" field).
+
+## 9. Sampling multiple outputs
+
+Sampling gives different answers each time, which can be an advantage:
+- **Self-consistency:** sample several reasoning paths and take the **majority** answer. It reliably improves accuracy on maths and logic questions.
+- **Best-of-n:** sample n responses and pick the best with a scorer (a reward model, unit tests, or a verifier).
+- These trade more compute for better quality: a form of **test-time compute**. See [reasoning models](/learn/genai/reasoning-models/).
+
+## 10. Settings by task
+
+| Task | Temperature | Other settings |
+|---|---|---|
+| Extraction, classification, structured output | 0–0.2 | Constrained decoding or JSON mode; low max tokens |
+| Code generation | 0–0.4 | Stop sequences; sample several and test them if possible |
+| Factual Q&A, RAG answers | 0–0.3 | Ask for citations; check finish reason |
+| General chat | 0.5–0.8 | Top-p ~0.9–0.95 |
+| Brainstorming, creative writing | 0.8–1.2 | Top-p or min-p to keep coherence; presence penalty for variety |
+| Reasoning with self-consistency | 0.6–1.0 | Several samples, majority vote |
+
+Reasoning models and some hosted APIs fix or restrict these parameters, because their training assumes particular settings.
+
+<Callout type="warning" title="Common mistakes">
+- Using high temperature for extraction or code, then blaming the model for inconsistency.
+- Using beam search for open-ended chat.
+- Assuming temperature 0 guarantees identical outputs.
+- Trusting raw token probabilities as calibrated confidence.
+- Ignoring truncation at max tokens.
+</Callout>
+
+<Quiz questions={[
+  { q: "What does lowering the temperature below 1 do?", options: ["Flattens the distribution", "Sharpens it, so high-probability tokens dominate", "Removes the top token", "Changes the vocabulary"], answer: 1, explanation: "Dividing logits by T < 1 increases the gaps between them." },
+  { q: "How does top-p differ from top-k?", options: ["It keeps a fixed number of tokens", "It keeps the smallest set of tokens whose probabilities sum to p, so the set size adapts to the model's confidence", "It always picks one token", "It's the same thing"], answer: 1, explanation: "Nucleus sampling adapts to how peaked the distribution is." },
+  { q: "Why does beam search tend to produce bland open-ended text?", options: ["It's random", "It maximises sequence probability, and the most probable text is generic and repetitive", "It uses high temperature", "It ignores the model"], answer: 1, explanation: "Natural human text is rarely the single most probable sequence." },
+  { q: "Why can two temperature-0 calls return different outputs in production?", options: ["Temperature 0 is random", "Batching and floating-point non-associativity change logits slightly, which can flip near-tied tokens", "The model retrains between calls", "Tokenizers are random"], answer: 1, explanation: "Small numerical differences cascade once one token differs." },
+  { q: "What does constrained decoding guarantee?", options: ["Correct facts", "Outputs that match a required format, by masking tokens that would make the output invalid", "Faster generation", "Lower cost"], answer: 1, explanation: "It controls syntax, not truth." }
+]} />
+
+## Related
+
+- [How LLMs work](/learn/genai/how-llms-work/) · [Structured outputs](/learn/genai/structured-outputs/) · [Inference optimization](/learn/genai/inference-optimization/) · [Reasoning models](/learn/genai/reasoning-models/) · [Hallucinations](/learn/genai/hallucinations/)

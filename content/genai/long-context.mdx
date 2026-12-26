@@ -1,0 +1,134 @@
+---
+title: Long Context
+description: How LLMs handle long inputs and what goes wrong, covering why long context is expensive (quadratic attention, KV-cache memory, prefill latency), how context windows are extended, "lost in the middle" and effective vs. advertised context, needle-in-a-haystack and harder evaluations, long context vs. RAG, context engineering and compression, and practical patterns for long documents and long conversations.
+track: genai
+type: concept
+difficulty: medium
+tags: [long-context, context-window, rag, kv-cache, lost-in-the-middle, context-engineering]
+order: 130
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The **context window** is how many tokens a model can attend to at once: system prompt, history, documents **and** the response. Modern models offer **128k to over 1M tokens**.
+- Long context is **expensive**: attention compute grows **quadratically**, **KV-cache memory** grows linearly (gigabytes per long sequence), and **prefill** makes time to first token slow. Providers often price long prompts higher.
+- Long windows come from training on long documents with **rescaled positions** (RoPE scaling), plus efficient attention kernels and parallelism.
+- **Advertised ≠ effective.** Models retrieve a single "needle" well, but quality drops on information in the **middle** of long inputs, on multi-step reasoning across many facts, and as **distractors** increase.
+- **Long context vs. RAG** is a trade-off: long context is simpler and sees everything; RAG is cheaper, scales beyond any window, and can be more accurate on huge corpora. Many systems combine them. Good **context engineering** (what to include, in what order, how compressed) often matters more than window size.
+</TLDR>
+
+## 1. What the context window holds
+
+Everything the model sees in one request counts against the window:
+
+```text
+[system prompt] [tool definitions] [few-shot examples] [retrieved documents]
+[conversation history] [current user message] [ the model's response … ]
+```
+
+The **response** also consumes context, so a request filling 127k of a 128k window leaves room for only 1k tokens of output. Applications must **budget** tokens for each part.
+
+## 2. Why long context is expensive
+
+| Cost | How it scales | Example |
+|---|---|---|
+| **Attention compute** | Quadratic in length (n²) | Going from 8k to 128k tokens is 16× longer but ~256× the attention work |
+| **KV-cache memory** | Linear in length, per sequence | ~128–330 KB per token for typical GQA models, so a 128k-token sequence needs **~16–40 GB** of cache by itself |
+| **Prefill latency** | Grows with prompt length | Hundreds of thousands of tokens can take **tens of seconds** before the first output token |
+| **Throughput** | Fewer long sequences fit per GPU | Long requests crowd out many short ones |
+
+That's why long prompts cost more per request, often with higher per-token rates beyond a threshold, and why **prefix caching** matters so much for repeated long contexts (the same document asked many questions). See [inference optimization](/learn/genai/inference-optimization/).
+
+## 3. How models get long windows
+
+1. **Pretrain at a moderate length** (4k–8k), since most documents are short and short sequences are cheaper.
+2. **Extend** in a later stage: rescale RoPE positions (position interpolation, NTK-aware scaling, YaRN) and continue training on **long documents**: books, code repositories, long transcripts, and synthetic long-range tasks. See [embeddings & positional encoding](/learn/genai/embeddings/).
+3. **Systems support:** FlashAttention-style kernels (memory linear in length), **context parallelism** (splitting a sequence across GPUs, passing keys and values in a ring), and KV-cache optimisations.
+4. Some architectures mix **sliding-window** or recurrent layers with occasional full-attention layers to cut cost further. See [attention](/learn/genai/attention/).
+
+## 4. Effective context: what goes wrong
+
+**Lost in the middle.** Studies found models use information at the **beginning** and **end** of long inputs much better than information in the **middle**: a U-shaped accuracy curve over position. Newer models have reduced this, but position effects remain, especially with many similar documents.
+
+**Needle in a haystack is too easy.** The popular test hides one distinctive fact ("the magic number is 4,817") in long filler text and asks for it. Most modern models score nearly perfectly. But real tasks are harder:
+- **Multiple needles:** find and combine several facts spread across the input.
+- **Reasoning over context:** aggregate, compare, or follow chains (A refers to B, which refers to C).
+- **Similar distractors:** many near-matching passages, where the model must pick the right one.
+- **Implicit relevance:** the needed information doesn't share words with the question.
+
+Benchmarks like RULER and long-document QA show **effective** context, the length at which quality stays high, is often well below the advertised window for harder tasks.
+
+**Distraction.** Adding irrelevant text can **lower** accuracy even when the answer is present. More context isn't free, even ignoring cost.
+
+<Callout type="interview">
+A strong answer distinguishes **capacity** from **use**: "The model accepts 1M tokens, but retrieval and reasoning quality degrade with length, position and distractors, so I'd test effective context on my own task rather than trusting the window size."
+</Callout>
+
+## 5. Long context vs. RAG
+
+| | Long context ("stuff it all in") | RAG (retrieve the relevant parts) |
+|---|---|---|
+| Simplicity | Very simple, no index | Needs chunking, embeddings, an index and retrieval tuning |
+| Recall | The model sees everything, so nothing is missed by retrieval | Retrieval can miss the right passage |
+| Cost and latency | High per request, unless prefix-cached | Low: a few thousand tokens per request |
+| Scale | Bounded by the window | Scales to millions of documents |
+| Accuracy | Degrades with length and distractors | High when retrieval is good; focused context |
+| Freshness, access control | Must resend data each time | Index updates and per-user filtering are natural |
+| Citations | Possible but less precise | Natural: each chunk has a source |
+
+**Rules of thumb:**
+- A **single long document** (a contract, a codebase file set, a book) asked several questions: long context, ideally with **prefix caching** so the document is processed once.
+- A **large or growing corpus** (a knowledge base, all company documents): RAG.
+- **Hybrid:** retrieve generously (say the top 50 chunks, or whole relevant documents) into a long context. Long windows make RAG more forgiving of imperfect retrieval.
+
+See the [RAG track](/learn/rag/).
+
+## 6. Context engineering
+
+What you put in the window, and how, often matters more than its size:
+- **Order:** put **instructions** at the start (and repeat critical ones near the end for very long prompts). Put the **question after the documents**, so the model reads the material knowing what it's looking for, or both before and after.
+- **Structure:** wrap documents in clear delimiters with IDs and titles (`<document id="3" title="…">`). It helps the model reference and cite them, and resist instructions hidden in documents.
+- **Relevance filtering:** drop irrelevant documents rather than relying on the model to ignore them.
+- **Compression:** summarise older material, remove boilerplate, deduplicate. **Prompt compression** methods drop low-information tokens, at some risk of losing detail.
+- **Stable prefixes:** keep the unchanging part (instructions, tool definitions, reference documents) identical and first, so **prefix caching** applies.
+- **Ask for quotes:** "First quote the relevant passages, then answer" makes the model locate the evidence explicitly, improving accuracy and verifiability.
+
+## 7. Long conversations and agents
+
+Chat histories and agent loops grow without bound: every tool result and message accumulates.
+- **Sliding window:** keep the last N turns. Simple, but loses early context, such as the user's original goal.
+- **Summarise and truncate:** periodically replace older turns with a running summary, keeping recent turns verbatim.
+- **Memory outside the window:** store facts, decisions and documents externally, and **retrieve** them when relevant (the RAG idea applied to the conversation itself).
+- **Trim tool outputs:** large tool results (a 10k-line log) should be summarised or stored and referenced, not pasted whole.
+- **Pin essentials:** keep the system prompt, task goal and key constraints always present.
+
+See the [Agentic AI track](/learn/agents/) for memory design in agents.
+
+## 8. Interview playbook
+
+- Define the window, and note that it includes the response.
+- Explain the costs: quadratic attention, KV memory per token (with a number), prefill latency.
+- How windows are extended: RoPE scaling plus long-document training.
+- Effective vs. advertised context: lost in the middle, needle tests vs. harder tasks, distractors.
+- The long-context vs. RAG trade-off, and hybrids.
+- Practical context engineering and conversation memory strategies.
+
+<Callout type="warning" title="Common mistakes">
+- Assuming a bigger window means the model uses all of it well.
+- Forgetting the response's token budget.
+- Pasting entire corpora when retrieval would be cheaper and more accurate.
+- Putting variable content first, defeating prefix caching.
+- Letting agent histories grow until they overflow or degrade quality.
+</Callout>
+
+<Quiz questions={[
+  { q: "Going from an 8k to a 128k-token prompt multiplies attention compute by roughly how much?", options: ["16×", "~256×", "2×", "It's unchanged"], answer: 1, explanation: "Attention is quadratic: (128/8)² = 256." },
+  { q: "What does 'lost in the middle' describe?", options: ["Tokens deleted from the middle", "Models use information at the start and end of long inputs better than information in the middle", "Middle layers are skipped", "The KV cache drops middle tokens"], answer: 1, explanation: "Accuracy often follows a U-shaped curve over position." },
+  { q: "Why is needle-in-a-haystack an incomplete test of long-context ability?", options: ["It's too hard", "Finding one distinctive fact is easy; real tasks need multi-fact reasoning amid similar distractors", "It uses the wrong tokenizer", "It only tests short contexts"], answer: 1, explanation: "Effective context for harder tasks is often much shorter than the window." },
+  { q: "You need to answer questions over 2 million internal documents. What's the better base approach?", options: ["Put them all in one prompt", "RAG, possibly retrieving generously into a long context", "Fine-tune on them weekly", "Increase temperature"], answer: 1, explanation: "No window holds a corpus that size, and retrieval is cheaper and more focused." },
+  { q: "A user asks many questions about the same long contract. What reduces cost and latency most?", options: ["Resend a different summary each time", "Keep the contract as an identical prefix so the provider's prefix cache reuses its processing", "Use a higher temperature", "Split each question into a new conversation with no document"], answer: 1, explanation: "Prefix caching avoids re-processing the same long document." }
+]} />
+
+## Related
+
+- [Attention](/learn/genai/attention/) · [Embeddings & positional encoding](/learn/genai/embeddings/) · [Inference optimization](/learn/genai/inference-optimization/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [RAG track](/learn/rag/) · [Agentic AI track](/learn/agents/)

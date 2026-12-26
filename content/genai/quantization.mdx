@@ -1,0 +1,142 @@
+---
+title: Quantization & Distillation
+description: How to make models smaller and cheaper, covering number formats (FP32, BF16, FP16, FP8, INT8, INT4), memory per format, quantization basics (scales, zero points, granularity), post-training methods (round-to-nearest, GPTQ, AWQ, SmoothQuant), the outlier problem, weight-only vs. weight-and-activation quantization, KV-cache quantization, quantization-aware training, file formats, distillation and pruning, and how to evaluate quality loss.
+track: genai
+type: concept
+difficulty: medium
+tags: [quantization, int4, fp8, gptq, awq, distillation, pruning]
+order: 120
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Quantization** stores weights (and sometimes activations and the KV cache) with **fewer bits**. Memory, bandwidth and cost fall, usually with small quality loss.
+- Memory per parameter: **FP32 4 B, BF16/FP16 2 B, FP8/INT8 1 B, INT4 0.5 B**. A 70B model goes from 140 GB (BF16) to **~35–40 GB at 4-bit**, from two GPUs to one.
+- Decode is memory-bound, so **weight-only** quantization (like INT4 weights with BF16 maths) **speeds up** generation, not just saves memory. **Weight-and-activation** quantization (FP8, INT8) also speeds up compute-bound prefill on supporting hardware.
+- Naive rounding fails at low bits because of **outliers**. Methods like **GPTQ** (error-compensating, using calibration data), **AWQ** (protect salient channels) and **SmoothQuant** (shift outliers from activations into weights) preserve quality. Use **small groups** (per 64–128 weights) with their own scales.
+- **Distillation** trains a small model to imitate a big one, and **pruning** removes weights or structures. Always **evaluate on your own tasks**: averages hide regressions in maths, code and long-context work.
+</TLDR>
+
+## 1. Number formats
+
+| Format | Bits | Bytes/param | Range and precision | Typical use |
+|---|---|---|---|---|
+| FP32 | 32 | 4 | Wide range, high precision | Optimizer states, master weights |
+| **BF16** | 16 | 2 | FP32's range, low precision (8 exponent bits) | **Training and default inference** |
+| FP16 | 16 | 2 | Narrower range, more precision | Inference; training needs loss scaling |
+| **FP8** (E4M3 / E5M2) | 8 | 1 | Small floats; hardware support on recent GPUs | Fast inference and increasingly training |
+| **INT8** | 8 | 1 | 256 evenly spaced levels plus a scale | Weights and activations |
+| **INT4 / NF4 / FP4** | 4 | 0.5 | 16 levels plus scales | **Weight-only** inference, QLoRA |
+| 2–3 bit | 2–3 | ~0.3 | Very coarse | Research and extreme compression; noticeable quality loss |
+
+**Memory for a 70B model:**
+
+```text
+BF16:  70B × 2   = 140 GB      INT8 / FP8:  70B × 1 = 70 GB
+INT4:  70B × 0.5 =  35 GB  (+ ~5–10% for scales and unquantized layers ≈ 38 GB)
+```
+
+## 2. How quantization works
+
+Map real values to a small set of levels with a **scale** (and sometimes a **zero point**):
+
+```text
+quantize:    q = round(x / scale) + zero_point        (clamped to the integer range)
+dequantize:  x ≈ (q − zero_point) × scale
+symmetric INT8: scale = max(|x|) / 127
+```
+
+**Granularity** decides how many values share one scale:
+- **Per-tensor:** one scale for a whole matrix. Cheap, but one large value ruins precision for everything.
+- **Per-channel:** one scale per output row or column. Much better.
+- **Per-group / block:** one scale per small group of weights (64 or 128). That's the standard for 4-bit, costing a little extra memory for the scales.
+
+**Rounding error** is the information lost. At 8 bits it's usually negligible for LLM weights. At 4 bits, careful methods are needed.
+
+## 3. The outlier problem
+
+LLM activations contain **outlier features**: a few hidden dimensions with values 10–100× larger than the rest, appearing consistently in certain channels. Weights have important outliers too.
+
+With one scale per tensor, those outliers force a large scale, so the many normal values are rounded to just a few levels, and accuracy collapses. This is why naive INT8 activation quantization broke large models, and it's the problem most modern methods are designed around.
+
+## 4. Post-training quantization (PTQ) methods
+
+PTQ quantizes a trained model with **no retraining**, sometimes using a small **calibration** dataset (a few hundred samples).
+
+| Method | Idea | Notes |
+|---|---|---|
+| **Round-to-nearest (RTN)** | Just round each group's weights | Fine at 8-bit; degrades at 4-bit |
+| **LLM.int8()** | Keep outlier feature dimensions in FP16, quantize the rest to INT8 | Accurate but slower due to mixed computation |
+| **GPTQ** | Quantize weights one column at a time, **adjusting the remaining weights** to compensate for the error introduced, using second-order information from calibration data | Strong 4-bit (even 3-bit) results; widely used |
+| **AWQ** | Find the small fraction of **salient weight channels** (those multiplied by large activations) and scale them up before quantization so they keep more precision | Fast, robust, good generalisation; popular for 4-bit serving |
+| **SmoothQuant** | Mathematically **migrate** activation outliers into the weights (divide activations by a per-channel factor, multiply weights by it), so both are easy to quantize to INT8 | Enables W8A8 (8-bit weights **and** activations) |
+| **Rotation methods** (QuaRot, SpinQuant, and others) | Multiply by orthogonal rotations that spread outliers across all dimensions | Enables 4-bit weights, activations and KV cache |
+
+## 5. Weight-only vs. weight-and-activation
+
+| | Weight-only (e.g. W4A16) | Weights + activations (W8A8, FP8) |
+|---|---|---|
+| What's quantized | Stored weights; dequantized to BF16 for the maths | Weights and activations; maths in INT8 or FP8 |
+| Helps | **Decode** (memory-bound): fewer bytes to read means faster tokens | **Prefill and large batches** (compute-bound) too, on hardware with fast low-precision units |
+| Quality risk | Low at 8-bit, small at 4-bit with good methods | Activations are harder (outliers); FP8 is usually safe |
+| Common use | Local and single-GPU serving, memory-limited deployments | High-throughput data-centre serving on recent GPUs |
+
+**KV-cache quantization** (FP8 or INT4 keys and values) shrinks the other big memory consumer, so more or longer sequences fit. It's especially valuable for long-context serving. See [inference optimization](/learn/genai/inference-optimization/).
+
+## 6. Quantization-aware training
+
+**QAT** simulates quantization during training (rounding in the forward pass, with gradients passed straight through the rounding), so the model learns weights that survive quantization. It recovers more quality than PTQ, especially at very low bits, but costs training compute. Some model releases now ship official low-bit versions trained with QAT.
+
+## 7. Formats and tools you'll hear about
+
+- **GGUF:** a file format used by local inference tools (llama.cpp and its ecosystem), with many quantization levels (named like Q4_K_M, Q8_0). It's the standard for running models on laptops and CPUs.
+- **GPTQ and AWQ checkpoints:** popular for GPU serving through mainstream inference engines.
+- **bitsandbytes:** INT8 and 4-bit (NF4) loading, widely used with QLoRA fine-tuning.
+- **FP8** in data-centre inference engines on recent GPUs.
+
+## 8. Distillation
+
+Instead of compressing the big model, **train a smaller one to imitate it** (see [fine-tuning](/learn/genai/fine-tuning/)):
+- **Sequence-level:** the student is fine-tuned on outputs generated by the teacher.
+- **Logit-level:** the student matches the teacher's probability distribution at each token (using a KL divergence loss), which transfers "dark knowledge" about which alternatives are plausible.
+- Many small open models are distilled, and smaller "mini" variants of frontier models are usually distillations.
+
+Distillation changes the **architecture size**, so gains compound with quantization: distil 70B → 8B, then quantize the 8B to 4-bit.
+
+## 9. Pruning
+
+Remove parts of the network:
+- **Unstructured pruning:** zero out individual weights (say 50%). Methods like SparseGPT and Wanda do this without retraining. But speed-ups need hardware support for sparse matrices (for example 2:4 structured sparsity on recent GPUs: 2 of every 4 weights are zero).
+- **Structured pruning:** remove whole heads, FFN channels or entire layers, then briefly retrain (often with distillation) to recover. Real speed-ups on any hardware, but more quality loss.
+- Pruning plus distillation has produced strong small models from larger ones at a fraction of the cost of training from scratch.
+
+## 10. Evaluating the quality cost
+
+- **Perplexity** on held-out text is a quick first check, but small perplexity changes can hide big drops in specific skills.
+- **Task evaluations** that match your use: maths and code are usually the most sensitive to quantization, followed by long-context retrieval and multilingual tasks. Simple chat degrades least.
+- **Compare against the BF16 model on your own eval set** before deploying. Generic leaderboards don't tell you how a 4-bit version handles **your** prompts.
+- Rough expectations: 8-bit (and FP8) is nearly lossless; good 4-bit loses a little (often 1–3% on demanding benchmarks); below 4 bits, losses grow quickly, especially for smaller models.
+
+<Callout type="interview">
+Tie it back to the bottleneck: **"Decode is memory-bandwidth-bound, so 4-bit weights mean reading 4× fewer bytes per token. That's why weight-only quantization speeds up generation even though the maths still happens in BF16."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Thinking quantization only saves memory, not time.
+- Using per-tensor scales at 4-bit.
+- Ignoring activation outliers when quantizing activations.
+- Judging a quantized model by perplexity alone.
+- Forgetting the KV cache when computing memory savings.
+</Callout>
+
+<Quiz questions={[
+  { q: "About how much memory do a 70B model's weights need at 4-bit?", options: ["~9 GB", "~35–40 GB", "~70 GB", "~140 GB"], answer: 1, explanation: "70B × 0.5 bytes = 35 GB, plus some overhead for scales." },
+  { q: "Why does weight-only INT4 quantization speed up decoding?", options: ["INT4 maths is always faster", "Decode is memory-bound, and 4-bit weights mean far fewer bytes read per token", "It reduces the number of layers", "It skips attention"], answer: 1, explanation: "Less data to move from memory per step means faster steps." },
+  { q: "What problem do activation outliers cause?", options: ["They speed up inference", "They force large quantization scales, so most normal values lose precision", "They increase vocabulary size", "They only affect tokenization"], answer: 1, explanation: "A few huge values dominate the scale for everything sharing it." },
+  { q: "What does GPTQ do differently from simple rounding?", options: ["It retrains the whole model", "It quantizes weights column by column and adjusts remaining weights to compensate for the error, using calibration data", "It removes layers", "It changes the tokenizer"], answer: 1, explanation: "Error compensation keeps 4-bit quality high." },
+  { q: "What's the most reliable way to check a quantized model before deploying it?", options: ["Trust leaderboards", "Compare it with the full-precision model on your own task evaluations, especially sensitive skills like maths and code", "Check file size", "Measure perplexity only"], answer: 1, explanation: "Averages hide task-specific regressions." }
+]} />
+
+## Related
+
+- [Inference optimization](/learn/genai/inference-optimization/) · [LoRA & QLoRA](/learn/genai/peft-lora/) · [Fine-tuning & distillation](/learn/genai/fine-tuning/) · [Attention & the KV cache](/learn/genai/attention/) · [Evaluating LLMs](/learn/genai/evaluation/)

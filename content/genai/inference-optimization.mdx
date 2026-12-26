@@ -1,0 +1,154 @@
+---
+title: Inference Optimization
+description: How to make LLM inference fast and cheap, covering prefill vs. decode and why decode is memory-bandwidth-bound, latency metrics (TTFT, TPOT, throughput), the KV cache and PagedAttention, static, dynamic and continuous batching, prefix caching, speculative decoding, tensor and pipeline parallelism for serving, disaggregated prefill and decode, and a worked capacity estimate.
+track: genai
+type: concept
+difficulty: hard
+tags: [inference, kv-cache, batching, speculative-decoding, vllm, latency, gpu]
+order: 110
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Inference has two phases. **Prefill** processes the prompt in parallel and is **compute-bound**. **Decode** generates one token per step, reading all the weights each step, so it's **memory-bandwidth-bound**.
+- Key metrics: **time to first token (TTFT)**, mostly prefill plus queueing; **time per output token (TPOT)**, decode speed; and **throughput** (tokens per second per GPU), which drives cost. Batching trades per-request latency for throughput.
+- **Batching** is the biggest lever: one decode step for 64 sequences costs little more than for one. **Continuous batching** adds and removes sequences every step. **KV-cache memory** limits batch size, so **PagedAttention** allocates it in small blocks to avoid waste.
+- **Prefix caching** reuses the KV cache of shared prompt prefixes (system prompts, chat history). **Speculative decoding** has a small draft model propose several tokens that the big model verifies in one pass, cutting latency with **identical output**.
+- Large models are split across GPUs with **tensor parallelism**, and sometimes pipeline parallelism. Big deployments **disaggregate** prefill and decode onto separate GPU pools.
+</TLDR>
+
+## 1. Two very different phases
+
+| | Prefill | Decode |
+|---|---|---|
+| Work | Process all prompt tokens at once | Generate one token per step |
+| Parallelism | High: thousands of tokens in one big matrix multiply | Low per sequence: one token |
+| Bottleneck | **Compute** (FLOPs) | **Memory bandwidth**: reading all weights and the KV cache every step |
+| Shows up as | Time to first token | Time per output token |
+
+**Why decode is memory-bound.** Generating one token for one sequence needs about 2 FLOPs per parameter, but also requires **reading every weight from GPU memory**. For a 70B model in BF16, that's 140 GB per step. A GPU with ~3 TB/s of memory bandwidth can read that about 20 times a second, so a single sequence gets **~20 tokens/s at best**, while the GPU's arithmetic units sit almost idle.
+
+The fix: **batch many sequences together**. Reading the weights once serves the whole batch, so throughput rises almost linearly with batch size until compute or memory limits are reached. This one fact drives most of inference optimisation.
+
+## 2. Metrics
+
+- **TTFT (time to first token):** queue wait + prefill. It grows with prompt length. Users notice it most.
+- **TPOT / ITL (time per output token, inter-token latency):** the streaming speed after the first token. 20–50 ms per token (20–50 tokens/s) reads comfortably.
+- **End-to-end latency** ≈ TTFT + output tokens × TPOT. **Output length dominates** for long answers.
+- **Throughput:** total tokens per second per GPU (or per dollar), which sets cost.
+- **Goodput:** throughput that **meets latency targets**. Maxing out batch size can raise raw throughput while violating latency SLOs.
+
+There's a fundamental trade-off: bigger batches mean better throughput and lower cost per token, but each request's TPOT gets slower.
+
+## 3. The KV cache and PagedAttention
+
+The KV cache stores attention keys and values for every token of every active sequence (see [attention](/learn/genai/attention/)):
+
+```text
+per token = 2 × layers × KV heads × head dim × bytes
+example (80 layers, 8 KV heads, head dim 128, BF16):  2 × 80 × 8 × 128 × 2 ≈ 328 KB/token
+a 4,000-token sequence ≈ 1.3 GB;  64 concurrent sequences ≈ 84 GB
+```
+
+**KV cache memory is usually what caps the batch size**, and therefore throughput.
+
+**The fragmentation problem.** Early servers reserved a contiguous block per request for the **maximum** possible length. Most requests are shorter, so 60–80% of KV memory sat reserved but unused.
+
+**PagedAttention** (introduced by vLLM) manages KV memory like an operating system's virtual memory:
+- Split the cache into fixed-size **blocks** (say 16 tokens each).
+- Allocate blocks **on demand** as a sequence grows, tracked by a per-sequence block table.
+- Waste falls to under one block per sequence, so many more sequences fit, often a **2–4× throughput** gain.
+- Blocks can be **shared** between sequences with a common prefix (copy-on-write), which supports prefix caching and parallel sampling.
+
+Other KV reductions: **GQA/MQA** in the architecture, **KV cache quantization** (FP8 or INT4), sliding-window attention, and **offloading** cold KV blocks to CPU memory.
+
+## 4. Batching strategies
+
+| Strategy | How it works | Problem |
+|---|---|---|
+| **No batching** | One request at a time | GPU mostly idle during decode |
+| **Static batching** | Collect N requests, run them together until **all** finish | Short requests wait for the longest one; new requests wait for the batch |
+| **Dynamic batching** | Wait a few ms to collect requests, then run a batch | Better, but still batch-level completion |
+| **Continuous (in-flight) batching** | Scheduling at **every decode step**: finished sequences leave, new ones join immediately | Needs careful scheduling and memory management, which modern servers provide |
+
+**Continuous batching** is standard in modern inference engines (vLLM, TensorRT-LLM, SGLang, TGI and others). Combined with PagedAttention, it gives large throughput gains over static batching for real traffic with varied lengths.
+
+**Chunked prefill:** a long new prompt's prefill can stall the decode steps of every sequence in the batch, causing a latency spike. Splitting prefill into chunks interleaved with decode steps keeps TPOT smooth.
+
+**Scheduling policy** matters: admission control based on free KV blocks, **preemption** (pause a sequence and free or swap its KV cache when memory runs out), and priorities between tenants. See [Chat assistant design](/learn/hld/chatgpt/).
+
+## 5. Prefix caching
+
+Many requests share a prefix: the same **system prompt**, the same few-shot examples, or a chat conversation whose earlier turns were sent in the previous request. Recomputing their prefill each time is waste.
+
+- **Prefix caching** keeps the KV blocks of recent prefixes and reuses them when a new request starts with the same tokens. Only the new suffix needs prefill.
+- It can cut TTFT and prefill compute dramatically for long system prompts and multi-turn chat. Many providers price cached input tokens much lower for this reason.
+- To benefit, **put the stable parts first** (system prompt, tools, examples), with variable content at the end, and **route** requests that share prefixes (for example, the same conversation) to the **same server**, where the cache lives.
+
+## 6. Speculative decoding
+
+Decode is memory-bound: verifying **several** tokens in one forward pass costs about the same as generating **one**. Speculative decoding exploits that:
+1. A small, fast **draft** model proposes the next k tokens (say 4).
+2. The big **target** model runs **one** forward pass over all k positions, computing its own probabilities for each.
+3. Accept the draft's tokens one by one while they agree with the target model (using a rejection-sampling rule that **preserves the target's exact output distribution**). At the first rejection, take the target's token instead.
+4. On average, several tokens are produced per big-model pass.
+
+Properties:
+- **Output quality is unchanged**: mathematically the same distribution as the target model alone.
+- Speed-ups of **~2–3×** in latency are common when the draft model agrees often (predictable text such as code and structured output).
+- Variants avoid a separate draft model: **Medusa** adds extra prediction heads, **EAGLE** drafts from the target's own hidden states, and **n-gram / prompt lookup** copies likely continuations from the prompt (great for editing and RAG answers that quote sources).
+- It helps most at **low batch sizes**. At large batches, the GPU is already busier, and gains shrink.
+
+## 7. Splitting models across GPUs
+
+A 70B model in BF16 (140 GB) doesn't fit on one 80 GB GPU.
+- **Tensor parallelism (TP):** split each layer's matrices across GPUs in one server (2, 4 or 8), communicating with all-reduces over fast links (NVLink). It cuts per-token latency because each GPU does part of every layer. It's the default for serving large models.
+- **Pipeline parallelism (PP):** different layers on different GPUs or servers. It helps fit huge models, but adds latency per token and needs micro-batching to keep stages busy.
+- **Expert parallelism** for MoE models: experts spread over GPUs, with all-to-all routing.
+- **Quantization** (see [quantization](/learn/genai/quantization/)) may let a model fit on fewer GPUs, often the cheapest option.
+
+**Disaggregated serving:** prefill (compute-heavy) and decode (bandwidth-heavy) interfere when they share GPUs. Large deployments run **separate prefill and decode pools**, sizing each independently and transferring the KV cache between them. TTFT and TPOT can then be tuned separately.
+
+## 8. Worked capacity estimate
+
+Serve a 70B model at BF16 on 8 × 80 GB GPUs (640 GB) with tensor parallelism:
+- Weights: **140 GB**. Leave ~10% for activations and overhead: ~64 GB.
+- KV cache budget: 640 − 140 − 64 ≈ **436 GB**.
+- At ~328 KB per token (the GQA example above), that's ~1.3M tokens of cache.
+- With an average of 2,000 tokens of context per active sequence: **~650 concurrent sequences**, if the scheduler and compute keep up.
+
+Decode speed per step is bounded by reading the weights (140 GB spread over 8 GPUs, ~17.5 GB each) and the KV cache. At ~3 TB/s per GPU, a step takes on the order of 10 ms plus KV reads, so tens of tokens per second **per sequence**, multiplied across hundreds of sequences. Real numbers depend on kernels and overheads, but this reasoning (**weights + KV cache vs. memory and bandwidth**) is what interviewers want to see.
+
+## 9. A checklist of optimisations
+
+| Goal | Techniques |
+|---|---|
+| Lower cost per token | Continuous batching, PagedAttention, quantization, smaller or distilled models, MoE, prefix caching |
+| Lower TTFT | Prefix caching, chunked prefill, shorter prompts, more prefill capacity, disaggregation |
+| Lower TPOT | Speculative decoding, tensor parallelism, quantization (less to read), smaller batches |
+| Longer contexts | GQA, KV quantization, paged and offloaded KV, sliding windows |
+| Fewer tokens overall | Shorter outputs (instructions, max tokens), smaller prompts, caching whole responses for repeated queries |
+
+<Callout type="interview">
+Anchor every answer in the **two-phase model**: "Decode is memory-bandwidth-bound, so the main levers are batching (amortise weight reads), reducing bytes read (quantization, GQA) and producing more tokens per weight read (speculative decoding)." That framing makes every technique make sense.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Saying inference is compute-bound everywhere.
+- Ignoring KV cache memory when sizing a deployment.
+- Thinking speculative decoding changes output quality.
+- Optimising raw throughput while ignoring latency SLOs (goodput).
+- Putting variable content before the system prompt, defeating prefix caching.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why is the decode phase usually memory-bandwidth-bound?", options: ["Decode uses more FLOPs per token than prefill", "Each step must read all model weights (and the KV cache) to produce just one token per sequence", "Tokenization is slow", "Softmax is expensive"], answer: 1, explanation: "Low arithmetic per byte read leaves compute idle unless you batch." },
+  { q: "What problem does PagedAttention solve?", options: ["Slow softmax", "KV-cache fragmentation from reserving contiguous maximum-length memory per request", "Tokenizer errors", "Model accuracy"], answer: 1, explanation: "Allocating small blocks on demand lets far more sequences fit." },
+  { q: "How does continuous batching differ from static batching?", options: ["It uses one request at a time", "Sequences join and leave the batch at every decode step instead of waiting for the whole batch to finish", "It batches only prompts", "It needs a draft model"], answer: 1, explanation: "Step-level scheduling keeps the GPU full and avoids waiting on the longest request." },
+  { q: "Does speculative decoding change the target model's output distribution?", options: ["Yes, it lowers quality", "No; the acceptance rule preserves the target model's exact distribution while producing several tokens per pass", "Only at high temperature", "It only works for greedy decoding"], answer: 1, explanation: "It's a pure latency optimisation." },
+  { q: "How do you maximise benefit from prefix caching?", options: ["Put user input first", "Put stable content (system prompt, tools, examples) first, and route a conversation's turns to the same server", "Disable batching", "Use random system prompts"], answer: 1, explanation: "Caches match on identical leading tokens and live on specific servers." }
+]} />
+
+## Related
+
+- [Attention](/learn/genai/attention/) · [Quantization & distillation](/learn/genai/quantization/) · [Decoding & sampling](/learn/genai/decoding-sampling/) · [Long context](/learn/genai/long-context/) · [Chat assistant (ChatGPT) design](/learn/hld/chatgpt/)
