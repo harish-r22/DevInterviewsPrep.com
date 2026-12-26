@@ -1,0 +1,220 @@
+---
+title: Design Online Chess (Chess.com)
+description: Design a real-time online chess platform, covering rating-based matchmaking that widens over time and never double-pairs, stateful game servers routed by game ID, authoritative move validation, server-side clocks with lag compensation, move logs for crash recovery, reconnection, rating updates, spectators and cheat detection.
+track: hld
+type: problem
+difficulty: medium
+tags: [real-time, websockets, matchmaking, stateful-services, redis, consistency, game-servers]
+order: 130
+prompt: |
+  Design an online chess platform like Chess.com. Players choose a time control (for example 3 minutes each, or 10 minutes each) and are matched with an opponent of similar rating. They play in real time: each move appears on the opponent's board almost instantly, each player's clock counts down only on their turn, and running out of time loses the game. Players can reconnect after a dropped connection, others can spectate live games, and ratings update after each game. Assume 10 million games a day and up to 1 million players online at once.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Matchmaking:** a pool per time control in a **Redis sorted set scored by rating**. Each waiting player's acceptable rating range **widens with wait time**. Pairing must be **atomic**, so a player can't be matched into two games: one matchmaker per pool, or a Lua script that removes both players together.
+- **Each game lives on one stateful game server**, chosen by game ID. Both players connect to it over **WebSockets**. The server is the **authority**: it validates every move against the rules and the current position, and assigns move numbers.
+- **Clocks are server-side.** The server records when each turn starts and charges elapsed time to the player on move, with **lag compensation** so a slow connection isn't penalised for network time. Timeouts are timers on the game server.
+- **Persist each move** (an append to a move log, with clock values) before broadcasting it. If a game server dies, another rebuilds the game from the log. Clients **reconnect** with the last move number they saw.
+- **Ratings** update once per finished game, idempotently. **Spectators** get moves through pub/sub fan-out, with a short delay on high-profile games to limit live cheating help.
+</TLDR>
+
+Online chess is a compact problem for **stateful real-time services**. The game logic is simple, but **time** is part of the rules: a few hundred milliseconds decide fast games, so clocks, latency and failover all matter. Interviewers also check that matchmaking can't put one person in two games.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Matchmaking:** players pick a time control and are matched with an opponent of similar rating, quickly.
+2. **Play:** moves are validated and shown to the opponent in real time. Illegal moves are rejected.
+3. **Clocks:** each player has a countdown that runs only on their turn, with an optional increment per move. Running out of time loses (with the usual chess exceptions, such as insufficient material for the opponent to win).
+4. **Game end:** checkmate, resignation, timeout, draw by agreement, stalemate or repetition. The result is recorded and **ratings** are updated.
+5. **Reconnection** after a dropped connection, and **spectating** live games.
+
+**Out of scope**
+- Puzzles, lessons, tournaments, chat, friend challenges (similar to matchmaking), engine analysis beyond cheat detection.
+
+## 2. Non-functional requirements
+
+- **Low move latency:** the opponent sees a move within **~100–200 ms** of it being made, in the same region.
+- **Fair clocks:** a player must not lose time because of network delay or server hiccups. Timeouts must be accurate to roughly 100 ms.
+- **Consistency of game state:** both players and spectators see the same sequence of moves, and no move is lost or applied twice.
+- **Availability:** a game server failure shouldn't end the game. It should pause briefly and continue.
+- **Scale:** 1M online players, ~500k concurrent games, 10M games a day.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Concurrent games | ~1M players online, most in games | **~500k games** |
+| Moves | ~40 moves per player, ~80 per game; fast games average a move every few seconds | 500k games × ~0.3 moves/s ≈ **~150k moves/s** at peak |
+| Games per day | Given | **10M**, ~115/s started on average |
+| Matchmaking requests | Same as games started × 2 players | **~250/s** average, ~1,000/s at peak |
+| Move record | Move, clock values, timestamp, ~32 bytes | 10M games × 80 moves × 32 B ≈ **~25 GB/day** |
+| Connections | ~1M WebSockets, ~50k per server | **~20+ connection-handling servers** |
+
+**Takeaways:**
+- Each game is small and independent, so the system **shards cleanly by game**.
+- Move throughput is high in aggregate but tiny per game, so one game server can host thousands of games.
+- Storage is modest. A finished game compresses to a few hundred bytes of notation.
+
+## 4. Core entities and API
+
+- `Player` (player_id, ratings by time control, rating deviation, games_played)
+- `Game` (game_id, white_id, black_id, time_control, status, result, started_at, ended_at, server_id)
+- `Move` (game_id, ply, move (e.g. "e2e4"), white_ms_left, black_ms_left, server_ts): append-only
+- `MatchRequest` (player_id, time_control, rating, joined_at): in the matchmaking pool
+
+```http
+POST /v1/matchmaking        { timeControl: "3+2" }      → { ticketId }
+WS   /v1/matchmaking/{ticketId}                          → { type: "matched", gameId, color, serverUrl }
+DELETE /v1/matchmaking/{ticketId}                        (cancel search)
+
+WS   /v1/games/{gameId}
+     client → server: { type: "move", ply, move }  |  { type: "resign" }  |  { type: "draw_offer" }
+     server → client: { type: "move", ply, move, clocks }  |  { type: "end", result }
+     on connect:      { type: "state", moves, clocks, status }
+GET  /v1/games/{gameId}                                  → full game (finished games)
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  P[Players] --> GW[WebSocket gateway]
+  GW --> MM[Matchmaker<br/>per time control]
+  MM --> POOL[(Pools<br/>Redis sorted sets by rating)]
+  MM -- create game --> REG[(Game registry<br/>game to server)]
+  GW -- route by game_id --> GS[Game servers<br/>stateful, rules + clocks]
+  GS --> MLOG[(Move log<br/>Redis stream + DB)]
+  GS -- game ended --> Q[[Results queue]]
+  Q --> RS[Rating service] --> PDB[(Players + ratings)]
+  Q --> GDB[(Finished games<br/>archive)]
+  GS -- moves --> PS[[Pub/sub per game]] --> SP[Spectator servers] --> V[Spectators]
+  Q --> AC[Cheat detection<br/>offline engine analysis]
+```
+
+**Matchmaking.** A player's request joins the pool for their time control. The matchmaker pairs players of similar rating and creates a `Game`, assigning it to a **game server**. Both players receive the game ID and connect.
+
+**Playing.**
+1. Both players' WebSockets are routed to the game server that owns `game_id`.
+2. A player sends a move. The game server checks it's their turn and the move is legal, **updates the clocks**, **appends** the move to the move log, and broadcasts it to both players and the spectator channel.
+3. The game server runs a **timer** for the player on move. If it fires first, that player loses on time.
+
+**Ending.** The game server records the result and publishes `GameEnded`. The rating service updates both players' ratings, and the game is archived.
+
+## 6. Deep dives
+
+### Deep dive 1: Matchmaking
+
+**Bad: first come, first served.** Pair whoever has waited longest with whoever arrives next. It's fast, but a beginner gets matched with a master, which is miserable for both.
+
+**Good: a sorted set by rating.** Keep a Redis sorted set per time control, `pool:3+2`, scored by rating. To match a player rated 1500, look at neighbours within ±50: `ZRANGEBYSCORE pool:3+2 1450 1550`. Pick the closest one who has waited longest.
+
+**Great: widening ranges, atomic pairing, partitioned pools.**
+- **Widen with wait time.** Start at ±25 rating points, and widen every couple of seconds (±50, ±100, ±200…). Two players match when each is within the **other's** current range. Popular ratings at peak times match in under a second; rare ratings at 4am still match within a reasonable wait.
+- **Atomic pairing.** Two matchmaker instances could both pick player X for different opponents. Prevent it by:
+  - running **one matchmaker per pool** (one per time control, or per time control and rating band), which owns that pool and pairs sequentially; or
+  - removing both players in one **Lua script** (`ZREM` both; succeed only if both were still present), so a player can only be claimed once.
+- **Partition pools** by time control and rating band (for example 1400–1600), with overlap at the edges, if one pool is too busy for one matchmaker. At ~1,000 requests/s at peak, a single matchmaker per time control is plenty.
+- **Handle disconnected searchers.** Players who close the app while searching leave stale entries. Give tickets a heartbeat and TTL, and remove them when the matchmaking WebSocket closes.
+- **Confirm before starting.** After pairing, send both players the match and start the game only once both have connected (within a few seconds). If one doesn't show, return the other to the front of the pool.
+
+### Deep dive 2: Stateful game servers
+
+**Bad: stateless servers with the game in a database.** Every move would read the game state, validate, and write it back, with locking to prevent two moves applying concurrently, plus pub/sub to reach the opponent's connection on some other server. It works, but adds latency and database load for 150k moves a second.
+
+**Great: each game owned by one game server.**
+- When a game is created, it's **assigned** to a game server (least-loaded, or by consistent hashing of `game_id`), and recorded in a **game registry**.
+- Both players' WebSockets are routed to that server. It holds the **game state in memory**: position, move list, clocks, status.
+- Moves are processed **one at a time** per game (a single-threaded actor or a per-game lock), so the "whose turn is it?" check and the update can't race.
+- One server hosts thousands of games: each game is a few KB of state and a timer.
+
+**The server is authoritative.** Clients are untrusted. Every move is validated by the server's rules engine: is it this player's turn, is the piece theirs, is the move legal in the current position, does it leave their king in check? A modified client can't make illegal moves.
+
+**Idempotent, ordered moves.** Each move carries its **ply number** (half-move count). The server accepts a move only if `ply == current_ply + 1`. A duplicate (resent after a reconnect) is ignored and simply acknowledged. A move made against an outdated position is rejected.
+
+### Deep dive 3: Clocks and latency
+
+In a 1-minute game, 200 ms of network delay per move adds up to several seconds. Clocks must be **fair**.
+
+**Bad: trust the client's clock.** The client reports how much time it has left. Cheaters freeze their clock.
+
+**Good: server-side clocks.** The server records `turn_started_at` when it sends the opponent's move to a player, and when that player's move arrives, charges `now − turn_started_at`. Simple and tamper-proof, but it charges the player for **network time**: the delay before they saw the opponent's move, and the delay for their own move to reach the server.
+
+**Great: server-authoritative clocks with lag compensation.**
+- The server measures each player's **round-trip time** continuously (WebSocket pings).
+- When a move arrives, the elapsed time charged is `now − turn_started_at − estimated_network_delay`, where the delay is based on measured latency, **capped** (say at 500 ms per move), so a player can't fake huge lag to gain time.
+- Some platforms have the client report its own **think time** and accept it if it's within the bounds the server measured. Either way, the server decides.
+- **Increment** (the "+2" in 3+2): add the increment to the mover's clock after each move.
+- **Timeouts:** the game server sets a **timer** for the player on move at their remaining time. If it fires before a move arrives, that player loses on time, unless the opponent has insufficient material to win. Timers live in the game server's event loop, so there's no polling.
+- **Clients display, the server decides.** The client counts down locally for a smooth display, and each server message includes both clocks to correct drift.
+
+**Premoves:** a player can queue a move during the opponent's turn. The client sends it the moment the opponent's move arrives, and the server charges little or no time for it. It's legal in online chess and important in fast games.
+
+### Deep dive 4: Persistence, crashes and reconnection
+
+**What if a game server crashes mid-game?** 500k concurrent games means servers will fail during games every day.
+
+- **Write each move before broadcasting it.** Append the move and both clock values to a durable **move log**: a Redis stream per game (`XADD game:{id} …`) with replication, or a database. The game's state at any ply can be rebuilt by replaying its moves, since chess state is fully determined by the move sequence.
+- **Failover:** the game registry notices the server is gone (missed heartbeats or lost lease) and reassigns its games. The new server loads each game's move log and resumes.
+- **Fair clocks across failover:** the time between the crash and recovery isn't either player's fault. **Pause** both clocks during the outage, using the last persisted clock values and resuming when both players reconnect.
+- **When the game ends,** write the full game (moves in standard notation, clocks, result) to the **archive database**, and expire the Redis stream.
+
+**Reconnection (dropped Wi-Fi, switching networks):**
+- The client reconnects to the same game, via the registry, and sends the last ply it saw. The server replies with any missed moves and the current clocks.
+- The disconnected player's **clock keeps running**. That's the rule in online chess. After a grace period (say 30–60 s without reconnecting), the opponent can **claim the win**.
+- Client-side, keep the WebSocket alive with heartbeats, and reconnect immediately with jittered backoff.
+
+### Deep dive 5: Results and ratings
+
+- When a game ends, the game server publishes `GameEnded(game_id, result)` to a durable queue.
+- The **rating service** applies a rating update (Elo, or Glicko-2, which also tracks rating uncertainty) to both players **in one transaction**.
+- **Idempotency:** a redelivered `GameEnded` message must not change ratings twice. Record `rating_applied` per game in the same transaction as the rating change, and skip if it's already set.
+- **Ordering:** a player who finishes two games in quick succession needs both updates applied in order, each based on the previous rating. Process updates per player sequentially (partition the queue by player ID), or use conditional updates on a rating version.
+- Separate ratings per time control (bullet, blitz, rapid): a player's 1-minute skill differs from their 30-minute skill.
+
+### Deep dive 6: Spectators and broadcasts
+
+- The game server publishes each move to a **pub/sub channel per game**. **Spectator servers** subscribe to the channels for games their viewers are watching, and forward moves.
+- A top-level broadcast game might have **100k spectators**. The game server publishes once, and fan-out happens across spectator servers, never on the game server itself, which keeps it focused on the two players. See [live comments](/learn/hld/live-comments/).
+- **Delay high-profile games** (by 15 minutes or a few moves). If spectators see moves instantly, a friend could relay engine suggestions to a player in real time.
+- New spectators get the current position and the move list, then live moves.
+
+### Deep dive 7: Cheat detection
+
+The biggest integrity threat in online chess is players secretly using a chess engine.
+
+- **Offline analysis:** after each game, queue it for analysis. An engine evaluates every move, and the system compares the player's accuracy with what's expected for their rating and history. Statistical outliers, sustained over many games, are flagged for review.
+- **Behavioural signals:** move-time patterns (consistently even think time regardless of position complexity), browser focus changes, sudden rating jumps.
+- Analysis is **asynchronous and batch**, off the real-time path. It uses spare compute, and priority goes to games from fast-rising or reported accounts.
+- **Consequences:** banned players' opponents get their rating points restored, which is another reason game results and rating changes must be recorded explicitly.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Matchmaking by rating, WebSockets for moves, the server validates moves, games and moves stored, ratings updated after the game. |
+| Senior | Widening rating ranges with atomic pairing, game state owned by one server routed by game ID, ply numbers for idempotent ordered moves, server-side clocks with timeout timers, move log for crash recovery, reconnection semantics. |
+| Staff | Lag compensation with caps, clock pausing on server failover, registry and leases for game ownership, idempotent and ordered rating updates, spectator fan-out separated from game servers with broadcast delay, cheat detection pipeline, explicit trade-offs between stateful and stateless designs. |
+
+## Common mistakes
+
+- Matching without **atomic** pairing, so a player ends up in two games.
+- Fixed rating ranges, so rare ratings never find a match.
+- **Trusting the client** for move legality or clocks.
+- Charging players for network latency, or ignoring it entirely.
+- Broadcasting moves before they're **persisted**.
+- Polling the database for timeouts instead of using timers.
+- Fanning out spectators from the **game server itself**.
+
+<Quiz questions={[
+  { q: "Two matchmaker instances both pick the same waiting player. What prevents a double match?", options: ["Hope", "One matchmaker per pool, or a Lua script that removes both players only if both are still present", "Asking the player", "Matching by name"], answer: 1, explanation: "Pairing must be an atomic claim of both players." },
+  { q: "Why widen a player's acceptable rating range over time?", options: ["To punish waiting", "So common ratings get close matches quickly while rare ratings still find an opponent within a reasonable wait", "Ratings change while waiting", "Redis requires it"], answer: 1, explanation: "It trades match quality for wait time gradually." },
+  { q: "Who decides how much time a player used on a move?", options: ["The player's client", "The server, from its own timestamps, minus a capped estimate of network delay", "The opponent", "Nobody; clocks are cosmetic"], answer: 1, explanation: "Server-authoritative clocks prevent tampering; capped lag compensation keeps them fair." },
+  { q: "A game server crashes mid-game. How does the game continue?", options: ["It's lost", "Another server replays the persisted move log, restores the clocks (paused during the outage), and players reconnect", "Both players are given a draw", "The clients pick a winner"], answer: 1, explanation: "Chess state is fully determined by its moves, so a durable move log enables recovery." },
+  { q: "Why delay spectator feeds for high-profile games?", options: ["To save bandwidth", "To stop someone relaying engine analysis of the live position to a player", "Spectators prefer it", "Pub/sub is slow"], answer: 1, explanation: "A short delay removes the real-time cheating channel." }
+]} />
+
+## Related
+
+- [Real-time updates](/learn/hld/real-time-updates/) · [Chat app](/learn/hld/chat-app/) · [Redis](/learn/hld/redis/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Live comments](/learn/hld/live-comments/) · [Collaborative editor](/learn/hld/collaborative-editor/) · [Consistent hashing](/learn/hld/consistent-hashing/)
