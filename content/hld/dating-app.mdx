@@ -1,0 +1,292 @@
+---
+title: Design a Dating App (Tinder)
+description: Design a swipe-based dating app, covering geo-filtered candidate feeds, high-volume swipe ingestion, race-free mutual matching, never re-showing profiles you've already swiped on, ranking, hot cities and match notifications.
+track: hld
+type: problem
+difficulty: medium
+tags: [geospatial, matching, consistency, bloom-filter, feed, cassandra, redis]
+order: 117
+prompt: |
+  Design a dating app like Tinder. Users create a profile with photos and preferences (age range, gender, maximum distance). The app shows them a stack of nearby profiles one card at a time; they swipe right to like or left to pass. When two users have both swiped right on each other, they're matched and both are notified immediately. Assume 20 million daily active users, each swiping about 100 times a day.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The **swipe** is the hot write path: about **2 billion a day**, peaking near **70k/s**. Store swipes in a wide-column store (Cassandra or DynamoDB) partitioned by **swiper ID**, so "everyone I've swiped on" is one partition read.
+- **Mutual matching must be race-free.** If two people swipe right on each other at the same moment, exactly one match must be created and both must be notified. Use an **atomic check-and-set on a single key per pair**, for example a Redis Lua script or a conditional write keyed by the canonical pair `(min(a,b), max(a,b))`, plus an idempotent `Match` insert.
+- The **feed** is a **geo + filter query** (Elasticsearch `geo_distance` + age/gender filters, or a geohash index). Precompute a **stack of candidates** per user in Redis, so a swipe pops a card instead of running a query.
+- **Don't re-show profiles** someone already swiped on: filter candidates against a **per-user Bloom filter** of swiped IDs. A false positive only hides one profile, which is harmless.
+- Ranking is a **two-stage** retrieve-then-rank pipeline. Dense cities and celebrity profiles are the hot spots: throttle location updates and spread popular profiles' inbound likes across shards.
+</TLDR>
+
+At first glance Tinder looks like CRUD with a map. Interviewers use it to test three things: **geo queries at scale**, a **write-heavy event stream**, and a **subtle concurrency bug** in mutual matching. Most of the score is in the deep dives.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. Users **create a profile**: photos, bio, age, gender, and **preferences** (age range, genders of interest, maximum distance).
+2. Users see a **stack of candidate profiles** near them that fit their preferences, and the candidate's preferences fit them back.
+3. Users **swipe** right (like) or left (pass) on each card.
+4. When two users have **both swiped right**, a **match** is created and **both are notified** in real time.
+5. Users **never see a profile again** after they've swiped on it.
+
+**Out of scope**
+- Chat after matching (covered in [Chat app](/learn/hld/chat-app/)), "super likes", paid boosts, video, safety reporting and photo moderation pipelines.
+
+<Callout type="tip">
+State requirement 5 out loud. Many candidates forget it, and it drives one of the most interesting deep dives: filtering out billions of past swipes cheaply.
+</Callout>
+
+## 2. Non-functional requirements
+
+- **Consistency of matches:** if both users like each other, a match **must** be created, exactly once, no matter how close together the swipes land. This is the one place we refuse to be eventually consistent.
+- **Low-latency swiping:** the next card should appear **instantly** (under ~100 ms). Users swipe every couple of seconds, so any lag is felt.
+- **Feed freshness:** candidates can be a few minutes stale. Location and profile edits taking a minute to propagate is fine.
+- **Scale:** 20M DAU, ~2B swipes a day, ~100M total profiles.
+- **Availability:** the feed and swiping should stay up through partial failures. A user seeing a slightly worse stack beats an error screen.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Swipes per day | 20M DAU × 100 swipes | **2B/day** |
+| Average swipe rate | 2B ÷ 86,400 s | **~23k/s** |
+| Peak swipe rate | ~3× average, evening peaks | **~70k/s** |
+| Swipe record | swiper, target, decision, timestamp ≈ 40 bytes + overhead | ~100 bytes stored |
+| Swipe storage | 2B × 100 B | **~200 GB/day, ~70 TB/year** |
+| Feed requests | A stack of 50–100 cards lasts a few minutes of swiping | ~20M × 3 refills ≈ **60M/day, ~2k/s** |
+| Profiles | 100M × ~2 KB of metadata | ~200 GB, fits one replicated database; photos live in object storage and a CDN |
+
+**Takeaways:**
+- Swipes dominate writes, and they're an append-only event stream: a natural fit for a wide-column store.
+- Feed generation is modest in QPS but expensive per request (geo + filters + "already swiped" exclusion). Precomputing stacks moves that cost off the swipe path.
+- The swipe history is too large to scan per request, so "have I already swiped on this person?" needs a compact structure.
+
+## 4. Core entities and API
+
+- `Profile` (user_id, name, birthdate, gender, bio, photo_urls, location (lat, lng, geohash), last_active_at)
+- `Preferences` (user_id, min_age, max_age, genders_of_interest, max_distance_km)
+- `Swipe` (swiper_id, target_id, decision: like | pass, created_at)
+- `Match` (match_id, user_a, user_b, created_at), where `user_a < user_b` so each pair has a single canonical row
+
+```http
+PUT  /v1/profile                         { name, bio, photos, ... }
+PUT  /v1/preferences                     { minAge, maxAge, genders, maxDistanceKm }
+POST /v1/location                        { lat, lng }                       → 204
+GET  /v1/feed?limit=50                                                      → [ profile cards ]
+POST /v1/swipes                          { targetId, decision }             → { matched: true | false, matchId? }
+GET  /v1/matches?cursor=…                                                   → [ matches ]
+```
+
+Two API details worth stating:
+- The client **doesn't send location on every feed request**. It posts location occasionally (on app open, or after moving more than ~1 km), and the server uses the stored location. This keeps feed requests cacheable.
+- `POST /swipes` returns `matched` synchronously, so the person who completes the match sees the "It's a match!" screen immediately. The other person learns via a push notification.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  C[Mobile client] --> GW[API gateway<br/>auth, rate limits]
+  GW --> PS[Profile service] --> PDB[(Profiles + preferences<br/>PostgreSQL)]
+  PDB -- CDC --> IDX[(Search index<br/>Elasticsearch, geo + filters)]
+  GW --> FS[Feed service]
+  FS --> STK[(Candidate stacks<br/>Redis lists)]
+  FS --> IDX
+  FS --> BF[(Swiped-ID Bloom filters<br/>Redis)]
+  GW --> SW[Swipe service]
+  SW --> SDB[(Swipes<br/>Cassandra, by swiper)]
+  SW --> MK[(Pending likes<br/>Redis, per pair key)]
+  SW --> BF
+  SW -- match created --> MDB[(Matches)]
+  SW -- match event --> NS[Notification service] --> C
+  C --> CDN[CDN<br/>profile photos]
+```
+
+**Profile updates.** The profile service writes to PostgreSQL. **Change data capture** streams profile and location changes into Elasticsearch, which serves geo + filter queries. The index lags the database by seconds, which our freshness requirement allows.
+
+**Getting the feed.**
+1. The client calls `GET /feed`. The feed service first tries to **pop cards from the user's precomputed stack** in Redis.
+2. If the stack is low, it **refills** it: query the index for people within `max_distance` who match the user's preferences and whose preferences match the user, rank them, drop anyone already swiped (Bloom filter check), and push the top N onto the stack.
+3. Profile cards reference photos on the CDN, so the feed payload is small.
+
+**Swiping.**
+1. The client calls `POST /swipes`. The swipe service **appends the swipe** to Cassandra and **adds the target to the user's Bloom filter**.
+2. On a **like**, it runs the **atomic match check** (deep dive 1). If the other person already liked this user, it creates a `Match` and emits a match event.
+3. The notification service pushes "You have a new match" to the other user.
+
+## 6. Deep dives
+
+### Deep dive 1: Creating matches without races
+
+This is the deep dive interviewers care about most. The naive flow is:
+
+1. Write Alice's swipe: Alice likes Bob.
+2. Read: has Bob liked Alice? If yes, create a match.
+
+Now let Alice and Bob swipe right on each other within the same few milliseconds:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice's request
+  participant DB as Swipe store
+  participant B as Bob's request
+  A->>DB: read: has Bob liked Alice?
+  B->>DB: read: has Alice liked Bob?
+  DB-->>A: no
+  DB-->>B: no
+  A->>DB: write Alice likes Bob
+  B->>DB: write Bob likes Alice
+  Note over A,B: Both saw "no", so no match is ever created
+```
+
+If you read before writing, both reads can miss and the match is **lost forever**. If you write before reading, both reads can succeed and you create **two matches** and send **duplicate notifications**. With an eventually consistent store, either can happen depending on replication timing. Let's look at the options.
+
+**Bad: check the swipe table, then write.** As shown above, this is a classic check-then-act race. On top of that, Cassandra partitioned by `swiper_id` puts Alice's swipes and Bob's swipes on **different partitions**, possibly different nodes, so you can't wrap both in one transaction.
+
+**Good: write first, read second, and make match creation idempotent.** If every request writes its own swipe and **then** reads the other direction with a strongly consistent read (`QUORUM` writes + `QUORUM` reads in Cassandra), at least one of the two requests is guaranteed to see the other's like. Both might. So make the match insert idempotent: the `Match` primary key is the canonical pair `(min(a,b), max(a,b))`, inserted with `IF NOT EXISTS`. Two inserts produce one row, and only the request whose insert actually succeeded sends notifications.
+- Pros: works on the existing store.
+- Cons: quorum reads on the hot path add latency, and you're relying on careful reasoning about quorum overlap. It's correct, but subtle.
+
+**Great: one atomic key per pair.** Put both directions of a pair under **one key** so a single atomic operation sees both. Use the canonical key `likes:{min(a,b)}:{max(a,b)}` and store which side has liked:
+
+```lua
+-- KEYS[1] = likes:{lo}:{hi}   ARGV[1] = "lo" or "hi" (which side is swiping)
+local other = (ARGV[1] == "lo") and "hi" or "lo"
+redis.call("HSET", KEYS[1], ARGV[1], 1)
+redis.call("EXPIRE", KEYS[1], 2592000)          -- unmatched likes expire after 30 days
+if redis.call("HGET", KEYS[1], other) == "1" then
+  return 1                                       -- the other side already liked: match
+end
+return 0
+```
+
+Redis runs the script atomically, so whichever request runs **second** sees both flags and returns `1`. Exactly one request "wins" the match. Because the key is the pair, Redis Cluster always routes both users' requests to the **same shard**.
+
+- Then insert `Match(lo, hi)` with `IF NOT EXISTS`. Even if a retry re-runs the script, the match row and its notifications are created once.
+- Cassandra stays the **durable record** of every swipe. Redis holds only **pending likes**, which is much smaller: passes never go there, and likes on people who never like back expire.
+- **If Redis loses data** (a failover drops recent writes), you can lose a pending like. Mitigate with replication plus AOF, and run a periodic **reconciliation job** that scans recent likes in Cassandra for mutual pairs that have no match. This keeps the hot path fast and makes the system self-healing.
+
+<Callout type="interview">
+The key insight to say out loud: **the race exists because the two halves of the decision live in two places. Put them in one place and make the operation atomic.** That's the same idea as a conditional write in DynamoDB on a single item keyed by the pair.
+</Callout>
+
+### Deep dive 2: Building the candidate feed
+
+A candidate must satisfy **both** sides' constraints:
+- Within the viewer's `max_distance`, **and** the viewer within the candidate's `max_distance`.
+- Candidate's age and gender within the viewer's preferences, **and** the viewer's within the candidate's.
+- Recently active (stale profiles waste swipes), and not already swiped on.
+
+**Bad: SQL over the profiles table.** `WHERE distance(lat, lng, :me) < :d AND age BETWEEN …` scans the table, because a B-tree can't index a radius. Even with a bounding-box prefilter on lat/lng, two range conditions can't both use one B-tree efficiently.
+
+**Good: a geospatial index.** Index location with a **geohash** or a geo-capable index (PostGIS GiST, or Elasticsearch `geo_point`). A query becomes "cells covering the circle, then filter by distance and attributes". See [geospatial indexing](/learn/hld/geospatial-indexing/).
+
+**Great: Elasticsearch with geo + filters, feeding precomputed stacks.**
+
+```json
+{
+  "query": { "bool": {
+    "filter": [
+      { "geo_distance": { "distance": "25km", "location": { "lat": 37.77, "lon": -122.42 } } },
+      { "range": { "age": { "gte": 25, "lte": 35 } } },
+      { "terms": { "gender": ["f"] } },
+      { "terms": { "seeking": ["m"] } },
+      { "range": { "pref_min_age": { "lte": 29 } } },
+      { "range": { "pref_max_age": { "gte": 29 } } },
+      { "range": { "last_active_at": { "gte": "now-7d" } } }
+    ]
+  }},
+  "size": 500
+}
+```
+
+- Every clause is a **filter**, so Elasticsearch caches them as bitsets and skips scoring. The reverse-preference clauses (`seeking`, `pref_min_age`, `pref_max_age`) make the match two-way.
+- The candidate's own distance limit is applied after retrieval: we have both locations, so it's a cheap check on 500 rows.
+- **Shard the index by region** (for example, by a coarse geohash prefix or by metro), so a query in San Francisco touches only the San Francisco shards. See [sharding](/learn/hld/sharding/).
+
+**Why precompute stacks.** A user swipes every couple of seconds. Running this query per swipe would be ~23k/s of heavy queries. Instead, the feed service retrieves ~500 candidates, ranks them, filters out already-swiped IDs, and pushes the top ~100 into a Redis list `stack:{user}`. Each card shown is an `LPOP`. When the stack drops below ~20, an **async refill** runs before the user runs out. The trade-off is staleness: a candidate who deletes their account or moves away may still be on someone's stack for a few minutes. Validate cheaply when serving (a quick "is this profile still active?" lookup) rather than recomputing stacks.
+
+<Callout type="tip">
+Precompute for active users only. Build a stack when the app opens, or when a push notification suggests the user will open it soon, not for all 100M profiles every night. Most of those users won't open the app today.
+</Callout>
+
+### Deep dive 3: Never re-showing a profile
+
+A heavy user may have swiped on **tens of thousands** of profiles. When a refill retrieves 500 candidates, we need to remove those already swiped, fast.
+
+**Bad: query Cassandra for each candidate.** 500 point reads per refill × ~2k refills/s = a million reads per second just for filtering.
+
+**Good: load the user's full swiped set.** Read the user's whole swipe partition (`SELECT target_id FROM swipes WHERE swiper_id = ?`) and filter in memory. One partition read, but tens of thousands of rows for heavy users, repeated on every refill.
+
+**Great: a per-user Bloom filter.** Keep a **Bloom filter** of swiped target IDs per user in Redis (RedisBloom, or a plain bitmap you manage).
+
+- Sizing: 20,000 swiped IDs at a 1% false-positive rate needs about **9.6 bits per item**, so ~24 KB per heavy user. For 20M active users at an average of ~5,000 swipes, that's **~6 KB each, ~120 GB in total**, comfortable for a Redis cluster.
+- A **false positive** means we wrongly think the user already swiped on someone, so we hide that candidate. That's harmless: nobody notices one missing profile. A Bloom filter **never gives false negatives**, so we never re-show a swiped profile. This asymmetry is exactly why the structure fits.
+- The swipe service adds the target to the filter on every swipe. If a filter is lost, **rebuild it** from the Cassandra partition: the durable log is the source of truth.
+- Filters only grow. Rebuild with a larger capacity when one approaches its design size, or keep a chain of filters (a scalable Bloom filter).
+
+See [data structures for big data](/learn/hld/probabilistic-data-structures/) for the maths.
+
+Also apply the filter **at serve time** as a final safety net. A candidate pushed onto a stack before a swipe arrived from another device would otherwise slip through.
+
+### Deep dive 4: Ranking candidates
+
+Showing the 500 nearest people in random order wastes swipes. Production systems use a **two-stage pipeline**, the same shape as feed ranking elsewhere:
+
+1. **Retrieval (cheap, broad):** the geo + filter query above returns hundreds of eligible candidates.
+2. **Ranking (expensive, narrow):** a model scores each candidate for the viewer. Typical features:
+   - **Likelihood of a mutual like**: both "will the viewer like them?" and "will they like the viewer back?". Optimising only the first sends everyone to the same few very popular profiles.
+   - **Activity**: recently active users are more likely to respond.
+   - **Distance** and preference fit.
+   - **Freshness**: new users need exposure to collect signal (the **cold start** problem). Reserve a share of each stack for exploration.
+
+**Fairness and the popularity trap.** Ranking purely by attractiveness concentrates likes on a small group of profiles. They get flooded, and most users get few matches. That hurts retention on both sides. Ranking for **mutual-match probability**, capping how often one profile appears in stacks, and boosting under-exposed profiles spreads attention more evenly.
+
+Scoring runs during stack refills, off the swipe path, so a heavier model is affordable.
+
+### Deep dive 5: Hot spots and scale
+
+**Dense cities.** A query in central London or Manhattan matches far more people than one in a rural area. Two fixes:
+- Shard the geo index more finely where the population is dense, rather than using uniform cells.
+- Cap retrieval (`size: 500`) and lean on ranking. You don't need every eligible person, only enough good ones.
+
+**Location update storms.** Users move constantly, and the client might report location every few seconds. Throttle on the client (only report after moving more than ~1 km or every ~15 minutes) and on the server, and update the index in batches. Dating doesn't need second-by-second location, unlike [ride sharing](/learn/hld/ride-sharing/).
+
+**Popular profiles.** Swipes are partitioned by **swiper**, so a celebrity receiving a million likes doesn't create a hot partition in Cassandra: each like lands in the liker's own partition. The pair-keyed match keys in Redis are spread across the cluster too. If you also keep an "inbound likes" view (for a "see who liked you" feature), partition it by `(target_id, bucket)` to avoid a single huge partition.
+
+**Swipe ingestion at 70k/s.** Cassandra handles this comfortably: it's an append-heavy workload with a well-distributed partition key. Use a time-ordered clustering key (`created_at` or a TimeUUID) so a user's recent swipes are contiguous. If you need analytics or model training on swipes, also publish each swipe to [Kafka](/learn/hld/kafka/) rather than querying the operational store.
+
+### Deep dive 6: Match notifications
+
+- The request that completes the match returns `matched: true`, so that user sees the match screen immediately, with no extra round trip.
+- For the other user, the swipe service publishes a `MatchCreated` event. The notification service sends a **push notification** (APNs or FCM) and, if the user has the app open, a message over their existing WebSocket connection. See [notification system](/learn/hld/notification-system/).
+- **Idempotency:** only the request whose `Match` insert succeeded publishes the event, and the notification service dedupes by `match_id`. Without this, races or retries produce duplicate "new match" pushes, which users notice immediately.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | A working design: profiles in a database, a geo query for candidates, a swipe table, match created when both sides like. Recognises that swipes are high-volume. |
+| Senior | Spots and fixes the **mutual-match race** (atomic pair key or idempotent canonical match), uses a geo index with two-way preference filters, precomputes candidate stacks, explains how already-swiped profiles are excluded. |
+| Staff | Bloom filter sizing and the false-positive argument, reconciliation as a safety net for Redis loss, two-stage ranking with mutual-like probability and fairness, regional sharding and hot-city handling, explicit freshness vs. latency trade-offs. |
+
+## Common mistakes
+
+- **Check-then-write matching**, which loses or duplicates matches when two people swipe at the same moment.
+- Running the full geo + filter query on **every swipe**, instead of serving from a precomputed stack.
+- Filtering by the viewer's preferences only, so users see people who would never be shown them.
+- Excluding swiped profiles by **querying the swipe table per candidate**.
+- Sending location on every request, which defeats caching and floods the index with updates.
+- Ranking only by popularity, which concentrates likes on a few profiles.
+
+<Quiz questions={[
+  { q: "Alice and Bob swipe right on each other within the same millisecond. With 'read the other direction, then write my swipe', what can go wrong?", options: ["Nothing, it's always correct", "Both reads see no like, so no match is ever created", "The swipe is lost", "Only Alice is notified"], answer: 1, explanation: "This is a check-then-act race: each request checks before the other has written, so both miss." },
+  { q: "Why use the key likes:{min(a,b)}:{max(a,b)} for the match check?", options: ["It's shorter", "Both directions of the pair live under one key, so one atomic operation sees both, and both requests route to the same shard", "It sorts users by age", "Redis requires it"], answer: 1, explanation: "A canonical pair key turns a two-key race into a single-key atomic update." },
+  { q: "Why is a Bloom filter a good fit for 'already swiped' exclusion?", options: ["It stores full profiles", "Its only error is a false positive, which just hides one profile; it never re-shows a swiped one", "It supports deletion of any item", "It's exact"], answer: 1, explanation: "No false negatives means no repeats; false positives are invisible to users." },
+  { q: "Why precompute a candidate stack per user?", options: ["To save disk", "Users swipe every few seconds; serving a card should be a cheap pop, not a heavy geo + filter + ranking query", "Elasticsearch can't do geo queries", "So that stacks are never stale"], answer: 1, explanation: "Precomputing moves the expensive work off the hot path; the trade-off is a few minutes of staleness." },
+  { q: "Swipes are partitioned by swiper_id. What happens when a celebrity receives a million likes?", options: ["One partition gets very hot", "Nothing special: each like lands in the liker's own partition, so load spreads out", "The celebrity's account is locked", "Swipes are dropped"], answer: 1, explanation: "The partition key is the swiper, not the target, so inbound popularity doesn't create a hot partition." }
+]} />
+
+## Related
+
+- [Proximity service](/learn/hld/proximity-service/) · [Geospatial indexing](/learn/hld/geospatial-indexing/) · [Data structures for big data](/learn/hld/probabilistic-data-structures/) · [Dealing with contention](/learn/hld/dealing-with-contention/) · [Cassandra](/learn/hld/cassandra/) · [Redis](/learn/hld/redis/) · [Elasticsearch](/learn/hld/elasticsearch/)
