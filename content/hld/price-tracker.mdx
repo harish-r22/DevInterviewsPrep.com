@@ -1,0 +1,217 @@
+---
+title: Design a Price Tracking Service
+description: Design a price tracker like CamelCamelCamel or Keepa, covering how to collect prices for 100 million products within a fetch budget, priority-based refresh scheduling, crowd-sourced prices from a browser extension, storing only price changes, matching price drops to millions of alerts with threshold-crossing detection, notification fan-out and a fast read path for the extension.
+track: hld
+type: problem
+difficulty: medium
+tags: [crawling, scheduling, time-series, alerts, fan-out, caching, browser-extension]
+order: 125
+prompt: |
+  Design a price tracking service like CamelCamelCamel. It tracks product prices on a large e-commerce site, shows each product's price history as a chart, and lets users set alerts such as "email me when this drops below $50". A browser extension shows the price history directly on the retailer's product page. Assume 100 million tracked products, 20 million users, 50 million active alerts, and an extension used by 5 million people a day.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **The fetch budget is the main constraint.** You can't re-check 100M products every few minutes. **Prioritise**: popular and alerted products are refreshed hourly or faster, the long tail daily or weekly. Prefer **official product APIs and affiliate feeds** to scraping, within the retailer's terms.
+- **Crowd-source** fresh prices from extension users viewing product pages, validated against recent history and corroborated before they're trusted.
+- **Store only price changes** (product, timestamp, price), partitioned by product. Prices change rarely, so this is orders of magnitude smaller than storing every observation. Precompute downsampled chart series.
+- **Match alerts on change**, not by polling: index alerts **per product, sorted by threshold**. When a price changes from `old` to `new`, notify only alerts where `new ≤ threshold < old`, the ones whose threshold was just **crossed**.
+- Fan out notifications through a **queue**, with dedupe and re-arming rules. Serve the extension from a **cache keyed by product ID** (URL normalised to the retailer's product ID).
+</TLDR>
+
+A price tracker sounds simple: scrape prices, save them, send emails. The interesting parts are **deciding what to fetch with a limited budget**, **storing history efficiently**, and **matching each price change to the right alerts** without scanning 50 million of them.
+
+## 1. Functional requirements
+
+**Core (in scope)**
+1. **Track prices** for products on the retailer's site, refreshing them over time.
+2. Show a **price history chart** per product (all time, last year, last 3 months).
+3. **Alerts:** users set a target price on a product and get notified when the price drops to or below it.
+4. A **browser extension** shows the history chart on the retailer's product page.
+
+**Out of scope**
+- Price tracking across many retailers with product matching (we'll mention it), deal forums, coupon codes, buying on users' behalf.
+
+## 2. Non-functional requirements
+
+- **Alert timeliness:** for popular products, notify within **~1 hour** of a price drop. Lightning deals don't last long.
+- **Accuracy:** don't send false alerts. A scraping glitch that reads $5 instead of $500 sends thousands of people to a deal that doesn't exist, and they'll stop trusting the service.
+- **Respectful collection:** stay within the retailer's API limits and terms, and don't overload their site.
+- **Fast extension reads:** the chart should appear within ~200 ms of the product page loading.
+- **Scale:** 100M products, 50M alerts, 5M extension users a day.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Refresh everything daily | 100M ÷ 86,400 s | **~1,150 fetches/s** |
+| Refresh everything hourly | 24× that | **~28k fetches/s**, likely beyond what the retailer allows |
+| Price changes | Most products change price a few times a month; say 3% change on a given day | **~3M changes/day** |
+| History storage (changes only) | 100M products × ~50 changes/year × ~16 bytes | **~80 GB/year** |
+| History if storing every daily observation | 100M × 365 × 16 bytes | ~580 GB/year, and far more at hourly granularity |
+| Extension lookups | 5M users × ~20 product pages | 100M/day ≈ **~1,200/s**, a few thousand at peak |
+| Alerts | 50M, most on a few million products | Average ~0.5 per product, but popular items have **100k+** |
+
+**Takeaways:**
+- A flat refresh schedule is either too slow for popular items or too expensive overall. **Priority scheduling** is required.
+- Storing changes instead of observations shrinks history a lot, and it's what a chart needs.
+- Alert matching must be **per product**, and must handle a few very popular products.
+
+## 4. Core entities and API
+
+- `Product` (product_id (retailer's ID), title, url, image, category, current_price, last_checked_at, last_changed_at, priority_score, watchers)
+- `PricePoint` (product_id, changed_at, price, source: api | crawl | crowd): a row only when the price changes
+- `Alert` (alert_id, user_id, product_id, threshold, status: armed | triggered | paused, last_notified_at)
+
+```http
+GET  /v1/products/{id}/history?range=1y      → downsampled series + min / max / current
+GET  /v1/products/lookup?url=…               → { productId }  (extension: URL to ID)
+POST /v1/alerts       { productId, threshold }  → { alertId }
+GET  /v1/alerts                              → my alerts
+POST /v1/observations { productId, price, observedAt }   (extension reports a seen price)
+```
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  SCH[Refresh scheduler<br/>priority queue] --> FW[Fetch workers<br/>API first, crawl fallback,<br/>per-host rate limits]
+  FW --> RET[Retailer API / site]
+  EXT[Browser extension] --> API[Public API]
+  API -- crowd observations --> VAL[Validator]
+  FW --> VAL
+  VAL --> CD[Change detector]
+  CD --> PDB[(Products<br/>current price)]
+  CD --> HIST[(Price history<br/>changes only, by product)]
+  CD -- PriceChanged --> K[[Kafka]]
+  K --> AM[Alert matcher] --> ADB[(Alerts<br/>by product, sorted by threshold)]
+  AM --> NQ[[Notification queue]] --> NS[Email / push]
+  API --> CACHE[(Chart cache<br/>Redis + CDN)]
+  CACHE --> HIST
+  K --> SCH
+```
+
+1. The **scheduler** picks the next products to refresh, by priority. **Fetch workers** get prices, preferring the retailer's product API and staying within per-host rate limits.
+2. Prices from fetches and from the extension pass through a **validator** that rejects implausible values.
+3. The **change detector** compares with the current price. If it changed, it updates the product, appends a `PricePoint` to history, and publishes `PriceChanged(product, old, new)`.
+4. The **alert matcher** finds alerts whose threshold was just crossed and queues notifications.
+5. The extension calls `lookup` and `history`, served from caches.
+
+## 6. Deep dives
+
+### Deep dive 1: Spending the fetch budget wisely
+
+Suppose the retailer allows ~2,000 requests a second. That's enough to fetch every product about **once a day**, but popular products need hourly freshness and the long tail barely changes.
+
+**Bad: refresh every product on the same schedule.** A daily sweep makes alerts on popular items up to 24 hours late. An hourly sweep needs 28k requests a second.
+
+**Good: tiers.** Assign products to tiers, such as hourly for the top 1M, daily for the next 20M, weekly for the rest. That's a big improvement, but tiers are crude. A product jumps in popularity overnight and waits days for re-tiering.
+
+**Great: continuous priority scheduling.**
+- Each product gets a **priority score** combining:
+  - **Watchers:** number of armed alerts, especially ones with thresholds close to the current price, which are likely to trigger soon.
+  - **Popularity:** page views from the extension and site.
+  - **Volatility:** how often its price has changed recently. Products in a sale or with dynamic pricing change often.
+  - **Staleness:** time since the last check, so nothing starves.
+- The scheduler keeps a **priority queue** of `next_check_at`, computed from the score: a high-priority product's next check is 30–60 minutes away, a stale long-tail product's a week. Workers pull the earliest due items, the same pattern as the [job scheduler](/learn/hld/job-scheduler/).
+- **Change events feed back**: a price change raises volatility, so that product is checked sooner next time.
+- **Per-host rate limiting** (a token bucket) caps total requests to the retailer, whatever the queue says. See [rate limiter](/learn/hld/rate-limiter/).
+
+**Where prices come from, in order of preference:**
+1. The retailer's **official product or affiliate API**: structured, reliable, and within their terms. Batch endpoints (many products per request) multiply the budget.
+2. **Crawling** product pages only where permitted, honouring `robots.txt` and rate limits, with a clear user agent. Parsing pages is fragile and must be monitored, because layouts change.
+3. **Crowd-sourced observations** from the extension (deep dive 2), which cost no fetch budget at all.
+
+### Deep dive 2: Crowd-sourced prices from the extension
+
+5M extension users view ~100M product pages a day, and each view shows the current price. That's a free, real-time feed of prices for exactly the products people care about.
+
+- The extension reads the price displayed on the page and sends `(product_id, price, observed_at)`. Users opt in, and only product ID and price are sent, never personal browsing data.
+- **Don't trust a single report.** Prices can differ by region, seller, member discounts or a variant (size or colour). The extension's parser can break on a new page layout. A malicious user could send fake prices.
+- **Validate:**
+  - Reject values far outside the product's recent range (say below 30% or above 300% of the median) unless **corroborated**.
+  - Require **agreement from several independent reporters**, or a confirming official fetch, before a crowd observation changes the recorded price. A cheap trick: an unexpected crowd report **bumps the product's priority**, so the scheduler fetches it officially within minutes.
+  - Track a **trust score** per reporter (installation), based on how often their reports match official prices.
+- This turns the extension into a very efficient way to direct the fetch budget: products people are looking at **right now** get fresh prices.
+
+### Deep dive 3: Storing price history
+
+**Bad: a row per observation.** Fetching hourly for popular products and daily for others creates billions of rows a year, almost all saying "same price as before".
+
+**Good: store only changes.** Write a `PricePoint` **only when the price differs** from the current one. A product checked hourly whose price changes twice a month creates two rows a month. Keep `last_checked_at` on the product row, so the chart can still say "price confirmed as of 10 minutes ago".
+
+**Great: changes only, partitioned by product, with precomputed chart series.**
+- **Layout:** a wide-column store (Cassandra) or a time-series database with `product_id` as the partition key and `changed_at` as the clustering key. A product's whole history is one partition read, already in order. See [time-series databases](/learn/hld/time-series-databases/).
+- **Charts are step functions:** the price holds until the next change, so the client draws horizontal segments between points. That's exact, with no interpolation.
+- **Downsampled series:** a 10-year history for a volatile product might have thousands of points, too many to send to a small chart. Precompute per range (all time, 1 year, 3 months) a reduced series that keeps the **min and max** in each bucket, so the lows people care about are never smoothed away. Cache these in Redis and at the CDN, and recompute when a new change arrives.
+- **Summary stats** on the product row: all-time low, 90-day average, current vs. lowest. The extension shows these at a glance without loading a series.
+
+### Deep dive 4: Matching price drops to alerts
+
+A price change arrives: product P went from $64 to $48. Which of the 50M alerts should fire?
+
+**Bad: scan all alerts on every change.** 3M changes a day × 50M alerts is absurd.
+
+**Good: index alerts by product.** `SELECT * FROM alerts WHERE product_id = P AND threshold >= 48 AND status = 'armed'`. It works, but for a popular product with 200k alerts, it returns every alert whose threshold is above $48, **including people already notified** when the price first dipped below their threshold last week.
+
+**Great: per-product thresholds sorted, notifying only on a crossing.**
+- Keep, per product, the armed alerts **sorted by threshold**: a sorted set in Redis (`ZADD alerts:{P} <threshold> <alert_id>`), or an index on `(product_id, threshold)`.
+- On a change from `old` to `new` where `new < old`, the alerts to fire are exactly those with **`new ≤ threshold < old`**: the thresholds the price just **crossed** on the way down.
+
+```text
+ZRANGEBYSCORE alerts:{P} 48 (64        → alerts with 48 ≤ threshold < 64
+```
+
+- Someone with a $70 threshold was already notified when the price first fell below $70, and isn't in this range. Someone with a $40 threshold isn't reached yet. No duplicates, no scan.
+- **Price increases** trigger nothing, but if the price goes back above an alert's threshold, that alert can **re-arm** (if the user wants repeat notifications), so it fires again on the next drop.
+- **Popular products:** a range query may return 100k alerts. The matcher pages through them and pushes notification jobs onto a queue in batches. Delivery is decoupled from matching. See [notification system](/learn/hld/notification-system/).
+
+<Callout type="interview">
+The insight to highlight: **don't ask "which alerts are satisfied by the new price?" Ask "which thresholds did this change cross?"** It turns a large repeated query into a small range query, and handles deduplication for free.
+</Callout>
+
+### Deep dive 5: Sending notifications safely
+
+- **Guard against glitches before fan-out.** A large drop (say over 50%) on a popular product is either an amazing deal or a parsing error. Require **confirmation**, a second independent fetch a few minutes later, before notifying 100k people. Delaying a real deal by five minutes is better than sending 100k false alerts.
+- **Idempotent delivery:** each notification is keyed by `(alert_id, price_change_id)`. A retried job can't send the same email twice.
+- **Throttle per user:** batch several alerts into one digest when a user has many products dropping at once (a big sale day).
+- **Respect channel limits:** email providers and push services rate-limit senders, so the queue drains at a controlled rate, prioritising alerts on time-limited deals.
+
+### Deep dive 6: The extension's read path
+
+The extension runs on every product page a user visits, so its lookups must be fast and cheap.
+
+1. **Map URL to product ID.** Retailer URLs vary (tracking parameters, slugs, regional domains), but almost all contain the product ID. Parse it **in the extension** where possible, so no lookup is needed. Otherwise use a cached `lookup` endpoint.
+2. **Fetch the chart data** with `GET /history?range=3m` for the product ID: a cached, precomputed series. Popular products are always cache hits. Use CDN caching with a short TTL (a few minutes) and `ETag`s, so unchanged charts cost a `304`.
+3. **Untracked products:** if a user opens a product we don't track yet, create it with high priority, and use the user's own observation as the first price point (pending validation).
+
+See [caching](/learn/hld/caching/) and [scaling reads](/learn/hld/scaling-reads/).
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Scrapes prices on a schedule, stores history, checks alerts against new prices, sends emails. |
+| Senior | Priority-based refresh within a fetch budget, official APIs preferred, changes-only history partitioned by product, alerts indexed by product and threshold, notification queue. |
+| Staff | Threshold-crossing range queries, crowd-sourced prices with validation and trust, glitch confirmation before mass alerts, min/max-preserving downsampled series, feedback from changes and views into scheduling, explicit respect for the retailer's limits. |
+
+## Common mistakes
+
+- Refreshing **all products on one schedule**.
+- Ignoring the retailer's rate limits and terms, or relying only on scraping.
+- Storing **every observation** instead of changes.
+- Scanning alerts for every price change, or re-notifying users whose threshold was crossed long ago.
+- Trusting a single crowd-sourced or parsed price, which leads to **false mass alerts**.
+- Averaging prices in downsampled charts, which hides the lows users care about.
+
+<Quiz questions={[
+  { q: "With a budget of ~2,000 fetches/s and 100M products, how should refreshes be scheduled?", options: ["Every product hourly", "A priority queue based on watchers, popularity, volatility and staleness, within a per-host rate limit", "Random order", "Only when users ask"], answer: 1, explanation: "A limited budget must go where freshness matters most." },
+  { q: "Why store only price changes?", options: ["To lose data", "Prices rarely change, so changes-only history is far smaller and is exactly what a step chart needs", "Databases can't store observations", "It makes alerts slower"], answer: 1, explanation: "Most observations repeat the previous price." },
+  { q: "A product drops from $64 to $48. Which alerts should fire?", options: ["All with threshold >= 48", "Only those with 48 <= threshold < 64, whose threshold was just crossed", "All alerts on the site", "Those with threshold < 48"], answer: 1, explanation: "Thresholds above $64 were crossed earlier; below $48 aren't reached yet." },
+  { q: "An extension user reports a $5 price for a $500 TV. What should happen?", options: ["Alert everyone immediately", "Treat it as unverified, bump the product's priority for an official fetch, and only record it if corroborated", "Ban the product", "Ignore all extension data forever"], answer: 1, explanation: "Crowd data is valuable but must be validated before it triggers alerts." },
+  { q: "Why keep min and max per bucket when downsampling a chart?", options: ["It's prettier", "Averaging hides the price lows and spikes that users care about most", "To use more storage", "Charts need exactly two values"], answer: 1, explanation: "A min/max-preserving downsample keeps the shape that matters." }
+]} />
+
+## Related
+
+- [Web crawler](/learn/hld/web-crawler/) · [Job scheduler](/learn/hld/job-scheduler/) · [Notification system](/learn/hld/notification-system/) · [Time-series databases](/learn/hld/time-series-databases/) · [Rate limiter](/learn/hld/rate-limiter/) · [Caching](/learn/hld/caching/) · [Kafka](/learn/hld/kafka/)
