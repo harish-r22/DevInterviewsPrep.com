@@ -1,0 +1,160 @@
+---
+title: Reliability & Guardrails
+description: Engineering agents that behave dependably, covering the reliability maths of long tasks, reducing step count, input and output guardrails, validation of tool calls, budgets and circuit breakers, retries with idempotency, checkpoints and recovery, verification steps, handling uncertainty and graceful failure, model fallbacks, and designing for safe degradation.
+track: agents
+type: concept
+difficulty: hard
+tags: [reliability, guardrails, validation, retries, budgets, recovery]
+order: 100
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Reliability compounds: end-to-end success ≈ **per-step success ^ number of steps**. The two levers are **fewer steps** (better tools, workflows for known parts) and **more reliable steps** (clear tools, validation, verification).
+- Put **guardrails at every boundary**: input checks (scope, safety, injection signals), **tool-call validation** in code (schemas, business rules, permissions), and output checks (format, policy, grounding).
+- Bound every run with **budgets** (steps, tokens, money, time) and **circuit breakers** for repeated failures. Make writes **idempotent** so retries are safe, and **checkpoint** state so failures resume rather than restart.
+- Require **verification** of outcomes before claiming success, and give agents an explicit way to **say "I can't"** and escalate.
+- Plan for degradation: **fallback models**, read-only modes, and clear user messaging when things fail.
+</TLDR>
+
+## 1. The reliability maths
+
+```text
+P(task succeeds) ≈ p^n        p = per-step success,  n = steps
+
+p = 0.95, n = 10 → 60%        p = 0.99, n = 10 → 90%
+p = 0.95, n = 30 → 21%        p = 0.99, n = 30 → 74%
+```
+
+That's simplified (agents can recover from some errors, and steps aren't independent), but the lesson holds: **long tasks need very reliable steps, or a way to detect and recover from failures**.
+
+Two levers:
+1. **Reduce steps:** task-shaped tools that do in one call what would otherwise take five ([tool design](/learn/agents/tool-design/)); deterministic workflows for known sub-processes ([workflow patterns](/learn/agents/workflow-patterns/)); code execution to batch operations.
+2. **Raise per-step reliability, and add recovery:** better descriptions and schemas, validation, helpful errors, verification and retries.
+
+## 2. Guardrails at every boundary
+
+```mermaid
+flowchart LR
+  IN[User input] --> IG[Input guardrails<br/>scope, safety, injection signals]
+  IG --> AG[Agent loop]
+  AG --> TV[Tool-call validation<br/>schema, rules, permissions, approval]
+  TV --> TOOLS[Tools]
+  TOOLS --> RG[Result handling<br/>truncate, sanitise, mark untrusted]
+  RG --> AG
+  AG --> OG[Output guardrails<br/>format, policy, grounding]
+  OG --> OUT[Response / action]
+```
+
+**Input guardrails:**
+- **Scope:** is the request within what this agent should handle? Off-topic or disallowed requests get a polite refusal or a redirect.
+- **Safety and abuse** classifiers.
+- **Injection signals** in user input and retrieved content (detection is a layer, not a guarantee). See [agent security](/learn/agents/agent-security/).
+
+**Tool-call validation** (the most important guardrail, enforced in code):
+- **Schema** validation of arguments.
+- **Business rules:** refund amount within the order total and policy limits; dates in valid ranges; recipients within the allowed domain.
+- **Authorisation:** does **this user** have permission for **this action on this resource**?
+- **Approval requirements** for risky actions. See [human in the loop](/learn/agents/human-in-the-loop/).
+- **Rate limits** per tool and per run.
+
+**Output guardrails:**
+- **Format** validation (schema, required sections).
+- **Policy** checks (no promises the company can't keep, no disallowed content).
+- **Grounding:** claims supported by tool results or sources. See [hallucinations](/learn/genai/hallucinations/).
+- **PII or secret** leakage checks.
+
+Guardrails can be **deterministic code** (fast, reliable, preferred), **classifiers** (cheap), or **LLM checks** (flexible, slower). Use code wherever the rule can be expressed in code.
+
+## 3. Budgets and circuit breakers
+
+| Control | Purpose |
+|---|---|
+| **Max steps** per run | Stops infinite loops |
+| **Token / cost budget** per run and per user per day | Stops runaway spend and abuse |
+| **Wall-clock timeout** | Keeps latency bounded |
+| **Per-tool call limits** | Stops hammering one API |
+| **Repetition breaker** | Same call failing N times stops that path, and prompts a different approach or an escalation |
+| **Global circuit breakers** | If a downstream service is failing, stop calling it and degrade |
+
+When a budget is hit, **end gracefully**: summarise progress, state what's incomplete, and hand off if needed. See [the agent loop](/learn/agents/agent-loop/).
+
+## 4. Retries and idempotency
+
+- **Transient failures** (timeouts, 429s, 503s): retry **in the tool layer** with exponential backoff and jitter, invisible to the model. Only report persistent failures as observations.
+- **Model call failures:** retry the LLM call. Fall back to another model or provider after repeated failures (section 8).
+- **Idempotent writes:** the danger of retries is **doing something twice**. Use idempotency keys (derived from the run ID and step), check-then-act with conditional updates, or naturally idempotent operations ("set status to X" rather than "increment"). See [payment system](/learn/hld/payment-system/) for the same principles.
+- **Know what happened:** if a write's outcome is unknown (a timeout after sending), **query the state** before retrying, rather than blindly re-sending.
+
+## 5. Checkpoints and recovery
+
+Long-running agents will hit crashes, deploys and network failures mid-task.
+- **Persist state after each step** (messages, plan, completed actions, pending approvals), so a crash resumes from the last checkpoint rather than restarting the whole task (and redoing side effects).
+- **Record completed side effects** so they're not repeated on resume.
+- **Rollback options:** version control for code, soft-deletes and audit logs for data, compensating actions for multi-step processes (sagas; see [multi-step processes](/learn/hld/multi-step-processes/)).
+
+**Durable execution** frameworks provide this by design. See [frameworks & durable execution](/learn/agents/agent-frameworks/).
+
+## 6. Verification before success
+
+Make "verify" an explicit part of the task:
+- Instructions: "Before finishing, confirm the change took effect."
+- Tools that make verification easy: `get_order` after `refund_order`; re-running tests after editing; reading back a file.
+- **Independent checks in code** for critical actions: after the agent says it updated 50 records, the harness queries and confirms 50 records match.
+- A separate **checker** model with specific criteria for open-ended outputs.
+
+## 7. Handling uncertainty and graceful failure
+
+Agents should be able to say no:
+- Provide a **give-up / escalate** tool or instruction: "If you can't complete the task with the available tools and information, explain what's missing and stop."
+- Encourage **clarifying questions** when requirements are ambiguous and the cost of a wrong guess is high.
+- Reward honest failure in evaluation: an agent that says "I couldn't find the root cause, here's what I ruled out" beats one that invents a fix.
+- **User messaging:** clear, specific failure messages ("I couldn't access the billing system right now; your request is saved and will retry") rather than generic errors.
+
+## 8. Model and dependency fallbacks
+
+| Failure | Fallback |
+|---|---|
+| Primary model unavailable or rate-limited | Secondary model or provider, with prompts tested on both |
+| Tool or service down | Skip optional steps; use cached data with a staleness note; queue for later |
+| Retrieval down | Answer without it only if safe, and say so; otherwise fail clearly |
+| Approval system down | **Fail closed** for gated actions |
+
+Test fallbacks regularly: an untested fallback usually doesn't work when needed.
+
+## 9. A reliability checklist
+
+- [ ] Steps minimised with task-shaped tools and workflows for known sub-processes
+- [ ] Clear tool descriptions, constrained schemas, helpful errors
+- [ ] Tool-call validation and authorisation in code
+- [ ] Approval gates for consequential actions
+- [ ] Step, token, cost and time budgets, with graceful exits
+- [ ] Retries in the tool layer, idempotent writes, state checks for unknown outcomes
+- [ ] Checkpointed state, with resume that doesn't repeat side effects
+- [ ] Verification of outcomes before claiming success
+- [ ] An explicit "can't do it" and escalation path
+- [ ] Fallbacks for models and dependencies, tested
+- [ ] Evaluation suite and production monitoring. See [evaluating agents](/learn/agents/agent-evaluation/)
+
+<Callout type="interview">
+Use the maths to frame your answer: **"Errors compound with steps, so I reduce steps with task-shaped tools and workflows, make each step more reliable with validation and good errors, and add recovery: budgets, idempotent retries, checkpoints, verification before success, and an explicit escalation path."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Relying on prompts for rules that should be validated in code.
+- Retrying writes without idempotency, causing duplicate actions.
+- Restarting failed long tasks from scratch, repeating side effects.
+- No way for the agent to admit it can't finish.
+- Untested fallbacks.
+</Callout>
+
+<Quiz questions={[
+  { q: "With 99% per-step reliability, roughly what's the success rate over 30 steps?", options: ["99%", "~74%", "~50%", "~21%"], answer: 1, explanation: "0.99^30 ≈ 0.74." },
+  { q: "Where should a rule like 'refunds can't exceed the order total' be enforced?", options: ["Only in the system prompt", "In code, validating the tool call before execution", "By asking the user", "Nowhere"], answer: 1, explanation: "Deterministic rules belong in deterministic validation." },
+  { q: "Why must retried write operations be idempotent?", options: ["For speed", "A retry after a lost response could otherwise perform the action twice", "Idempotency reduces tokens", "It's required by JSON"], answer: 1, explanation: "Retries are only safe if repeating them has no extra effect." },
+  { q: "What should a long-running agent do after a crash?", options: ["Restart the whole task", "Resume from the last checkpoint without repeating completed side effects", "Delete its state", "Ask the user to start over"], answer: 1, explanation: "Checkpointed state enables safe recovery." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Human in the loop](/learn/agents/human-in-the-loop/) · [Agent security](/learn/agents/agent-security/) · [Frameworks & durable execution](/learn/agents/agent-frameworks/) · [Evaluating agents](/learn/agents/agent-evaluation/)

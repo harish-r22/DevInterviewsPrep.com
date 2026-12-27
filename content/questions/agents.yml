@@ -50,3 +50,145 @@
     - **Monitor and log** tool calls, and test regularly with injection attempts.
   followups:
     - Why is "tell the model to ignore instructions in documents" not enough on its own?
+
+- id: compounding-errors
+  q: Why do long agent tasks fail more often, and what do you do about it?
+  difficulty: medium
+  tags: [reliability]
+  answer: |
+    Errors compound: end-to-end success is roughly per-step success raised to the number of steps. At 95% per step, 20 steps succeed only about 36% of the time.
+
+    Levers:
+    - **Fewer steps:** task-shaped tools, workflows for known sub-processes, code execution for batch work.
+    - **More reliable steps:** clear tool descriptions, constrained schemas, validation, helpful errors.
+    - **Recovery:** verification before claiming success, retries with idempotency, checkpoints, and escalation when stuck.
+
+- id: agent-stopping
+  q: What stopping conditions should an agent loop have?
+  difficulty: easy
+  tags: [agent-loop]
+  answer: |
+    - The model's final answer (no tool calls).
+    - A **max step** count.
+    - A **token or cost budget**.
+    - A **wall-clock timeout**.
+    - **Repetition detection** (the same failing call repeated).
+    - An explicit **give-up or escalate** path.
+    - Human checkpoints for risky actions.
+
+    On a forced stop, ask the model for a best-effort summary of progress and remaining work, rather than crashing.
+
+- id: tool-design-agents
+  q: What makes a tool easy for an agent to use correctly?
+  difficulty: medium
+  tags: [tools]
+  answer: |
+    - A clear name and a description saying what it does, **when** to use it (and not), and what it returns.
+    - Constrained schemas: enums, formats, few required arguments.
+    - Human-meaningful inputs (email, not internal UUID).
+    - **Task-shaped** operations instead of raw API mirrors.
+    - Concise, paginated, truncated results with guidance.
+    - **Actionable error messages.**
+    - Read/write separation, idempotent writes, and approval flags on destructive tools.
+
+    Iterate on tools by reading agent traces on realistic tasks.
+
+- id: when-multi-agent
+  q: When is a multi-agent architecture worth it?
+  difficulty: hard
+  tags: [multi-agent]
+  answer: |
+    When there's a mechanical reason:
+    - **Context isolation:** sub-agents do messy exploration and return concise summaries.
+    - **Parallelism:** many independent research directions at once.
+    - **Specialisation:** different tools, prompts or models per role.
+    - **Permission separation:** a tool-less agent reads untrusted content.
+
+    Prefer orchestrator + sub-agents with clear task specs. Parallelise reads and centralise writes. The cost is several times the tokens plus coordination errors, so verify it beats a single agent on evaluations.
+
+- id: plan-and-execute
+  q: How does plan-and-execute differ from ReAct, and when would you use it?
+  difficulty: medium
+  tags: [planning]
+  answer: |
+    ReAct decides one step at a time from the latest observation: flexible, but it can wander on long tasks. Plan-and-execute first writes an explicit plan, executes steps (possibly with a cheaper model), and **replans** when results change the picture.
+
+    Use explicit plans (or a lightweight to-do list in context) for long, multi-part tasks where progress tracking, user review of the plan, or keeping goals visible matters. Reasoning models need less forced planning, but still benefit from to-do lists on long tasks.
+
+- id: agent-context-management
+  q: How do you manage context for a long-running agent?
+  difficulty: medium
+  tags: [memory, context]
+  answer: |
+    - Keep tool outputs lean.
+    - Pin the goal, constraints and plan.
+    - Clear stale tool results.
+    - Compact older history into a summary that keeps decisions, key facts with identifiers, and done and remaining work.
+    - Let the agent keep notes and artifacts in files outside the context.
+    - Delegate messy exploration to sub-agents that return summaries.
+    - Retrieve long-term memories only when relevant, with provenance and user control.
+
+- id: human-approval-design
+  q: How do you decide which agent actions need human approval?
+  difficulty: medium
+  tags: [human-in-the-loop, safety]
+  answer: |
+    Score actions by reversibility, blast radius, external visibility, policy sensitivity and the agent's track record. Reading, drafting and tests usually run freely. External messages, payments above thresholds, deletions, deploys and permission changes need approval.
+
+    Enforce it in the harness, not the prompt. Show the exact action (diff, recipients, amounts). Keep approval volume low to avoid rubber-stamping. Persist state durably while waiting, and use approval and edit data to adjust autonomy over time.
+
+- id: evaluate-agent
+  q: How would you evaluate an agent?
+  difficulty: hard
+  tags: [evaluation]
+  answer: |
+    Build a suite of realistic tasks in resettable sandboxes. Grade **outcomes** by checking actual environment state (not the agent's claims), and add **trajectory** checks for safety and efficiency.
+
+    Run each task several times, and report success with **pass@k** and **pass^k** (consistency), plus cost, steps, latency and safety violations. Add component tests (tool selection, routing), calibrate LLM judges on human grades, read failed transcripts, gate releases on the suite, and grow it from production failures.
+
+- id: agent-injection-defense
+  q: How do you secure an email assistant that reads incoming mail and can send email?
+  difficulty: hard
+  tags: [security, prompt-injection]
+  answer: |
+    It combines private data, untrusted content and an exfiltration channel, the riskiest combination. Break it:
+    - **Approval** (or a recipient allowlist) for any send while untrusted mail is in context.
+    - Process incoming mail with a **quarantined**, tool-less model that returns constrained structured data.
+    - User-scoped, least-privilege credentials.
+    - No auto-rendering of external links or images.
+    - Monitoring for unusual read-then-send sequences.
+    - Red-team tests with injected emails.
+
+    Assume injection will sometimes succeed, and limit what it can do.
+
+- id: durable-execution-agents
+  q: Why do long-running agents need durable execution?
+  difficulty: medium
+  tags: [production, frameworks]
+  answer: |
+    Agent tasks can run for minutes or days, take real actions, and wait for humans. Processes crash and deploys happen.
+
+    Durable execution persists every step (LLM and tool calls as recorded activities), so after a failure the workflow **resumes** from the last completed step without repeating side effects. It also provides declared retry policies, durable timers, waits for approval signals, and a full audit history. Workflow code must be deterministic, with side effects inside activities.
+
+- id: agent-cost-control
+  q: How do you control the cost of an agent in production?
+  difficulty: medium
+  tags: [production, cost]
+  answer: |
+    - **Route** steps to the cheapest adequate model.
+    - Keep context lean (trim tool output, compact history).
+    - Put stable prompts and tool definitions first for **prompt caching**.
+    - Reduce steps with task-shaped tools and workflows.
+    - Enforce per-run and per-tenant **budgets**.
+    - Use batch processing for non-urgent work.
+
+    Track **cost per successful task** rather than per run, and alert on anomalies, which often signal loops or abuse.
+
+- id: computer-use-vs-api
+  q: When would you use a computer-use (screen-operating) agent instead of API tools?
+  difficulty: medium
+  tags: [computer-use]
+  answer: |
+    Only when no API or MCP server exists, for example legacy systems or websites without integrations. Computer use (screenshots or accessibility trees, plus clicks and typing) works with any human interface. But it's slower, more expensive (image tokens every step), and brittle to layout changes, pop-ups and logins.
+
+    Run it in a sandboxed browser or VM with scoped credentials, network allowlists and approval for submissions, because web content can inject instructions.

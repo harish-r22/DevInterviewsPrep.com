@@ -1,0 +1,153 @@
+---
+title: Agents in Production
+description: Running agents for real users, covering the production architecture, observability and tracing of multi-step runs, cost management and model routing, latency and streaming UX, scaling long-running workloads with queues and workers, rate limits and quotas, versioning prompts, tools and models, rollout strategies, incident response and kill switches, governance and compliance, and a launch checklist with a worked support-agent design.
+track: agents
+type: concept
+difficulty: hard
+tags: [production, observability, cost, scaling, deployment, governance]
+order: 130
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Production agents are **long-running, variable-cost, side-effecting** workloads. Run them as **queued, durable tasks** on workers, not inside web request handlers.
+- **Observe everything**: hierarchical traces (run → steps → model and tool calls) with inputs, outputs, tokens, latency, cost and outcome. Without traces, you can't debug, evaluate or control cost.
+- **Cost control:** route by difficulty (small models for easy steps), cap budgets per run and per user, trim context, cache stable prompt prefixes, and track **cost per successful task**.
+- **Latency UX:** stream progress and partial results, run independent tool calls in parallel, and set expectations for long tasks (notify on completion).
+- Treat **prompts, tool definitions and model versions** as deployable artifacts: version them, evaluate before release, roll out gradually, and keep **kill switches**. Add governance: audit logs, data retention, access policies and clear ownership.
+</TLDR>
+
+## 1. Production architecture
+
+```mermaid
+flowchart LR
+  UI[Web / chat / API clients] --> GW[API gateway<br/>auth, rate limits, quotas]
+  GW --> SVC[Agent service<br/>create task, stream events]
+  SVC --> Q[[Task queue]]
+  Q --> W[Agent workers<br/>durable execution]
+  W --> LLM[Model router<br/>small / large / reasoning]
+  W --> TOOLS[Tools<br/>MCP servers, internal APIs]
+  W --> ST[(State, memory,<br/>artifacts)]
+  W --> EV[[Event stream]]
+  EV --> SVC
+  W --> OBS[Tracing, metrics,<br/>cost accounting]
+  OBS --> EVAL[Evaluation + alerts]
+```
+
+- **Tasks, not requests:** the API creates a task and returns an ID. Workers execute it durably. The client subscribes to progress events (SSE or WebSocket) and can reconnect. See [real-time updates](/learn/hld/real-time-updates/) and [long-running tasks](/learn/hld/long-running-tasks/).
+- **Workers** scale on queue depth. Each run is checkpointed, so deploys and crashes don't lose work. See [frameworks & durable execution](/learn/agents/agent-frameworks/).
+- **Model router** picks the model per step by difficulty and cost.
+- **Tools** are reached through MCP servers or internal APIs, with user-scoped credentials. See the [MCP track](/learn/mcp/).
+
+## 2. Observability
+
+Agents fail in long, branching ways, so **traces are essential**:
+- **Hierarchy:** run → step → model call / tool call / sub-agent, with parent–child links.
+- **Captured per span:** inputs (or references to them), outputs, model and version, tokens in and out, latency, cost, errors, tool arguments and results.
+- **Run-level:** task type, user or tenant, outcome (success, failure, escalated, abandoned), total cost and steps, and user feedback.
+- **Standards:** OpenTelemetry-style tracing with GenAI conventions lets traces flow into existing observability stacks.
+- **Privacy:** traces contain user data. Apply access controls, redaction and retention limits.
+
+Dashboards to have: success rate by task type, cost per run and per **successful** run, p50/p95 latency, steps per run, tool error rates, escalation rate, and safety-guardrail triggers.
+
+## 3. Cost management
+
+Agent cost is **variable**: one task might take 3 steps, another 40, with context growing each step.
+
+| Lever | Effect |
+|---|---|
+| **Model routing** | Small, fast models for classification, extraction and simple steps; large or reasoning models only for hard planning |
+| **Context hygiene** | Lean tool results, clearing stale outputs, compaction (see [memory](/learn/agents/memory/)) |
+| **Prompt caching** | Stable system prompts and tool definitions first, so cached prefixes are cheap |
+| **Budgets** | Per-run step and token caps; per-user and per-tenant daily quotas |
+| **Fewer steps** | Task-shaped tools and workflows for known sub-processes |
+| **Batch and async** | Non-urgent tasks through cheaper batch processing |
+
+Track **cost per successful task** (not just per run): an agent that's cheap but fails often is expensive in practice. Alert on cost anomalies, which often indicate loops, abuse or a regression.
+
+## 4. Latency and user experience
+
+- **Stream** status ("Searching your orders…") and partial results as they happen.
+- **Parallelise** independent tool calls and sub-agents.
+- **Fast paths:** route simple requests to quick workflows and save the agent for complex ones.
+- **Long tasks:** for anything beyond a minute or so, let users leave and **notify** them on completion (email, push, in-app), with a link to the results.
+- **Interruptibility:** let users stop or redirect a run.
+- **Show your work:** a summary of steps taken and sources used builds trust and helps users catch mistakes.
+
+## 5. Scaling and quotas
+
+- **Queue-based workers** scale horizontally. Size by concurrent runs, not requests per second.
+- **Downstream limits:** model provider rate limits (tokens per minute), tool API limits. Use per-provider token buckets and backpressure, so a traffic spike queues work rather than failing it. See [rate limiter](/learn/hld/rate-limiter/).
+- **Fairness:** per-tenant concurrency limits, so one customer's batch job can't starve everyone else.
+- **Priorities:** interactive tasks ahead of background ones.
+
+## 6. Versioning and rollout
+
+An agent's behaviour depends on **prompts, tool definitions, tool implementations, model versions and orchestration code**. All of them are deployable artifacts:
+- **Version** them together, and record the versions on every trace.
+- **Evaluate before release** with the regression suite (see [evaluating agents](/learn/agents/agent-evaluation/)).
+- **Pin model versions,** and test before adopting new ones. A new model can change tool-use behaviour.
+- **Roll out gradually:** shadow mode (run the new version without acting, and compare), then a small percentage of traffic, then wider, watching success, cost and safety metrics.
+- **Rollback** quickly if metrics regress.
+
+## 7. Incident response
+
+- **Kill switches:** disable a specific tool, a task type, or all autonomous actions instantly, falling back to "suggest only" or human handling.
+- **Runbooks** for common incidents: a provider outage (switch models), a tool misbehaving (disable it), suspected prompt-injection exploitation (disable affected tools, review audit logs, notify affected users).
+- **Audit logs** to reconstruct what happened: every action, with the user it was performed for, its arguments and its results.
+- **Post-incident:** add the scenario to the evaluation and red-team suites.
+
+## 8. Governance and compliance
+
+- **Ownership:** a named owner for each agent and its tools.
+- **Access policies:** who can deploy agents, what tools each agent may use, and what data it may access.
+- **Data handling:** retention for conversations, traces and memory; data residency; PII handling; provider data-use settings.
+- **Transparency to users:** make it clear they're interacting with an AI agent, what it can do on their behalf, and how to reach a human.
+- **Regulatory requirements** for your domain (finance, healthcare, employment): record keeping, human oversight requirements, explainability of decisions.
+
+## 9. Worked example: a customer-support agent
+
+- **Routing:** a classifier sends simple FAQs to a RAG workflow (fast, cheap), and account-specific or complex issues to the agent.
+- **Tools:** `search_help_center`, `get_customer`, `search_orders`, `get_order`, `issue_refund` (approval over $50), `create_ticket`, `escalate_to_human`. All are scoped to the authenticated customer.
+- **Guardrails:** refund validation in code (within the order total and the policy window), output policy check (no promises outside policy), PII redaction in logs.
+- **Budgets:** 15 steps, a token cap, 2 minutes. On a limit, escalate with a summary.
+- **Human in the loop:** agent-prepared refunds over the threshold go to a support queue with the full context. The customer is told the request is being reviewed.
+- **Evaluation:** 200 historical tickets replayed in a sandbox with mocked systems, graded on resolution correctness (state checks), policy compliance and tone (rubric judge). Run on every change.
+- **Monitoring:** resolution rate, escalations, reopened tickets, cost per resolved ticket, CSAT, guardrail triggers.
+- **Rollout:** shadow mode on live tickets, then 5% of traffic, then broader, with a kill switch to drop back to human-only handling.
+
+## 10. Launch checklist
+
+- [ ] Clear scope and success metrics for the agent
+- [ ] Workflow for known paths; agent only where needed
+- [ ] Tools designed, scoped and validated; approvals for consequential actions
+- [ ] Budgets and graceful exits; escalation path with handoff summaries
+- [ ] Durable execution with checkpoints
+- [ ] Security review: injection paths, credentials, egress, memory
+- [ ] Evaluation suite passing, including safety and red-team cases
+- [ ] Tracing, dashboards, cost accounting and alerts
+- [ ] Versioned prompts, tools and models; gradual rollout; kill switches
+- [ ] Governance: owner, access policy, data retention, user transparency
+
+<Callout type="interview">
+For "how would you deploy this agent?", hit the operational points: **"Tasks run as durable jobs on queue-based workers, with streamed progress; hierarchical traces with cost per successful task; model routing and budgets for cost; versioned prompts, tools and models gated by evals and rolled out through shadow mode and canaries; and kill switches and audit logs for incidents."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Running agent loops inside synchronous web requests.
+- No tracing, so failures and costs are invisible.
+- Measuring cost per run instead of cost per successful outcome.
+- Unpinned model versions changing behaviour silently.
+- No kill switch for autonomous actions.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why run agents as queued durable tasks instead of in web request handlers?", options: ["It's cheaper per token", "Runs are long and variable; durable workers survive deploys and crashes and scale on queue depth", "Web servers can't call LLMs", "To avoid streaming"], answer: 1, explanation: "Long-running, side-effecting work needs durability and independent scaling." },
+  { q: "Which cost metric best reflects an agent's real economics?", options: ["Cost per model call", "Cost per successful task", "Tokens per second", "Number of tools"], answer: 1, explanation: "Failed runs still cost money; success-normalised cost captures that." },
+  { q: "What should be versioned and evaluated as part of an agent release?", options: ["Only the code", "Prompts, tool definitions and implementations, model versions and orchestration code", "Only the model", "Nothing"], answer: 1, explanation: "All of them shape behaviour." },
+  { q: "What's a kill switch used for?", options: ["Speeding up runs", "Instantly disabling a tool, task type or autonomous actions during an incident", "Deleting traces", "Lowering cost"], answer: 1, explanation: "Fast containment is critical when an agent misbehaves." }
+]} />
+
+## Related
+
+- [Frameworks & durable execution](/learn/agents/agent-frameworks/) · [Evaluating agents](/learn/agents/agent-evaluation/) · [Reliability & guardrails](/learn/agents/agent-reliability/) · [Agent security](/learn/agents/agent-security/) · [Chat assistant (ChatGPT) design](/learn/hld/chatgpt/) · [MCP track](/learn/mcp/)

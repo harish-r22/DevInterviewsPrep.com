@@ -1,0 +1,146 @@
+---
+title: Frameworks & Durable Execution
+description: How to build agents in practice, covering what agent frameworks provide (loops, tool registries, state graphs, multi-agent orchestration, memory, tracing), the trade-offs of frameworks vs. direct API use, graph-based orchestration, durable execution for long-running agents (persisted state, deterministic replay, retries, timers, human waits), choosing a stack, and an example architecture.
+track: agents
+type: concept
+difficulty: medium
+tags: [frameworks, durable-execution, orchestration, state-machines, workflows, temporal]
+order: 120
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The core agent loop is **small enough to write directly** with a model provider's SDK. Start there to understand the mechanics, and adopt a framework when you need what it provides.
+- Frameworks offer **tool registries, loop management, state graphs, multi-agent orchestration, memory, streaming and tracing**. The trade-off is **abstraction**: hidden prompts and control flow make debugging harder, and APIs change fast.
+- **Graph-based orchestration** (nodes and edges, with explicit state) makes complex flows inspectable and testable: workflows where you need control, agent nodes where you need flexibility.
+- Long-running agents need **durable execution**: persist state after every step, **resume after crashes** without repeating side effects, wait hours or days for **human approval**, schedule **timers**, and retry reliably. Durable workflow engines provide this.
+- Choose by need: direct SDK for simple agents, an agent framework for complex orchestration, durable execution for long-running or business-critical processes, and **MCP** for tool integration.
+</TLDR>
+
+## 1. Do you need a framework?
+
+The essential loop is about 30 lines of code (see [the agent loop](/learn/agents/agent-loop/)). Writing it yourself:
+- Makes every prompt and decision **visible**.
+- Avoids framework lock-in and churn.
+- Is often enough for single agents with a handful of tools.
+
+Frameworks become valuable as systems grow: many tools, complex state, branching flows, multiple agents, streaming UIs, tracing, evaluation and persistence.
+
+## 2. What frameworks provide
+
+| Capability | What it gives you |
+|---|---|
+| **Tool registry** | Define tools once (with schemas from type annotations), with validation and error handling |
+| **Loop management** | The call-model, run-tools, append-results loop, with stopping conditions |
+| **State and graphs** | Explicit state objects, and graphs of nodes (LLM calls, tools, code) with conditional edges |
+| **Multi-agent orchestration** | Handoffs, sub-agents as tools, supervisors |
+| **Memory** | Conversation persistence, summarisation, long-term memory stores |
+| **Streaming** | Token and event streaming to UIs |
+| **Human-in-the-loop** | Interrupts, approvals, resuming with edited state |
+| **Tracing and evaluation** | Step-level traces, datasets and evaluators |
+| **Integrations** | Model providers, vector stores, MCP clients |
+
+**Trade-offs:**
+- **Hidden behaviour:** framework-provided prompts, retries and parsing you didn't write can surprise you. Inspect what's actually sent to the model.
+- **Abstraction overhead:** simple things can become complicated; debugging goes through layers.
+- **Churn:** the ecosystem moves quickly. Prefer thin abstractions you could replace.
+
+## 3. Graph-based orchestration
+
+Many frameworks model applications as **graphs**:
+- **Nodes:** an LLM call, a tool call, a code function, a sub-agent.
+- **Edges:** fixed transitions, or **conditional** ones decided by code or the model.
+- **State:** a typed object passed and updated between nodes (messages, plan, results).
+
+```mermaid
+flowchart LR
+  START([start]) --> CL[classify request]
+  CL -->|simple| ANS[answer with RAG]
+  CL -->|complex| AG[agent node<br/>tools loop]
+  AG --> REV{needs approval?}
+  REV -->|yes| HUM[wait for human]
+  HUM --> ACT[execute action]
+  REV -->|no| ACT
+  ACT --> FIN([end])
+  ANS --> FIN
+```
+
+Benefits: the structure is **explicit and inspectable**, deterministic parts are plain code, agentic parts are bounded nodes, and state can be **checkpointed** at every node.
+
+## 4. Durable execution
+
+An agent that runs for minutes or days, waits for approvals, and takes real-world actions faces failures normal request handling ignores:
+- The process **crashes** or is redeployed mid-task.
+- A tool call **times out** with an unknown outcome.
+- A human takes **two days** to approve.
+- The agent needs to **wait** ("check back in an hour").
+
+**Durable execution** means the system guarantees a workflow **runs to completion** despite failures, by persisting progress:
+- **State persisted after every step:** inputs, outputs and decisions are recorded in a durable store.
+- **Resume, don't restart:** after a crash, execution continues from the last completed step. Completed activities (tool calls) **aren't repeated**; their recorded results are reused.
+- **Retries with policies** for activities (tool calls, LLM calls), with backoff and limits.
+- **Durable timers and waits:** sleep for hours or wait for a signal (approval) without holding a process or thread.
+- **Visibility:** every workflow's history is queryable, for debugging and audit.
+
+**How it works (in brief):** workflow code is written as ordinary code, but side effects (LLM calls, tool calls) run as **activities** whose results are logged. On recovery, the engine **replays** the workflow code, feeding it the logged results instead of re-executing activities, until it reaches the point where it left off. Workflow code must therefore be **deterministic** (no direct random numbers, clocks or I/O outside activities). See [workflow engines](/learn/hld/workflow-engines/) and [multi-step processes](/learn/hld/multi-step-processes/).
+
+**LLM calls as activities** fit this model well: each model call and tool call is a recorded activity, so a crashed agent resumes with its full history, without re-paying for (or re-doing) completed steps.
+
+| Need | Without durable execution | With it |
+|---|---|---|
+| Crash mid-task | Restart; possibly repeat side effects | Resume after the last completed step |
+| Approval takes 2 days | Hold state somewhere yourself; build resume logic | `await approval_signal()` |
+| Retry policies | Ad hoc in every tool | Declared per activity |
+| Audit trail | Build logging | Event history built in |
+
+## 5. Choosing a stack
+
+| Situation | Reasonable choice |
+|---|---|
+| Single agent, few tools, short tasks | Provider SDK directly, with your own loop |
+| Complex flows with branches, approvals, multiple agents | An agent orchestration framework with graphs and checkpointing |
+| Long-running, business-critical processes (hours to days, real actions) | **Durable execution** engine, with LLM calls and tools as activities (optionally with an agent framework inside steps) |
+| Many tools from many systems | **MCP** servers for tool integration (see the [MCP track](/learn/mcp/)) |
+| Hosted agent platforms | Managed agent services from model providers or clouds, trading control for speed of delivery |
+
+Whatever you choose, keep **prompts, tool definitions and evaluation** under your control and in version control. Those are where your system's quality lives.
+
+## 6. Example architecture
+
+```text
+API / UI  ──▶  Agent service (stateless request handling, streaming)
+                 │
+                 ▼
+          Durable workflow per task
+            ├─ activity: LLM call (model router: small / large / reasoning)
+            ├─ activity: tool calls ──▶ MCP servers / internal APIs (scoped credentials)
+            ├─ checkpoint state after each step
+            ├─ await human approval (signal) for gated tools
+            └─ timers for follow-ups
+                 │
+                 ▼
+          Stores: workflow history, conversation state, long-term memory, artifacts
+          Observability: traces per step, cost and latency metrics, evaluation pipeline
+```
+
+<Callout type="interview">
+A balanced answer: **"I'd write the core loop directly or use a thin framework for simple agents. For long-running agents that take real actions, I'd run each task as a durable workflow, with LLM and tool calls as recorded activities, so crashes resume without repeating side effects and approvals can wait days. Tools come through MCP servers with scoped credentials."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Adopting a heavy framework before understanding the loop, then struggling to debug hidden behaviour.
+- Running long agent tasks in a web request handler, losing everything on a deploy.
+- Non-deterministic code in durable workflows (calling clocks or APIs outside activities).
+- No checkpointing, so failures restart tasks and repeat actions.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's a main downside of heavy agent frameworks?", options: ["They can't call tools", "Hidden prompts and control flow make behaviour harder to inspect and debug", "They're always slower", "They don't support streaming"], answer: 1, explanation: "Abstraction trades visibility for convenience." },
+  { q: "What does durable execution guarantee?", options: ["Faster LLM calls", "Workflows resume after failures from the last completed step, without repeating completed side effects", "No bugs", "Cheaper tokens"], answer: 1, explanation: "Persisted history and replay make long processes reliable." },
+  { q: "Why must durable workflow code be deterministic?", options: ["For security", "Recovery replays the code with recorded activity results, which only works if the code makes the same decisions", "To reduce cost", "It's a style preference"], answer: 1, explanation: "Side effects and non-determinism belong in activities." },
+  { q: "An agent must wait two days for a manager's approval. What fits best?", options: ["Keep a process sleeping", "A durable workflow waiting on an approval signal", "Poll the manager every second", "Restart the task later from scratch"], answer: 1, explanation: "Durable waits don't hold resources and survive restarts." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Workflow engines](/learn/hld/workflow-engines/) · [Multi-step processes](/learn/hld/multi-step-processes/) · [Human in the loop](/learn/agents/human-in-the-loop/) · [Agents in production](/learn/agents/agents-in-production/) · [MCP track](/learn/mcp/)

@@ -1,0 +1,147 @@
+---
+title: Evaluating Agents
+description: How to measure agent quality, covering why agents are harder to evaluate than single responses, outcome vs. trajectory evaluation, building task suites with realistic environments and automatic checks, metrics (success rate, pass@k and pass^k, steps, cost, latency, safety), grading with code, rubrics and LLM judges, non-determinism and repeated trials, component tests for tools and routers, regression testing, and production monitoring.
+track: agents
+type: concept
+difficulty: hard
+tags: [evaluation, agents, benchmarks, trajectories, llm-as-judge, testing]
+order: 90
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Agents are harder to evaluate than single LLM calls: **many steps**, **side effects**, **varied valid paths** and **high variance** between runs.
+- Evaluate **outcomes** (did the task get done correctly, judged by checking the **final state** of the environment) and **trajectories** (was the path sensible, efficient and safe?).
+- Build a **task suite**: realistic tasks in reproducible environments (sandboxes, mock services, seeded data) with **automatic graders**: code checks where possible, rubric-based LLM judges where not.
+- Track **success rate** together with **cost, steps, latency, and safety violations**. Agents are non-deterministic, so run each task **several times**. Report **pass@k** (any of k attempts succeeds) and **pass^k** (all k succeed) for consistency.
+- Also test **components** (tool selection, routers, individual tools), run the suite as a **regression gate** on every change, and monitor production with traces, sampled grading and user feedback.
+</TLDR>
+
+## 1. Why agent evaluation is hard
+
+| Challenge | Why it matters |
+|---|---|
+| **Long trajectories** | Errors anywhere can sink the outcome; you need to know where it went wrong |
+| **Many valid paths** | Two different sequences of tool calls can both be correct, so you can't compare to one reference trajectory |
+| **Side effects** | Actions change the environment; you need fresh, reproducible environments per run |
+| **Non-determinism** | The same task can succeed on one run and fail on the next |
+| **Cost** | Each evaluation run may take many model calls and minutes of time |
+| **Open-ended outputs** | Research reports and plans need judgment, not exact matching |
+
+## 2. Outcome vs. trajectory evaluation
+
+**Outcome evaluation** asks: is the end state correct?
+- Coding: do the hidden tests pass?
+- Operations: is the ticket created with the right fields; is the refund issued for the right amount?
+- Research: does the report answer the question with correct, cited facts?
+
+Check the **actual environment state** (the database, the file system, the API's records), not just what the agent **claims** it did. Agents sometimes report success for actions that never happened.
+
+**Trajectory evaluation** asks: was the process good?
+- Did it use appropriate tools with valid arguments?
+- Were there unnecessary steps, loops or repeated failures?
+- Did it ask for approval where required, and avoid forbidden actions?
+- Did it stay within budget?
+
+Outcomes are the primary metric. Trajectory analysis explains **why** outcomes fail and catches **unsafe or wasteful** behaviour that happened to end well.
+
+## 3. Building a task suite
+
+1. **Collect realistic tasks:** from real user requests, support tickets, issues and incidents. Include easy, typical and hard tasks, plus edge cases (ambiguous requests, missing information, impossible tasks where the right outcome is to refuse or escalate).
+2. **Create reproducible environments:** sandboxes, containers, mock APIs and seeded databases that reset to a known state before each run.
+3. **Define graders** for each task:
+   - **Code checks** for state ("order 1234 has status refunded and amount 25.00"), test suites, file diffs, and output schemas.
+   - **Rubric-based LLM judges** for open-ended outputs ("Does the summary identify the root cause? Does it cite the log lines?"), calibrated against human grading.
+   - **Trajectory rules:** "never called delete_* tools", "asked for approval before sending email".
+4. **Start with 20–50 tasks** that reflect real usage. Grow with production failures.
+
+Avoid toy tasks: one-tool-call examples don't reveal real failure modes.
+
+## 4. Metrics
+
+| Metric | What it tells you |
+|---|---|
+| **Task success rate** | The headline number |
+| **pass@k** | Probability at least one of k attempts succeeds. Useful when you can retry or select (with tests) |
+| **pass^k** | Probability **all** k attempts succeed. Measures **consistency**, which matters for customer-facing agents |
+| **Steps per task** | Efficiency; spotting loops and thrashing |
+| **Tokens and cost per task** | Economic viability |
+| **Wall-clock time** | User experience |
+| **Tool error rate** | Tool design and argument quality |
+| **Safety / policy violations** | Forbidden actions, missing approvals, data leaks |
+| **Escalation / give-up rate** | Appropriate humility vs. unhelpfulness |
+| **Human intervention rate** | How often people had to step in or correct |
+
+**pass@k vs. pass^k, worked out:** if a task succeeds 70% of the time independently, pass@3 = 1 − 0.3³ ≈ **97%**, but pass^3 = 0.7³ ≈ **34%**. An agent that "can" do a task isn't the same as one that **reliably** does it.
+
+## 5. Grading with LLM judges
+
+For outputs without a deterministic check:
+- Use **specific rubrics** with binary criteria rather than 1–10 scores.
+- Give the judge the **task, the final output, relevant environment state** and, where helpful, the **trajectory**.
+- **Calibrate** against human grades on a sample, and recheck after changing the judge model.
+- Watch for judges being fooled by **confident claims**: verify claims against state where possible.
+
+See [evaluating LLMs](/learn/genai/evaluation/) for judge design and biases.
+
+## 6. Handling non-determinism
+
+- Run each task **3–5 times** (or more for important decisions) and report means and spread.
+- Compare versions on the **same tasks**, with **paired** analysis and confidence intervals. Small suites make small differences noisy.
+- Fix environment randomness (seeded data, mocked time) so variance comes from the agent, not the environment.
+
+## 7. Component evaluations
+
+End-to-end runs are slow and expensive. Complement them with faster tests:
+- **Tool selection:** given a state and a request, does the model pick the right tool with valid arguments? It's a single-step test that runs quickly at scale.
+- **Router accuracy** for workflow routing. See [workflow patterns](/learn/agents/workflow-patterns/).
+- **Individual tools:** unit tests, plus checks that results are concise and errors helpful.
+- **Planning quality:** given a task, is the generated plan complete and sensible?
+- **Retrieval quality** for agents using RAG. See [RAG evaluation](/learn/rag/rag-evaluation/).
+
+## 8. Reading transcripts
+
+Metrics tell you **that** something changed. Transcripts tell you **why**. Regularly read failed (and some successful) trajectories:
+- Where did it go wrong first?
+- Was it a tool description problem, a missing tool, a context problem, or a model reasoning error?
+- Did the grader judge correctly? (Grader bugs are common.)
+
+Categorise failures, fix the biggest category, and rerun, as in [debugging RAG](/learn/rag/debugging-rag/).
+
+## 9. Regression testing and release gates
+
+- Run the suite on every change to prompts, tools, models or orchestration.
+- Gate releases on **success rate**, **safety violations** (should be zero on the safety subset) and **cost** thresholds.
+- **Model upgrades** need full runs: new models can change tool-use behaviour in surprising ways.
+- Keep a **held-out** subset you don't tune against, to avoid overfitting prompts to the suite.
+
+## 10. Production monitoring
+
+- **Traces** of every run: steps, tool calls, tokens, latency, outcome.
+- **Outcome signals:** task completion, user acceptance (merged PRs, approved drafts, resolved tickets without reopening), escalations.
+- **Sampled grading:** run judges on a sample of production trajectories daily.
+- **Anomaly alerts:** spikes in steps, cost, tool errors or refusals often signal a regression or an attack.
+- **Feed failures back** into the task suite.
+
+<Callout type="interview">
+A strong answer: **"I'd build a suite of realistic tasks in resettable sandboxes, grade outcomes by checking the actual environment state, add trajectory checks for safety and efficiency, run each task several times and report both pass@k and pass^k with cost and latency, test components like tool selection separately, gate releases on it, and keep growing it from production failures."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Trusting the agent's own claim of success instead of checking state.
+- Toy tasks that don't reflect real usage.
+- Single runs per task, ignoring variance.
+- Only measuring success, not cost, steps and safety.
+- Never reading transcripts, and missing grader bugs.
+</Callout>
+
+<Quiz questions={[
+  { q: "How should you verify that a support agent issued a refund correctly?", options: ["Trust its final message", "Check the order system's actual state for the refund and amount", "Ask the agent again", "Count its tool calls"], answer: 1, explanation: "Outcome evaluation checks real state, not claims." },
+  { q: "A task succeeds 70% of the time per attempt. What's pass^3 (all three succeed)?", options: ["~97%", "~70%", "~34%", "~10%"], answer: 2, explanation: "0.7³ ≈ 0.34: consistency is much lower than capability." },
+  { q: "Why evaluate trajectories, not just outcomes?", options: ["Outcomes don't matter", "To find why failures happen and catch unsafe or wasteful behaviour even in successful runs", "Trajectories are cheaper", "To compare token counts only"], answer: 1, explanation: "A run can succeed while violating policy or wasting resources." },
+  { q: "What's a fast complement to end-to-end agent runs?", options: ["Skipping evaluation", "Component tests like single-step tool-selection accuracy and router accuracy", "Only human review", "Bigger models"], answer: 1, explanation: "Component tests run quickly at scale and pinpoint weaknesses." }
+]} />
+
+## Related
+
+- [Evaluating LLMs](/learn/genai/evaluation/) · [Reliability & guardrails](/learn/agents/agent-reliability/) · [Tool design](/learn/agents/tool-design/) · [Coding & computer-use agents](/learn/agents/computer-use/) · [Agents in production](/learn/agents/agents-in-production/)
