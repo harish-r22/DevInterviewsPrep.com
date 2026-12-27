@@ -1,0 +1,137 @@
+---
+title: Human in the Loop
+description: How to combine agent autonomy with human oversight, covering levels of autonomy, deciding which actions need approval by risk and reversibility, approval UX that avoids rubber-stamping, clarifying questions and when agents should ask, interrupt and resume with durable state, escalation and handoff to humans, review of outputs, learning from human corrections, and measuring oversight.
+track: agents
+type: concept
+difficulty: medium
+tags: [human-in-the-loop, approval, autonomy, escalation, oversight, ux]
+order: 70
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Autonomy is a **dial**, not a switch: from "suggest only" to "act and report". Set it **per action** by **risk, reversibility and confidence**, not once for the whole agent.
+- Require **approval** for consequential or irreversible actions (payments, deletions, sending external messages, production deploys, permission changes). Let low-risk, reversible actions run freely.
+- Make approvals **meaningful**: show exactly what will happen (diff, recipients, amounts), why, and what the alternatives are. Too many prompts lead to **rubber-stamping**, which is as bad as none.
+- Agents should **ask clarifying questions** when requirements are ambiguous and a wrong guess is costly, and should **escalate** to humans when stuck, uncertain, or facing policy exceptions, with a clean handoff summary.
+- Approvals need **durable state**: the agent pauses, the request waits (minutes or days), and execution resumes exactly where it left off. Feed human corrections back into evaluations and prompts.
+</TLDR>
+
+## 1. The autonomy dial
+
+| Level | Agent does | Human does | Example |
+|---|---|---|---|
+| **Suggest** | Proposes actions or drafts | Decides and acts | Draft replies for a support agent to send |
+| **Approve each** | Prepares the action and waits | Approves or edits each one | Agent prepares a refund; a human clicks approve |
+| **Approve risky** | Acts on low-risk steps; asks for high-risk ones | Approves exceptions | Coding agent edits files freely, asks before pushing |
+| **Act and report** | Acts autonomously within limits | Reviews logs and summaries afterwards | Agent triages and labels tickets overnight |
+| **Fully autonomous** | Acts without review | Monitors metrics | Rare; only for low-risk, well-evaluated tasks |
+
+Start lower on the dial, and **earn autonomy with evidence**: as evaluation and production data show reliability, move specific actions up the dial.
+
+## 2. Which actions need approval?
+
+Score each tool or action by:
+- **Reversibility:** can it be undone easily? (A draft can be; an email can't.)
+- **Blast radius:** how many people, records or how much money are affected?
+- **External visibility:** does it leave the organisation (emails to customers, public posts)?
+- **Policy sensitivity:** legal, financial, security or privacy implications.
+- **Agent confidence and track record** for this action type.
+
+| Typically free | Typically needs approval |
+|---|---|
+| Reading, searching, analysing | Sending external messages |
+| Drafting, creating files in a sandbox | Payments, refunds above a threshold |
+| Running tests, read-only queries | Deleting data, bulk updates |
+| Reversible internal changes with history | Production deploys, infrastructure changes |
+| | Changing permissions or credentials |
+
+Implement approval at the **harness level**: a tool marked as requiring approval can't run until a human approves it in the UI. Never rely on the model to "remember to ask". See [tool design](/learn/agents/tool-design/).
+
+**Thresholds and policies** make approvals proportionate: refunds under $50 auto-approved; over $50 need a human; over $1,000 need a manager.
+
+## 3. Designing approvals people actually read
+
+Rubber-stamping is a real risk: if an agent asks for approval 40 times an hour with vague requests, people click "approve" without reading.
+- **Show the exact action:** the diff of the code change, the full email with recipients, the SQL with affected row counts, the amount and account.
+- **Explain why** in one or two sentences, with the evidence.
+- **Highlight risk:** "This will email 1,240 customers", "This deletes 3 production records".
+- **Allow editing,** not just approve or reject: fix the amount, edit the email.
+- **Batch related approvals** ("approve these 5 label changes") where safe.
+- **Keep volume low** by only gating actions that matter. Every unnecessary prompt erodes attention for the important ones.
+
+## 4. Clarifying questions
+
+A good agent knows when to **ask** instead of guessing:
+- **Ask** when the request is ambiguous **and** a wrong interpretation is costly or slow to redo ("Should this migration also backfill historical data?").
+- **Don't ask** when the ambiguity is minor or there's a sensible default. State the assumption and proceed ("I assumed UTC; tell me if you meant local time").
+- Ask **early**, before doing expensive work, and ask **specific** questions with options, not open-ended "what do you want?".
+- Ask **all** the questions at once, rather than one at a time over many turns.
+
+Instruct this explicitly in the system prompt, with examples of when to ask and when to assume. Models otherwise tend either to ask too much or to guess silently.
+
+## 5. Interrupt, pause and resume
+
+Approvals and questions mean the agent must **pause**, sometimes for hours or days:
+- Persist the agent's **state** (conversation, plan, pending action, intermediate results) durably, not in a process's memory.
+- Resume **exactly** where it left off when the human responds, without re-running completed side effects.
+- Handle **timeouts** (what if nobody responds?) and **changes** (the human edits the proposed action, or the world changed meanwhile, so re-validate before executing).
+- Let humans **interrupt** a running agent to redirect it ("stop, focus on the API layer instead").
+
+This is a core reason to run agents on **durable execution** infrastructure. See [frameworks & durable execution](/learn/agents/agent-frameworks/).
+
+## 6. Escalation and handoff
+
+Agents should hand over to humans when:
+- They're **stuck** (repeated failures, budget nearly exhausted).
+- **Confidence is low**, or retrieval found nothing relevant.
+- The request hits a **policy exception** ("refund beyond policy", "legal threat").
+- The user **asks for a human**, or shows signs of frustration or distress.
+
+A good handoff includes a **structured summary**: who the user is, what they want, what the agent tried and found, what's blocking, and suggested next steps. The human shouldn't have to re-read the whole transcript, and the user shouldn't have to repeat themselves.
+
+## 7. Reviewing outputs
+
+For tasks where the output (not an action) is the product (reports, analyses, code changes), use **review stages**:
+- Code changes go through **pull requests** with human review, just like human-written code.
+- Reports show **sources and confidence**, and flag claims that need checking.
+- **Sampled review** of autonomous work (say 5% of auto-resolved tickets) catches drift.
+
+## 8. Learning from humans
+
+Every approval, rejection, edit and escalation is **labelled data**:
+- **Rejections and edits** reveal what the agent gets wrong. Add them to the [evaluation set](/learn/agents/agent-evaluation/).
+- **Frequent approvals** of a specific action type with no edits are evidence that it could move up the autonomy dial.
+- **Escalation reasons** point to missing tools, knowledge or policies.
+- Use the data to improve prompts, tools and policies, or for fine-tuning.
+
+## 9. Measuring oversight
+
+- **Approval rate** and **edit rate** per action type.
+- **Time to approval**, since slow approvals block work.
+- **Escalation rate** and reasons.
+- **Post-hoc error rate** in autonomous actions (from sampled review).
+- **Rubber-stamp indicators:** approvals given in under a few seconds on complex actions.
+
+<Callout type="interview">
+A good answer is **risk-based**: "I'd classify actions by reversibility, blast radius and external visibility, gate the risky ones at the harness level with an approval UI that shows the exact change, let low-risk actions run, persist state so approvals can take hours, escalate with a structured handoff, and use approval and edit data to adjust autonomy over time."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Relying on the model to ask permission, instead of enforcing approval in code.
+- Asking for approval on everything, causing rubber-stamping.
+- Vague approval requests that don't show the exact action.
+- Losing agent state while waiting for a human.
+- Handoffs that force users to repeat everything.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which action most clearly needs human approval?", options: ["Searching internal docs", "Sending an email to 1,200 customers", "Running unit tests", "Drafting a reply"], answer: 1, explanation: "It's external, irreversible and has a large blast radius." },
+  { q: "Where should approval requirements be enforced?", options: ["In the system prompt only", "In the agent harness, so gated tools can't execute without human approval", "By the model's judgment", "In the database"], answer: 1, explanation: "Enforcement must not depend on the model remembering." },
+  { q: "What's the danger of requesting approval too often?", options: ["Higher accuracy", "Rubber-stamping: people approve without reading, defeating oversight", "Lower cost", "Faster agents"], answer: 1, explanation: "Oversight only works if humans actually review." },
+  { q: "Why does human-in-the-loop need durable execution?", options: ["For speed", "The agent may wait hours for approval and must resume exactly where it left off without repeating side effects", "To save tokens", "It doesn't"], answer: 1, explanation: "Pauses outlive processes, so state must persist." }
+]} />
+
+## Related
+
+- [Reliability & guardrails](/learn/agents/agent-reliability/) · [Agent security](/learn/agents/agent-security/) · [Frameworks & durable execution](/learn/agents/agent-frameworks/) · [Tool design](/learn/agents/tool-design/) · [Evaluating agents](/learn/agents/agent-evaluation/)

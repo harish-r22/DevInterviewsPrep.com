@@ -1,0 +1,148 @@
+---
+title: Workflow Patterns
+description: The building-block patterns for LLM systems before (and inside) agents, covering prompt chaining with gates, routing, parallelisation (sectioning and voting), orchestrator-workers, evaluator-optimizer loops, how to combine them, choosing between a workflow and an agent, and worked examples with trade-offs.
+track: agents
+type: concept
+difficulty: medium
+tags: [workflows, prompt-chaining, routing, orchestrator, evaluator-optimizer, patterns]
+order: 50
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Many production "agents" are really **workflows**: LLM calls arranged in code-defined patterns. They're **cheaper, faster, more predictable and easier to test** than open-ended agents.
+- Five core patterns: **prompt chaining** (sequential steps with checks), **routing** (classify, then send to a specialised path), **parallelisation** (split into independent parts, or vote across several attempts), **orchestrator–workers** (a model splits work dynamically and delegates), and **evaluator–optimizer** (generate, critique, revise).
+- **Gates** between steps (validation in code, or a checker model) stop errors from propagating.
+- Combine patterns freely: route to a chain, parallelise inside a step, add an evaluator at the end.
+- Use an **agent** only when the steps can't be predicted. Even then, agents often call workflows as tools.
+</TLDR>
+
+## 1. Prompt chaining
+
+Break a task into **fixed sequential steps**, each a focused LLM call, with optional **gates** between them.
+
+```mermaid
+flowchart LR
+  IN[Input] --> S1[Step 1<br/>outline]
+  S1 --> G1{Gate<br/>outline valid?}
+  G1 -- yes --> S2[Step 2<br/>draft each section]
+  G1 -- no --> S1
+  S2 --> S3[Step 3<br/>edit for tone + length]
+  S3 --> OUT[Output]
+```
+
+- **When:** the task decomposes cleanly into known steps: outline → draft → edit; extract → validate → transform; translate → check terminology.
+- **Gates:** programmatic checks (schema validity, length, required sections) or a cheap model check. Fail fast and retry the step, rather than carrying errors forward.
+- **Trade-off:** more calls and latency than one big prompt, but each step is simpler, more accurate and testable on its own.
+
+## 2. Routing
+
+**Classify** the input, then send it to a specialised handler.
+
+```mermaid
+flowchart LR
+  IN[Customer message] --> R[Router<br/>small model or classifier]
+  R -->|refund| A[Refund workflow<br/>policy + order tools]
+  R -->|technical| B[Troubleshooting prompt<br/>docs RAG]
+  R -->|billing| C[Billing workflow]
+  R -->|other / unsure| H[Human queue]
+```
+
+- **When:** inputs fall into distinct categories that need different prompts, tools or models.
+- **Benefits:** each path gets a focused prompt (improving quality), and you can route **easy queries to cheap models** and hard ones to strong models, a major cost lever.
+- **Watch:** router accuracy is critical, so evaluate it separately. Include an **unsure** route to a fallback or a human.
+
+## 3. Parallelisation
+
+Two forms:
+- **Sectioning:** split independent parts and run them **concurrently**. Examples: review a contract for different risk types at once; summarise each of 10 documents in parallel; run a content-safety check **alongside** the main answer generation.
+- **Voting:** run the **same task several times** (or with different prompts) and aggregate: majority vote for classification, any-flag for safety reviews ("flag if any of three reviewers flags"), best-of-N with a scorer.
+
+- **Benefits:** lower latency for sectioning; higher accuracy or recall for voting.
+- **Costs:** more tokens; aggregation logic must be well defined.
+
+## 4. Orchestrator–workers
+
+A central **orchestrator** model decides **at runtime** how to split a task, delegates sub-tasks to **workers**, and synthesises their results.
+
+```mermaid
+flowchart LR
+  T[Task] --> O[Orchestrator<br/>plan sub-tasks]
+  O --> W1[Worker 1]
+  O --> W2[Worker 2]
+  O --> W3[Worker N]
+  W1 --> S[Orchestrator<br/>synthesise]
+  W2 --> S
+  W3 --> S
+  S --> OUT[Result]
+```
+
+- **When:** you can't know the sub-tasks in advance. Which files need changing depends on the request. Which sources to research depends on the question.
+- **Difference from sectioning:** in parallelisation, the split is fixed in code; here, the **model decides** the split.
+- This is the bridge to [multi-agent systems](/learn/agents/multi-agent/): workers can themselves be agents with tools.
+
+## 5. Evaluator–optimizer
+
+One call **generates**, another **evaluates** against criteria and gives feedback, and the generator **revises**, looping until the evaluation passes or a limit is hit.
+
+```mermaid
+flowchart LR
+  IN[Task] --> GEN[Generator]
+  GEN --> EV[Evaluator<br/>criteria, tests]
+  EV -- feedback --> GEN
+  EV -- passes --> OUT[Output]
+```
+
+- **When:** there are **clear evaluation criteria**, and iteration measurably improves results: translation with terminology rules, code that must pass tests, writing that must meet a rubric, search that must cover all aspects.
+- **Best with external checks** (tests, validators) rather than pure model judgment. See [planning & reflection](/learn/agents/planning/).
+- **Cap iterations** (2–4), since returns diminish fast.
+
+## 6. Combining patterns
+
+Real systems compose them:
+
+```text
+Support system:
+  route(message)
+    → refund:   chain[ extract order info → gate: order found? → check policy → draft reply ]
+                + parallel safety check on the draft
+                + evaluator: does the reply follow policy? (max 2 revisions)
+    → technical: agent with docs search + diagnostics tools (open-ended)
+    → unsure:    human queue
+```
+
+Most paths are deterministic workflows. Only the genuinely open-ended path is an agent.
+
+## 7. Workflow or agent?
+
+| Question | Workflow | Agent |
+|---|---|---|
+| Are the steps known in advance? | Yes | No: they depend on what's discovered |
+| Do you need predictable latency and cost? | Yes | It can vary widely |
+| Is it easy to test each step? | Yes | Harder: whole trajectories must be evaluated |
+| Is the task high-volume and repetitive? | Yes | Usually no |
+| Does the environment give rich feedback (tests, errors, page state)? | Optional | Agents exploit it well |
+
+**Rule of thumb:** start with the simplest pattern that solves the task, measure, and add autonomy only where evaluation shows it's needed. Agents frequently **use workflows as tools**. For example, a coding agent calls a "run tests and summarise failures" workflow.
+
+<Callout type="interview">
+Name the patterns and their conditions: **"Chaining for fixed steps with gates, routing for distinct input types and cost tiers, parallelisation for independent parts or voting, orchestrator–workers when the split is only known at runtime, and evaluator–optimizer when there are clear criteria. I'd only use a free-running agent where the path truly can't be predicted."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Building an autonomous agent for a task with fixed, known steps.
+- Chains without gates, so early errors flow through every later step.
+- Routers without an "unsure" path or separate evaluation.
+- Evaluator loops with vague criteria and no iteration cap.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which pattern fits 'outline → draft → edit' with checks between steps?", options: ["Routing", "Prompt chaining with gates", "Voting", "Orchestrator–workers"], answer: 1, explanation: "Fixed sequential steps with validation between them." },
+  { q: "How does orchestrator–workers differ from parallel sectioning?", options: ["It's always cheaper", "The model decides the sub-tasks at runtime, instead of code fixing the split", "Workers can't use tools", "It never synthesises results"], answer: 1, explanation: "Dynamic decomposition is the defining feature." },
+  { q: "When is an evaluator–optimizer loop most effective?", options: ["When there are no criteria", "When clear criteria or external checks exist and iteration measurably improves results", "For every request", "Only for classification"], answer: 1, explanation: "Feedback needs to be meaningful for revisions to help." },
+  { q: "What's a key cost benefit of routing?", options: ["It removes the need for prompts", "Easy queries can go to cheap models and hard ones to strong models", "It eliminates errors", "It shortens outputs"], answer: 1, explanation: "Matching model strength to difficulty saves money." }
+]} />
+
+## Related
+
+- [Introduction: workflows vs. agents](/learn/agents/introduction/) · [Multi-agent systems](/learn/agents/multi-agent/) · [Planning & reflection](/learn/agents/planning/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [Agent frameworks](/learn/agents/agent-frameworks/)

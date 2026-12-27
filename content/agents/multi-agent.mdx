@@ -1,0 +1,141 @@
+---
+title: Multi-Agent Systems
+description: When and how to use multiple agents, covering the real reasons (context isolation, parallelism, specialisation, separation of permissions), architectures (orchestrator–sub-agents, handoffs, pipelines, peer collaboration and debate), communication and shared state, the costs and failure modes (token multiplication, coordination errors, duplicated work), agent-to-agent protocols, and design guidelines.
+track: agents
+type: concept
+difficulty: hard
+tags: [multi-agent, orchestration, sub-agents, handoffs, a2a, coordination]
+order: 60
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Use multiple agents for **concrete engineering reasons**: **context isolation** (keep each context focused), **parallelism** (explore many directions at once), **specialisation** (different tools, prompts or models per role), and **separation of permissions** (a reader agent can't write).
+- The most robust architecture is **orchestrator + sub-agents**: a lead agent plans and delegates well-specified sub-tasks; sub-agents work in fresh contexts and return **concise results**.
+- **Handoffs** transfer a conversation to a specialist (triage to billing), and **pipelines** pass work through fixed stages. Peer "debate" or role-play teams are rarely worth their cost in production.
+- Costs are real: **token usage multiplies** (often several times a single agent), coordination errors appear (duplicated or conflicting work, lost context in handoffs), and debugging is harder.
+- Give sub-agents **clear task specs** (objective, output format, boundaries, effort), let the orchestrator **verify and synthesise**, and use multi-agent only where evaluation shows a gain worth the cost.
+</TLDR>
+
+## 1. Why use more than one agent?
+
+Not because "a team of experts" sounds good. Good reasons are mechanical:
+
+| Reason | Example |
+|---|---|
+| **Context isolation** | A research sub-agent reads 40 web pages; the lead agent only receives a 300-word summary, keeping its context clean |
+| **Parallelism** | Five sub-agents research five sub-questions at once, cutting wall-clock time |
+| **Specialisation** | A SQL agent with database tools and schema docs; a writing agent with style guidelines; each with a focused prompt and toolset |
+| **Permission separation** | A "reader" agent processes untrusted emails with no send or delete tools; a privileged agent acts only on its structured output. See [agent security](/learn/agents/agent-security/) |
+| **Model mixing** | A strong model plans; cheaper models execute well-specified sub-tasks |
+
+If none of these apply, a single agent with good tools is usually better.
+
+## 2. Architectures
+
+### Orchestrator + sub-agents (hierarchical)
+
+```mermaid
+flowchart TB
+  U[User task] --> L[Lead agent<br/>plan, delegate, synthesise]
+  L -->|sub-task spec| S1[Sub-agent: research A<br/>fresh context, search tools]
+  L -->|sub-task spec| S2[Sub-agent: research B]
+  L -->|sub-task spec| S3[Sub-agent: analyse data<br/>code tool]
+  S1 -->|concise findings| L
+  S2 -->|concise findings| L
+  S3 -->|results + files| L
+  L --> OUT[Final answer]
+```
+
+- The lead **decomposes**, writes **clear sub-task specs**, runs sub-agents (in parallel where independent), and **synthesises** their results, possibly spawning more rounds.
+- Sub-agents are often the same model with a different prompt and toolset, run as a **tool** from the lead's point of view ("delegate_research(task, ...)").
+- It's the most common production multi-agent design, used in deep-research systems and coding agents that spawn helpers to search a codebase.
+
+### Handoffs (routing between specialists)
+
+A triage agent talks to the user, then **hands off** the conversation to a specialist agent (billing, technical support), which takes over.
+- Each specialist has focused instructions and tools.
+- **Risk:** context lost at handoff. Pass a structured summary (who the user is, the issue, what's been tried) along with the history.
+
+### Pipelines (sequential stages)
+
+Agents in fixed stages: planner → implementer → reviewer → tester. That's essentially a [workflow](/learn/agents/workflow-patterns/) whose steps are agents. It's predictable, but inflexible when a late stage discovers an early mistake (it needs loop-back paths).
+
+### Peer collaboration and debate
+
+Several agents discuss, critique each other, or vote. Debate can improve reasoning on some benchmarks, but it's expensive, slow, and prone to agents **agreeing with each other's mistakes**. It's rarely the right production choice. A single strong reasoning model, or evaluator–optimizer with external checks, is usually better value.
+
+## 3. Writing good sub-task specs
+
+Sub-agents start with **no context** except what you give them. Vague delegation produces duplicated, off-target or shallow work. A good spec includes:
+- **Objective:** what question to answer or task to complete.
+- **Context:** relevant background, and what's already known or done, so it doesn't redo it.
+- **Boundaries:** what's in and out of scope, and what other sub-agents are covering.
+- **Tools and sources** to use or avoid.
+- **Output format:** structure, length, required evidence (sources, file paths).
+- **Effort guidance:** roughly how many searches or steps, so simple sub-tasks don't consume huge budgets.
+
+```text
+Research task: Find the 2025–2026 pricing changes for the three largest managed vector database providers.
+Already known: we have their 2024 prices (attached). Don't research features, only pricing.
+Use: web search, official pricing pages preferred. Spend at most ~10 searches.
+Return: a table of provider, plan, old price, new price, effective date, source URL. Note anything uncertain.
+```
+
+## 4. Communication and shared state
+
+- **Through the orchestrator** (hub and spoke): sub-agents return results to the lead. It's simple and debuggable, so prefer it.
+- **Shared artifacts:** sub-agents write to files, a shared document or a database, and return **references** ("results in /work/analysis.csv"), so large outputs don't pass through the lead's context.
+- **Shared memory or blackboard:** agents read and write a common store. That's flexible, but risks conflicts and confusion. Use clear ownership of sections.
+- **Avoid chatty peer-to-peer messaging** between many agents. Coordination overhead grows quickly, and behaviour becomes hard to reason about.
+
+## 5. Costs and failure modes
+
+| Problem | Why it happens | Mitigation |
+|---|---|---|
+| **Token multiplication** | Each agent has its own context, prompts and tool calls; multi-agent systems commonly use several times the tokens of a single agent | Use only for high-value tasks; cheaper models for sub-agents; effort limits |
+| **Duplicated work** | Sub-agents with overlapping or vague tasks | Clear boundaries in specs; the orchestrator tracks what's assigned |
+| **Conflicting outputs** | Parallel agents make incompatible decisions (two coding agents edit the same file) | Partition work cleanly; serialise conflicting writes; a final integration step |
+| **Lost context** | Handoffs and summaries drop key details | Structured handoff summaries; shared artifacts |
+| **Error amplification** | The orchestrator trusts a wrong sub-agent result | Ask for evidence and sources; verify critical claims; cross-check |
+| **Hard debugging** | Many interleaved traces | Hierarchical tracing with parent and child spans per agent |
+| **Unbounded spawning** | Agents spawning agents recursively | Depth and count limits; global budgets |
+
+**Parallel writes are dangerous; parallel reads are easy.** Multi-agent designs work best when sub-agents **gather or analyse** in parallel, and a single agent **acts** (writes code, sends messages) based on the combined results.
+
+## 6. Agent-to-agent protocols
+
+As agents built by different teams or vendors need to cooperate, open protocols have emerged for **agent-to-agent** communication: discovering another agent's capabilities, sending it tasks, and receiving results, possibly long-running. They complement **MCP**, which standardises how agents connect to **tools and data** (see the [MCP track](/learn/mcp/)). Inside one system, simply calling sub-agents as tools is usually enough. Cross-organisation agent collaboration is where such protocols matter.
+
+## 7. Design guidelines
+
+1. **Start single-agent.** Add sub-agents for a specific measured reason: context overflow, latency from sequential research, or permission separation.
+2. **Hierarchical over peer-to-peer.**
+3. **Specify sub-tasks carefully**, with boundaries and output formats.
+4. **Parallelise reads; centralise writes.**
+5. **Return compact results and references**, not raw dumps.
+6. **Budget everything:** depth, count, tokens, time.
+7. **Trace hierarchically**, and **evaluate end to end** against a single-agent baseline. See [evaluating agents](/learn/agents/agent-evaluation/).
+
+<Callout type="interview">
+Interviewers like hearing the **reasons and the costs**: "I'd use an orchestrator with sub-agents when the task needs broad parallel exploration or would overflow one context. Sub-agents get clear specs and return concise findings. Reads run in parallel, but one agent performs writes. It costs several times the tokens, so I'd verify it beats a single agent on our evals."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Multi-agent "teams" with personas but no mechanical reason to exist.
+- Vague delegation ("research X") leading to duplicated, shallow work.
+- Parallel agents writing to the same resources.
+- Handoffs that drop context.
+- No budgets, so agents spawn agents without limit.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which is the strongest reason to use a sub-agent?", options: ["It sounds sophisticated", "To isolate messy exploration in a fresh context and return a concise summary", "To add personas", "To avoid writing prompts"], answer: 1, explanation: "Context isolation is a major practical benefit." },
+  { q: "What should a sub-task spec include?", options: ["Only a one-word topic", "Objective, context, boundaries, tools, output format and effort guidance", "The orchestrator's full history", "Nothing; sub-agents figure it out"], answer: 1, explanation: "Sub-agents start without context; specs prevent duplicated or off-target work." },
+  { q: "Why parallelise reads but centralise writes?", options: ["Writes are slower", "Parallel writers make conflicting changes; parallel readers don't interfere", "Reads cost nothing", "It's required by MCP"], answer: 1, explanation: "Conflicting actions are a key multi-agent failure mode." },
+  { q: "What's a typical cost of multi-agent systems compared with a single agent?", options: ["Fewer tokens", "Several times more tokens, plus coordination complexity", "No difference", "Lower latency always"], answer: 1, explanation: "Each agent has its own context and calls." }
+]} />
+
+## Related
+
+- [Workflow patterns](/learn/agents/workflow-patterns/) · [Memory & context](/learn/agents/memory/) · [Agent security](/learn/agents/agent-security/) · [Evaluating agents](/learn/agents/agent-evaluation/) · [MCP track](/learn/mcp/)
