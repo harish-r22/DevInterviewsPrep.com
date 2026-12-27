@@ -1,0 +1,159 @@
+---
+title: Design Harmful Content Detection
+description: An ML design for detecting policy-violating content on a social platform, covering the objective (prevalence of violating views) and per-policy framing, human labelling programs and label quality, multimodal models for text, images, video and audio, multi-task and multilingual classification, the enforcement pipeline (pre-publication, post-publication, demotion, human review), thresholds by severity, adversarial evasion, LLM-based classifiers, evaluation with prevalence and precision, appeals, and reviewer wellbeing.
+track: ml
+type: problem
+difficulty: hard
+tags: [content-moderation, classification, multimodal, human-review, integrity, multilingual]
+order: 105
+prompt: |
+  Design a system that detects harmful content (hate speech, violence, nudity, harassment, spam and misinformation) on a social platform where users post text, images and videos. About 500 million new posts are created per day in more than 50 languages. The system should catch violating content quickly, ideally before many people see it, while avoiding wrongful removal of legitimate posts.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Objective:** minimise **prevalence**, the share of content **views** that are violating, weighted by severity, while keeping **wrongful enforcement** (false positives) low. Speed matters: catching content before it spreads prevents most harm.
+- Frame it **per policy**: separate (or multi-task) classifiers for hate speech, violence, nudity, harassment and spam, each with its own **severity tiers** and **thresholds**: auto-remove at high confidence, **human review** in the middle, **demote** borderline content.
+- **Labels** come from trained human reviewers with detailed guidelines, quality audits and agreement checks, plus user reports and appeal outcomes. Labels are **expensive**, so prioritise them with **active learning**.
+- **Models** are **multimodal** and **multilingual**: text, image, video and audio encoders, fused for posts that combine them. Pretrained foundation models plus fine-tuning, and **LLM-based classifiers** that read policies, help with new and nuanced policies.
+- **Pipeline:** hash-matching for known content → fast classifiers at upload → **virality-aware** re-scoring as content spreads → human review queues prioritised by **severity × predicted reach** → enforcement, appeals and feedback into training.
+</TLDR>
+
+Content moderation is a high-stakes classification problem with **many classes**, **many languages and modalities**, **adversaries**, **scarce labels** and a **human review** system that's part of the design. See [problem framing](/learn/ml/problem-framing/).
+
+## 1. Functional requirements
+
+- Classify new posts (text, images, video, audio, links) for each policy category.
+- Act: **remove**, **restrict** (age-gate, reduce distribution), **demote** borderline content, **label** (warning screens), or **allow**.
+- Route uncertain or high-impact cases to **human review**.
+- Handle **user reports** and **appeals**.
+
+## 2. Non-functional requirements
+
+- **Speed:** score text and images within seconds of upload; videos within minutes. Re-score as content goes viral.
+- **Scale:** 500M posts/day (~6k/s average, peaks of 20k/s+), plus comments and messages where policy applies.
+- **Precision for auto-actions:** wrongful removals harm users and trust, so auto-removal needs very high precision.
+- **Coverage:** 50+ languages and many cultural contexts.
+- **Fairness:** consistent enforcement across languages, dialects and communities. Avoid over-flagging dialects or reclaimed terms.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| New posts | 500M/day | **~6k/s average, ~20k/s peak** |
+| Violating share | Under 1% for most policies | Millions of violating posts/day, very imbalanced per policy |
+| Human review capacity | e.g. 15,000 reviewers × ~400 decisions/day | **~6M reviews/day**, so the review queue must be prioritised |
+| Video processing | Sample frames + audio transcription | GPU-heavy; prioritise by predicted reach |
+
+## 4. ML problem framing
+
+- **Targets:** per policy, P(violates policy X) and, where defined, **severity** (for example graphic violence vs. mild violence).
+- **Prevalence metric:** violating views / total views, measured by **sampling** views and human-labelling them. It captures what users actually experience, and rewards catching high-reach content quickly.
+- **Decisions by severity and confidence:**
+
+| Score range | Low-severity policy (spam) | High-severity policy (graphic violence) |
+|---|---|---|
+| Very high confidence | Auto-remove | Auto-remove, account penalties |
+| Medium | Demote, or review if reach is high | **Priority human review** |
+| Low but non-trivial | Allow | Demote pending review if reach grows |
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  UP[New post] --> HASH[Hash matching<br/>known violating media]
+  HASH --> CLS[Fast classifiers<br/>text, image, multimodal]
+  CLS --> DEC{Decision by policy<br/>severity + confidence}
+  DEC -->|high| ACT[Auto-enforce<br/>remove, restrict]
+  DEC -->|medium| RQ[Review queue<br/>priority = severity x reach]
+  DEC -->|low| PUB[Publish<br/>with demotion if borderline]
+  PUB --> VIR[Virality monitor<br/>re-score as views grow]
+  VIR --> DEEP[Heavier models<br/>video, context, LLM classifier]
+  DEEP --> DEC
+  REP[User reports] --> RQ
+  RQ --> HUM[Human reviewers]
+  HUM --> ACT
+  HUM --> LBL[(Labels)]
+  ACT --> APP[Appeals] --> LBL
+  LBL --> TRAIN[Training + active learning] --> CLS
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Labels and human review
+
+- **Guidelines:** detailed, versioned policy definitions with examples and edge cases. Models can only be as consistent as the labels.
+- **Quality control:** multiple reviewers on a sample, **inter-annotator agreement**, expert audits, and calibration sessions. Track reviewer accuracy.
+- **Label sources:** reviewer decisions (the main source), **user reports** (noisy, but highlight what users find harmful), **appeal outcomes** (corrections of mistakes), and specialist teams for complex areas.
+- **Active learning:** send reviewers the items where labels are **most informative** (uncertain scores, disagreement between models, new languages or trends), not just random samples. Get the most model improvement per label.
+- **Reviewer wellbeing:** exposure to disturbing content is harmful. Blur by default, limit exposure, rotate tasks, and provide support, a genuine design requirement.
+
+### Deep dive 2: Multimodal, multilingual models
+
+- **Text:** multilingual transformer encoders fine-tuned per policy (or one multi-task model with per-policy heads). They handle code-mixing, slang and obfuscation ("h@te", spaced letters).
+- **Images:** vision encoders fine-tuned for nudity, violence, hate symbols and **text in images** (OCR, since memes carry text).
+- **Video:** sampled frames + audio transcription + on-screen text, aggregated over time.
+- **Fusion:** many violations exist only in combination: a benign image with a hateful caption. Multimodal models (joint encoders or late fusion of embeddings) capture this.
+- **Context:** the same words can be hateful or reclaimed, a news report or glorification. Add context features (author history, group or topic, surrounding comments) and higher-capacity models for borderline cases.
+- **Multi-task learning** shares representations across policies and languages, which helps low-resource languages. See [training pipelines](/learn/ml/training-pipelines/).
+
+### Deep dive 3: LLM-based classifiers
+
+Large language and multimodal models can classify content **by reading the policy itself**:
+- **Fast policy iteration:** when a new policy or crisis appears (a new harmful trend), an LLM given the policy text and examples can classify immediately, before enough labels exist to train a dedicated model.
+- **Nuance and explanations:** better at context, sarcasm and borderline cases, and can output a rationale for reviewers.
+- **Cost and latency:** too expensive to run on every post at scale, so use them on **escalated** or high-reach content, and to **generate labels** for training smaller, faster classifiers (distillation). See [fine-tuning](/learn/genai/fine-tuning/).
+- **Risks:** inconsistency and prompt-injection-style manipulation in the content itself. Keep humans and evaluation in the loop.
+
+### Deep dive 4: Speed, reach and prioritisation
+
+Harm scales with **views**. A violating post seen by 10 people matters less than one seen by 10 million.
+- **Pre-publication checks** for high-risk surfaces or accounts (new accounts, live streams), and **hash matching** of known violating media (perceptual hashes catch re-uploads, even when slightly altered).
+- **Virality-aware re-scoring:** as a post's view velocity grows, re-run heavier models and push it up the review queue.
+- **Review queue priority** = P(violation) × severity × predicted reach. That makes the most of limited reviewer capacity.
+- **Interim measures:** reduce distribution of high-risk, unreviewed content while it waits for review.
+
+### Deep dive 5: Adversaries and evasion
+
+- **Obfuscation:** misspellings, leetspeak, emojis, text rendered in images, audio-only content, coded language.
+- **Coordinated behaviour:** networks of accounts posting variants. Graph and behaviour signals (account age, posting patterns, shared infrastructure) complement content classifiers. See the graph ideas in [fraud detection](/learn/ml/fraud-detection/).
+- **Rapid adaptation:** frequent retraining, emergency rules and hash lists, LLM classifiers for new patterns, and monitoring of user-report trends as an early signal.
+- **Red-teaming:** internal teams generate adversarial variants to test robustness.
+
+### Deep dive 6: Evaluation
+
+- **Prevalence** (sampled, human-labelled views), the north-star metric, per policy and language.
+- **Proactive rate:** the share of actioned content caught by the system before any user report.
+- **Precision** of automated actions (audited samples) and **appeal overturn rates**, measuring wrongful enforcement.
+- **Recall** estimates on labelled samples, per policy, language and modality.
+- **Time to action** and **views before action** for violating content.
+- **Fairness:** error rates across languages, dialects and communities.
+- Offline per-policy PR curves pick operating points. Online, measure prevalence changes and appeal rates.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Classifiers for content types, human review for uncertain cases, precision and recall trade-offs |
+| Senior | Per-policy thresholds by severity, prevalence as the metric, multimodal fusion, hash matching, review prioritisation by reach, labelling quality and active learning |
+| Staff | Virality-aware pipelines, LLM classifiers for fast policy iteration and distillation, adversarial and coordinated behaviour, fairness across languages, appeals and reviewer wellbeing as design constraints |
+
+## Common mistakes
+
+- One generic "bad content" classifier instead of per-policy framing.
+- Measuring only precision and recall per post, ignoring **reach** (prevalence).
+- Text-only models, when memes and videos carry violations.
+- Treating human reviewers as infinite, with no prioritisation.
+- No appeals feedback loop.
+- Ignoring low-resource languages.
+
+<Quiz questions={[
+  { q: "Why is prevalence (violating views / total views) a better north-star than per-post accuracy?", options: ["It's easier to compute", "It reflects what users actually experience, weighting fast action on high-reach content", "It ignores false positives", "It's required by law everywhere"], answer: 1, explanation: "Harm scales with views, so reach matters." },
+  { q: "How should the human review queue be prioritised?", options: ["First in, first out", "By P(violation) × severity × predicted reach", "Alphabetically", "By author follower count only"], answer: 1, explanation: "Limited reviewer capacity should go where harm is greatest." },
+  { q: "A benign image with a hateful caption isn't caught by image or text models separately. What helps?", options: ["Bigger image model", "Multimodal fusion of image and text signals", "Removing captions", "Lower thresholds"], answer: 1, explanation: "Some violations exist only in combination." },
+  { q: "What's a key advantage of LLM-based classifiers for moderation?", options: ["They're the cheapest option", "They can apply a new policy from its text and examples quickly, before labelled data exists, and generate labels for smaller models", "They never make mistakes", "They replace human review"], answer: 1, explanation: "Fast policy iteration and distillation are their main value." }
+]} />
+
+## Related
+
+- [Problem framing](/learn/ml/problem-framing/) · [Feed ranking (integrity)](/learn/ml/feed-ranking/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Multimodal models](/learn/genai/multimodal/) · [Fraud detection](/learn/ml/fraud-detection/)

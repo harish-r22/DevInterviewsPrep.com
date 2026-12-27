@@ -33,3 +33,95 @@
     - **Latency:** a heavier model slowed the product down.
 
     Investigate by checking feature parity, slicing results by segment, and confirming that the offline metric correlates with online results historically.
+
+- id: bias-variance
+  q: Explain the bias–variance trade-off and how you'd diagnose each problem.
+  difficulty: easy
+  tags: [fundamentals]
+  answer: |
+    **Bias** is error from a model that's too simple (underfitting): training and validation error are both high. **Variance** is error from a model that's too sensitive to the training data (overfitting): training error is low, validation error is high.
+
+    Fix high bias with better features, more capacity, or less regularisation. Fix high variance with more data, regularisation (L1/L2, dropout, early stopping), a simpler model, or fewer noisy features. Diagnose by comparing training and validation curves, using time-based splits for temporal data.
+
+- id: roc-vs-pr-auc
+  q: When would you prefer PR-AUC over ROC-AUC?
+  difficulty: medium
+  tags: [metrics]
+  answer: |
+    When positives are **rare** (fraud, abuse, rare diseases). ROC-AUC uses the false positive rate, whose denominator is the huge number of negatives, so many false positives barely move it and the curve looks excellent. PR-AUC uses precision, which directly reflects how many flagged items are actually positive. Use ROC-AUC for roughly balanced problems, and log loss when calibrated probabilities matter.
+
+- id: two-tower
+  q: How does a two-tower retrieval model work, and why is it used for candidate generation?
+  difficulty: medium
+  tags: [recommendations, retrieval]
+  answer: |
+    A user tower and an item tower each map features to embeddings, and affinity is their dot product. It's trained contrastively on positive user–item pairs, with in-batch negatives (corrected for popularity) and hard negatives.
+
+    Item embeddings are precomputed and indexed in an ANN index, so serving computes one user embedding and does a fast nearest-neighbour search over millions of items: high recall within milliseconds. Content features in the item tower help with new items.
+
+- id: position-bias
+  q: What is position bias in ranking data, and how do you handle it?
+  difficulty: medium
+  tags: [ranking, data]
+  answer: |
+    Users click higher positions more, regardless of relevance, so click logs confound relevance with position. Training naively teaches the model "whatever was ranked high is good", reinforcing the old ranking.
+
+    Handle it by including position as a training feature (set to a constant at serving), estimating examination probabilities with click models or small randomisation experiments, inverse propensity weighting, and evaluating with human judgments or interleaving.
+
+- id: training-serving-skew
+  q: What is training–serving skew, and how do you prevent it?
+  difficulty: medium
+  tags: [features, mlops]
+  answer: |
+    The model sees different feature values or definitions in production than in training: different code paths, time windows, stale data, or leakage in training.
+
+    Prevent it with a feature store that serves the same definitions offline (point-in-time correct) and online, by logging served features and training on them, with shared transformation code, and by monitoring feature distributions in serving against training.
+
+- id: cold-start
+  q: How do you handle cold start for new users and new items in a recommender?
+  difficulty: medium
+  tags: [recommendations]
+  answer: |
+    **New items:** content-based embeddings (text, image, audio) in the item tower, creator or category priors, and guaranteed exploration impressions with fast real-time engagement features.
+
+    **New users:** popular and trending items by region and language, onboarding interest selection, context signals (device, referrer), and session-based models that adapt from the first few interactions.
+
+- id: calibration-downsampling
+  q: You downsampled negatives to 10% when training a CTR model. What must you do before using its predictions in an auction?
+  difficulty: hard
+  tags: [calibration, ads]
+  answer: |
+    Correct the probabilities. The model is inflated because negatives were under-represented: with sampling rate w = 0.1, `p = p' / (p' + (1 − p') / w)`. Then check calibration on fresh, un-downsampled data, and fit a calibration layer (isotonic or Platt) if needed. Monitor calibration by segment, since auctions use bid × pCTR, so miscalibration misprices ads.
+
+- id: fraud-labels
+  q: What makes labels hard in fraud detection, and how do you deal with it?
+  difficulty: hard
+  tags: [fraud, labels]
+  answer: |
+    - **Delay:** chargebacks arrive weeks to months later. Train on matured data, and use early proxies (review outcomes, reports) for recent periods.
+    - **Noise:** friendly fraud, and unreported fraud.
+    - **Selection bias:** blocked transactions never get outcomes. Keep a small random control slice, or step-up instead of block.
+
+    Monitor with prediction distributions and human-reviewed samples while labels mature, and evaluate in dollars at the chosen thresholds.
+
+- id: ab-test-design
+  q: How would you design an online A/B test for a new ranking model?
+  difficulty: medium
+  tags: [experimentation]
+  answer: |
+    - Define a primary metric tied to the goal (for example watch time or conversions per user), plus guardrails (latency, revenue, complaints, negative feedback).
+    - Randomise by user (or by cluster if network effects exist).
+    - Compute sample size from variance and the minimum detectable effect.
+    - Run full weekly cycles without peeking, or use sequential methods.
+    - Check sample ratio mismatch, and analyse by segment.
+
+    Consider interleaving for faster ranker screening, and long-term holdouts for retention effects.
+
+- id: content-moderation-design
+  q: How would you prioritise human review for content moderation?
+  difficulty: medium
+  tags: [moderation]
+  answer: |
+    Rank the queue by expected harm: P(violation) × policy severity × predicted reach (view velocity). Auto-act on very high-confidence cases, demote risky unreviewed content while it waits, and use active learning to send reviewers the most informative items for training.
+
+    Measure prevalence (violating views), proactive rate, time to action and appeal overturn rates, and protect reviewer wellbeing.

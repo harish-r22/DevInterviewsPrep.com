@@ -1,0 +1,153 @@
+---
+title: Design Search Ranking
+description: An ML design for ranking search results on a product or content platform, covering query understanding, multi-stage retrieval (lexical, semantic, hybrid), learning-to-rank with pointwise, pairwise and listwise objectives, relevance labels from human judgments and clicks, position bias and click models, query-document features, personalisation, evaluation with nDCG and online interleaving, latency budgets, and handling rare and new queries.
+track: ml
+type: problem
+difficulty: hard
+tags: [search, learning-to-rank, ndcg, query-understanding, hybrid-search, position-bias]
+order: 103
+prompt: |
+  Design the search ranking system for an e-commerce marketplace with 100 million products. Users type queries like "running shoes for flat feet" or "iphone 15 case"; the system must return the most relevant products, ranked, within 200 ms. The business wants more successful searches (clicks followed by purchases) while keeping results relevant and trustworthy.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Pipeline:** **query understanding** (spelling, normalisation, intent and category, attribute extraction) → **retrieval** (lexical BM25 + semantic embeddings, hybrid, ~1,000 candidates) → **learning-to-rank** (a GBDT or neural ranker over query–product features) → **re-ranking** (business rules, diversity, sponsored slots).
+- **Labels:** combine **human relevance judgments** (graded, high quality, expensive) with **behavioural signals** (clicks, add-to-cart, purchases), corrected for **position bias** with click models or randomisation.
+- **Learning-to-rank:** pointwise (predict relevance per item), **pairwise** (item A above B) or **listwise** (optimise nDCG directly). LambdaMART-style GBDTs remain a strong default; neural cross-encoders help for semantic matching.
+- **Features:** text match (BM25 by field), semantic similarity, product quality (ratings, reviews, returns), popularity and conversion rate for this query, price, availability, and personalisation signals.
+- **Evaluate** with **nDCG@k** on judged queries, plus online metrics: search conversion rate, zero-result rate, query reformulation rate. Use **interleaving** for sensitive ranker comparisons.
+</TLDR>
+
+Search differs from feed recommendations because there's an **explicit query**: relevance to the user's stated intent comes first, and personalisation adjusts it. See [hybrid search](/learn/rag/hybrid-search/) and [reranking](/learn/rag/reranking/) for the retrieval mechanics shared with RAG.
+
+## 1. Functional requirements
+
+- Given a query (plus user and context), return ranked products with pagination.
+- Support filters and facets (brand, size, price range) and sorting options.
+- Handle misspellings, synonyms, and natural-language queries.
+
+**Out of scope:** indexing infrastructure (see [post search](/learn/hld/post-search/)), autocomplete, sponsored ad ranking (see [ad click prediction](/learn/ml/ad-click-prediction/)).
+
+## 2. Non-functional requirements
+
+- **Latency:** ~200 ms end to end (retrieval ~50 ms, ranking ~80 ms).
+- **Scale:** ~20k queries/s at peak; 100M products; frequent catalogue updates (price, stock).
+- **Relevance first:** irrelevant results erode trust even if they'd convert sometimes.
+- **Freshness:** new products and stock changes reflected within minutes.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Queries | ~20k/s at peak, ~6k/s on average | **~500M queries/day** |
+| Candidates ranked | ~1,000 retrieved, ~300 ranked by the heavy model | **~6M rankings/s** at peak |
+| Query distribution | A few thousand head queries cover a large share of traffic; a long tail of rare queries | Caching helps the head; models must generalise to the tail |
+| Judged data | Human labels for ~10k–100k queries | High-quality evaluation and training set |
+
+## 4. ML problem framing
+
+- **Target:** graded relevance of a product to a query (for example 0 irrelevant, 1 partially relevant, 2 relevant, 3 exact match), combined with predicted **engagement** (click, add-to-cart, purchase) for ordering among relevant results.
+- **Labels:**
+  - **Human judgments:** raters label (query, product) pairs with guidelines. They're unbiased by position, and essential for evaluation, but expensive.
+  - **Behavioural:** clicks, add-to-cart, purchases from search logs. They're abundant, but biased by **position** (top results get clicked more) and **presentation** (images, prices).
+- **Debiasing clicks:** click models estimate P(examined | position) separately from P(relevant), using result randomisation on a small slice of traffic, or position as a training feature.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  Q[Query + user + context] --> QU[Query understanding<br/>spell, normalise, intent,<br/>category, attributes]
+  QU --> LEX[Lexical retrieval<br/>BM25 on title, brand, attributes]
+  QU --> SEM[Semantic retrieval<br/>query and product embeddings, ANN]
+  LEX --> FUSE[Fusion + filters<br/>stock, region, facets]
+  SEM --> FUSE
+  FUSE --> LTR[Learning-to-rank<br/>~1,000 to ranked list]
+  FS[(Features: product quality,<br/>query-product stats, user)] --> LTR
+  LTR --> RR[Re-ranking<br/>diversity, rules, sponsored slots]
+  RR --> RES[Results page]
+  RES -- impressions, clicks, purchases --> LOGS[(Search logs)]
+  LOGS --> TRAIN[Training + click models] --> LTR
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Query understanding
+
+- **Spelling correction and normalisation:** "iphne 15 cse" becomes "iphone 15 case"; lower-casing, unit normalisation ("10 inch" / "10in").
+- **Intent and category classification:** predict the product category ("running shoes" → Footwear > Running) to boost or filter retrieval.
+- **Attribute extraction:** "red nike running shoes size 10" → brand: Nike, colour: red, size: 10, which become structured filters or boosts.
+- **Query expansion:** synonyms and related terms ("sneakers" ↔ "trainers").
+- An LLM or smaller fine-tuned model can do rich parsing for long natural-language queries, with caching for frequent ones. See [query transformation](/learn/rag/query-transformation/).
+
+### Deep dive 2: Hybrid retrieval
+
+- **Lexical (BM25)** with field boosts (title > brand > description): precise for model numbers and brands ("iphone 15 pro max case").
+- **Semantic** two-tower embeddings (query tower and product tower, trained on query–purchase pairs): catches paraphrases and intent ("shoes for flat feet" → stability running shoes).
+- **Fuse** with reciprocal rank fusion or a learned combination, then apply **filters** (in stock, ships to the user's region, selected facets). See [hybrid search](/learn/rag/hybrid-search/).
+- Measure **recall@1000** of retrieval against judged relevant products.
+
+### Deep dive 3: Learning-to-rank
+
+| Approach | Loss | Notes |
+|---|---|---|
+| **Pointwise** | Regress or classify each product's relevance | Simple; doesn't optimise ordering directly |
+| **Pairwise** | Penalise mis-ordered pairs (A more relevant than B) | Good fit for ranking; RankNet-style |
+| **Listwise** | Optimise a list metric like nDCG (LambdaRank/LambdaMART gradients) | Usually best for search; **LambdaMART GBDTs** are a strong, widely used default |
+
+**Features** (hundreds):
+- **Text match:** BM25 per field, term coverage, exact phrase match, attribute matches (brand, colour, size).
+- **Semantic:** embedding similarity; a **cross-encoder** score for the top ~50 (expensive but precise).
+- **Product quality:** rating, review count, return rate, seller reliability, image quality.
+- **Behavioural (query–product):** historical CTR and conversion **for this query** (smoothed, debiased), and for similar queries.
+- **Commercial:** price relative to the category median, discount, delivery speed, stock level.
+- **Personalisation:** the user's brand affinity, size, price sensitivity, past purchases (lightly weighted: the query dominates).
+
+**Multi-objective:** combine relevance and conversion predictions so that **irrelevant but popular** products don't rise. For example, require a minimum predicted relevance before engagement can boost an item.
+
+### Deep dive 4: Rare, new and zero-result queries
+
+- **Tail queries** have no behavioural history. Rely on text and semantic features, and on behavioural features of **similar** queries (via query embeddings).
+- **New products** lack engagement data: use content features, seller priors and exploration slots.
+- **Zero results:** relax filters, apply spelling correction and query rewriting, fall back to semantic retrieval, and suggest alternatives. Track the zero-result rate as a key metric.
+
+### Deep dive 5: Evaluation
+
+- **Offline:** **nDCG@10** on human-judged queries (stratified by head, torso and tail), MRR for navigational queries, recall@k for retrieval. Analyse by query category.
+- **Online:** search **conversion rate** (searches leading to purchase), **click-through**, **zero-result rate**, **query reformulation rate** (users rephrasing means a failed search), time to first click, and revenue per search, with latency guardrails.
+- **Interleaving** (mixing results from two rankers in one list) detects ranking improvements with far less traffic than A/B tests. Use it to screen candidates, then confirm with an A/B test.
+- **Human side-by-side** evaluation of rankers for qualitative checks on sensitive query types.
+
+### Deep dive 6: Serving
+
+- **Caching** results for head queries (with short TTLs, since prices and stock change), and personalised re-ranking on top.
+- **Cascade:** cheap features and model on 1,000 candidates; expensive features and a cross-encoder on the top 50–100.
+- **Catalogue freshness:** stream price and stock updates into the index and feature store, so out-of-stock products are filtered within minutes.
+- **Fallback:** if the ranker times out, return the fused retrieval order.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Retrieval then ranking, text-match features, click-based labels, nDCG |
+| Senior | Query understanding, hybrid lexical and semantic retrieval, learning-to-rank losses, position-bias correction, human judgments vs. clicks, tail and zero-result handling |
+| Staff | Multi-objective relevance vs. conversion, interleaving and judged evaluation strategy, cascade cost design, freshness of catalogue signals, query-category analysis and long-term trust |
+
+## Common mistakes
+
+- Training on raw clicks without position-bias correction.
+- Semantic-only retrieval, which misses exact model numbers and brands.
+- Letting popularity override relevance.
+- Ignoring tail and zero-result queries.
+- Evaluating only with online CTR, with no judged relevance set.
+
+<Quiz questions={[
+  { q: "Why combine human relevance judgments with click data?", options: ["Clicks are always wrong", "Judgments are unbiased and high-quality but scarce; clicks are abundant but position-biased, so each covers the other's weakness", "Judgments are free", "To avoid nDCG"], answer: 1, explanation: "Use judgments for evaluation and calibration, clicks for scale." },
+  { q: "Which learning-to-rank approach optimises list metrics like nDCG most directly?", options: ["Pointwise regression", "Listwise (LambdaMART-style)", "k-means", "Linear regression on price"], answer: 1, explanation: "Listwise gradients target the ranking metric." },
+  { q: "What does a rising query reformulation rate suggest?", options: ["Better results", "Users aren't finding what they want and are rephrasing", "Lower latency", "More purchases"], answer: 1, explanation: "Reformulation is a classic failed-search signal." },
+  { q: "Why use interleaving for ranker comparisons?", options: ["It's required", "Mixing two rankers' results in one list detects preference differences with much less traffic than A/B tests", "It removes position bias completely", "It measures latency"], answer: 1, explanation: "Interleaving is far more sensitive for ranking changes." }
+]} />
+
+## Related
+
+- [Hybrid search](/learn/rag/hybrid-search/) · [Reranking](/learn/rag/reranking/) · [Query transformation](/learn/rag/query-transformation/) · [Post search (HLD)](/learn/hld/post-search/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Elasticsearch](/learn/hld/elasticsearch/)

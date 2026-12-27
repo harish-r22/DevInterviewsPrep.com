@@ -1,0 +1,168 @@
+---
+title: Design Payment Fraud Detection
+description: An ML design for real-time payment fraud detection, covering the cost-based objective and tiered decisions (approve, challenge, review, block), delayed and noisy chargeback labels, extreme class imbalance, velocity and behavioural features from streaming aggregates, graph features for fraud rings, gradient-boosted trees vs. sequence models, a rules engine alongside ML, adversarial adaptation and concept drift, explainability, evaluation in dollars, and sub-100 ms serving.
+track: ml
+type: problem
+difficulty: hard
+tags: [fraud-detection, imbalanced-data, streaming-features, gbdt, graph, real-time]
+order: 104
+prompt: |
+  Design a fraud detection system for an online payment platform processing 10,000 transactions per second at peak. For each card payment, decide in under 100 ms whether to approve it, ask for extra verification, or block it. Fraud is rare (about 0.1% of transactions) but costly, and blocking legitimate customers also hurts revenue and trust. Fraud patterns change as attackers adapt.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Objective:** minimise **total cost** = fraud losses + friction costs (declined good customers, step-up abandonment, review costs). Decisions are **tiered by score**: approve, **step-up authentication**, manual review, block.
+- **Labels:** **chargebacks** with fraud reason codes, which arrive **weeks to months** later, plus faster signals (confirmed fraud reports, manual review outcomes). Handle **delay**, **noise** and **selection bias** (blocked transactions never get labels).
+- **Features:** transaction details, **velocity** aggregates over many windows (per card, device, IP, email, merchant), **behavioural deviation** from the user's history, device and network signals, and **graph** features linking entities into fraud rings, computed in real time with streaming.
+- **Model:** **gradient-boosted trees** as the core (tabular, fast, explainable), optionally plus sequence or graph models, alongside a **rules engine** for hard policies and rapid response.
+- **Adversarial drift:** fraudsters adapt, so retrain frequently, monitor by segment, keep a random **control** slice to collect unbiased labels, and evaluate in **dollars** (losses vs. friction), not just AUC.
+</TLDR>
+
+Fraud detection combines **extreme imbalance**, **delayed labels**, **adversaries**, **real-time features** and **hard latency limits**: a rich interview topic. See [payment system](/learn/hld/payment-system/) for where this sits in the payment flow.
+
+## 1. Functional requirements
+
+- Score every transaction **before authorisation** and return a decision: approve, challenge (3-D Secure, one-time code), send to review, or decline.
+- Provide **reason codes** for decisions (for analysts, disputes and regulators).
+- Let fraud analysts write **rules** and review queued cases.
+
+## 2. Non-functional requirements
+
+- **Latency:** under 100 ms p99 for the full decision.
+- **Throughput:** 10,000 transactions/s at peak.
+- **Availability:** checkout can't wait for fraud scoring. If the model fails, fall back to rules with conservative limits.
+- **Explainability and compliance:** reasons for declines; fair treatment; audit trails.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Transactions | 10k/s peak, ~300M/day | |
+| Fraud | 0.1% | **~300k fraudulent transactions/day** |
+| Training positives | Months of history | Millions of positives vs. billions of negatives; downsample negatives |
+| Velocity features | ~50 counters × several entity types × several windows | Hundreds of streaming aggregates updated per transaction |
+| Feature lookups per decision | Card, device, IP, email, merchant aggregates | ~10 key-value reads within a few ms |
+
+## 4. ML problem framing
+
+**Target:** P(transaction is fraud), where fraud is confirmed by a chargeback with a fraud reason code, or by investigation, within ~90 days.
+
+**Decision by expected cost:**
+
+```text
+cost(block a good transaction)   ≈ lost margin + customer churn risk   (e.g. $8)
+cost(approve a fraudulent one)   ≈ transaction amount + chargeback fee (e.g. $120 + $15)
+cost(step-up challenge)          ≈ abandonment rate × lost margin + friction (e.g. $1)
+
+choose the action with the lowest expected cost given p = P(fraud) and the amount
+```
+
+Higher amounts justify stricter thresholds. Thresholds can differ by merchant, region and payment method.
+
+**Labels and their problems:**
+- **Delayed:** chargebacks arrive 30–90+ days later. Recent data is mostly unlabelled.
+- **Noisy:** "friendly fraud" (genuine customers disputing purchases) mixed with true fraud; some fraud never reported.
+- **Selection bias:** transactions the old system **blocked** never get outcomes, so we don't know if they were fraud. Keep a tiny **random control** slice, approved despite moderate scores within risk limits, or with step-up instead of block, to get unbiased labels.
+- **Faster proxies:** manual review decisions, customer fraud reports, issuer alerts, used for early monitoring and some training.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  TX[Payment request] --> FS[Fraud scoring service]
+  FS --> RT[(Real-time feature store<br/>velocity counters, profiles)]
+  FS --> GR[(Graph features<br/>linked entities)]
+  FS --> RULES[Rules engine<br/>hard policies, blocklists]
+  FS --> MODEL[GBDT model<br/>+ optional sequence model]
+  MODEL --> DEC[Decision layer<br/>cost-based thresholds]
+  RULES --> DEC
+  DEC -->|approve / challenge / review / block| PAY[Payment flow]
+  DEC --> RQ[Review queue<br/>analysts]
+  TX --> STREAM[[Event stream]] --> AGG[Streaming aggregation<br/>update counters] --> RT
+  CB[Chargebacks, reports,<br/>review outcomes] --> LBL[Label pipeline] --> TRAIN[Training<br/>frequent retrains] --> MODEL
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Features that catch fraud
+
+| Feature family | Examples |
+|---|---|
+| **Transaction** | Amount, currency, merchant category, card-present or not, time of day |
+| **Velocity** | Transactions per card in the last 1 min, 1 h and 24 h; distinct cards per device in the last 24 h; amount sum per IP per hour; failed attempts per email |
+| **Behavioural deviation** | Amount vs. this card's typical amount (z-score); new merchant category for this user; unusual hour; distance from usual locations |
+| **Device and network** | Device fingerprint age, emulator or VPN signals, IP reputation, IP-to-billing-country mismatch |
+| **Account** | Account age, recent password or email changes, shipping address newly added |
+| **Graph** | Number of cards linked to this device, email or shipping address; proximity to known fraudulent entities |
+
+**Velocity features** are among the most powerful: a stolen card is often used rapidly across merchants, and fraud rings reuse devices and addresses.
+
+### Deep dive 2: Real-time feature computation
+
+- Every transaction is published to an **event stream**. **Stream processors** update counters for each entity (card, device, IP, email, merchant) over sliding windows. See [Flink](/learn/hld/flink/) and [Kafka](/learn/hld/kafka/).
+- Counters live in a low-latency store (Redis or a key-value store), readable in ~1–2 ms. See [Redis](/learn/hld/redis/).
+- **Consistency matters:** the current transaction must be counted **after** scoring (or explicitly excluded), so training features (computed point-in-time from logs) match serving features. Mismatches here are a classic source of training–serving skew. See [data & features](/learn/ml/data-and-features/).
+- **Burst protection:** an attacker testing 1,000 cards in a minute must be visible within seconds, which streaming makes possible and batch features miss.
+
+### Deep dive 3: Model choice
+
+- **Gradient-boosted trees** are the backbone: excellent on tabular features, handle missing values, fast (sub-millisecond inference), and explainable (SHAP reason codes). See [core concepts](/learn/ml/core-concepts/).
+- **Sequence models** over a card's or user's recent transactions can capture patterns that aggregates miss, and their outputs can feed the GBDT as features.
+- **Graph models** (link analysis, graph neural networks) detect **fraud rings**: clusters of accounts sharing devices, cards and addresses. These are often computed asynchronously, with scores stored as features.
+- **Imbalance:** downsample legitimate transactions, weight by amount (big frauds matter more), and **recalibrate** probabilities for cost-based decisions.
+
+### Deep dive 4: Rules and ML together
+
+- **Rules engine:** blocklists, sanctions screening, hard limits ("no more than 5 cards per device per day"), and **emergency rules** analysts deploy within minutes when a new attack appears.
+- **ML** handles the nuanced, high-dimensional patterns.
+- **Combination:** rules can override (hard block), modify thresholds, or add features (rule hits as model inputs).
+- Rules also serve as the **fallback** if the model service fails.
+
+### Deep dive 5: Adversaries and drift
+
+- Fraudsters **probe** the system: small test transactions, then larger ones; switching merchants, devices and geographies when blocked.
+- **Retrain frequently** (weekly or daily) on the latest labelled data, with early-proxy labels for recent weeks.
+- **Monitor** score distributions, approval rates and fraud rates **by segment** (merchant, region, payment method, new vs. existing customers). An attack often hits one segment first.
+- **Analyst feedback loop:** analysts label emerging patterns quickly, which feeds rules immediately and models at the next retrain.
+- **Holdout / control slices** keep labels unbiased as the model blocks more. See [monitoring & MLOps](/learn/ml/monitoring-and-mlops/).
+
+### Deep dive 6: Evaluation and explainability
+
+- **Offline:** PR-AUC, recall at a fixed false-positive rate, and especially **dollar-weighted metrics**: fraud dollars caught vs. good-customer dollars declined, at the chosen thresholds. Use a time-split holdout, accounting for label maturity.
+- **Online:** A/B or champion–challenger tests on fraud loss rate, approval rate, step-up rate, customer complaints and conversion, run long enough for chargebacks to mature (or using early proxies with caution).
+- **Explainability:** per-decision **reason codes** (top SHAP features: "unusual amount for this card; new device; high velocity from this IP"), for analysts, customer support, disputes and regulators. Check **fairness**: decline rates across regions and customer groups, avoiding proxies for protected attributes.
+
+### Serving within 100 ms
+
+- Parallel feature fetches (~10 ms), GBDT inference (~1–5 ms), rules (~5 ms), and the decision layer. That leaves headroom for network and the slow tail.
+- **Fail safe:** on timeout, use the rules-only decision with conservative limits, and log for later review.
+- **Shadow** new models on live traffic before they make decisions.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Binary classifier on transaction features, imbalance handling, precision/recall, threshold choice |
+| Senior | Cost-based tiered decisions, delayed and biased labels, real-time velocity features via streaming, GBDT plus rules, frequent retraining, explainability |
+| Staff | Selection bias and control slices, adversarial dynamics and segment monitoring, graph and fraud-ring detection, dollar-weighted evaluation with label maturity, training–serving consistency of streaming features, fail-safe architecture |
+
+## Common mistakes
+
+- Accuracy as the metric.
+- A single threshold with only approve or decline (no step-up or review).
+- Ignoring label delay, and training on immature recent data as if all negatives were clean.
+- Batch-only features that miss rapid bursts.
+- No rules engine for fast response, and no fallback.
+- Evaluating in AUC instead of dollars and customer impact.
+
+<Quiz questions={[
+  { q: "Why use tiered decisions (approve, challenge, review, block) instead of a single threshold?", options: ["It's simpler", "Different score ranges have different expected costs; step-up and review handle the uncertain middle with less friction than blocking", "Regulations forbid blocking", "Models can't produce scores"], answer: 1, explanation: "Cost-based actions minimise total losses plus friction." },
+  { q: "What's the selection-bias problem with fraud labels?", options: ["Labels arrive instantly", "Transactions the system blocked never get outcomes, so future training lacks labels for them", "All labels are fraud", "Chargebacks are fake"], answer: 1, explanation: "A small control slice provides unbiased outcomes." },
+  { q: "Which feature type is especially powerful for catching stolen card usage?", options: ["Card colour", "Real-time velocity counters (e.g. transactions per card per hour, cards per device)", "Merchant logo", "Day of month only"], answer: 1, explanation: "Fraud often shows up as rapid, repeated activity." },
+  { q: "How should fraud models be evaluated for the business?", options: ["Accuracy", "Dollar-weighted outcomes: fraud losses prevented vs. good transactions declined, plus friction metrics", "Training loss only", "Model size"], answer: 1, explanation: "The objective is total cost, not classification accuracy." }
+]} />
+
+## Related
+
+- [Payment system (HLD)](/learn/hld/payment-system/) · [Data & features](/learn/ml/data-and-features/) · [Core concepts (imbalance)](/learn/ml/core-concepts/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/) · [Flink](/learn/hld/flink/) · [Redis](/learn/hld/redis/)
