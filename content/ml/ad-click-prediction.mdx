@@ -1,0 +1,156 @@
+---
+title: Design Ad Click Prediction
+description: An ML design for predicting ad click-through rate in an ad auction, covering why calibrated pCTR drives auction ranking and pricing, labels and attribution windows, extreme-scale sparse features and embeddings, model evolution from logistic regression to deep CTR models, negative downsampling and recalibration, delayed conversions, online learning for freshness, cold start for new ads, evaluation with log loss and calibration plus revenue experiments, and serving under strict latency.
+track: ml
+type: problem
+difficulty: hard
+tags: [ads, ctr-prediction, calibration, sparse-features, online-learning, auctions]
+order: 102
+prompt: |
+  Design the click-through-rate (CTR) prediction system for an online advertising platform. For every ad request (a user viewing a page or feed), the system must estimate the probability that the user clicks each candidate ad, so the auction can rank ads and set prices. There are 10 million active ads, about 1 million ad requests per second at peak, and a 50 ms budget for scoring. Advertisers pay per click.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The auction ranks ads by **expected value**, roughly **bid × pCTR** (× quality), and prices depend on it. So predictions must be **well-calibrated probabilities**, not just a good ranking. **Log loss** and **calibration** are the core offline metrics.
+- **Labels:** impression → click within a short window (minutes), with deduplication and bot filtering. **Conversions** (purchases) are delayed and need separate models with delay handling.
+- **Features** are massive and **sparse**: user, ad, advertiser, campaign, placement and context IDs, plus their **crosses**. Models evolved from **logistic regression with hashed feature crosses** to **deep CTR models** with embeddings and explicit interaction layers.
+- **Negative downsampling** keeps training tractable (CTRs are ~1%), and predictions must then be **recalibrated**. **Online or frequent incremental training** keeps the model fresh as ads and campaigns change constantly.
+- **Cold start:** new ads use advertiser, creative-content and category features, plus exploration. **Serving** must score hundreds of candidate ads in milliseconds, at around a million requests per second.
+</TLDR>
+
+CTR prediction is where ML meets money directly: a 1% improvement in log loss can mean large revenue changes, and **miscalibration costs advertisers or the platform**. It's a favourite question for ads and marketplace teams.
+
+## 1. Functional requirements
+
+- For each ad request with candidate ads (after targeting and budget filters), predict **pCTR** for each ad.
+- Feed predictions into the **auction** (ranking and pricing).
+- Support new ads and campaigns immediately.
+
+**Out of scope:** targeting, budget pacing, bidding strategies, conversion prediction (mentioned), and the click aggregation pipeline (see [ad click aggregator](/learn/hld/ad-click-aggregator/)).
+
+## 2. Non-functional requirements
+
+- **Latency:** ~50 ms for scoring all candidates; tail latency matters because ad slots time out.
+- **Scale:** ~1M requests/s at peak × ~100–500 candidates each.
+- **Calibration:** predictions must match observed click rates, overall and by segment.
+- **Freshness:** campaigns launch and change constantly; models must adapt within hours or faster.
+- **Fairness and policy:** comply with ad policies and restrictions on sensitive targeting.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Scoring | 1M requests/s × 200 candidates | **200M predictions/s** |
+| Impressions | Roughly 1M/s × a few ads shown | **Hundreds of billions per day** |
+| Clicks | ~1% CTR | Billions per day; positives are rare |
+| Training data | Downsample negatives to 5–10% | Still tens of billions of examples a day |
+| Feature space | Billions of distinct IDs and crosses | Embedding tables of hundreds of GB to TB |
+
+**Takeaways:** the model must be cheap per prediction, sparse-feature friendly, and trained continuously on huge streams.
+
+## 4. ML problem framing
+
+- **Target:** P(click | impression, user, ad, context), with a click counted within a short window after the impression.
+- **Why calibration:** expected revenue per impression ≈ bid × pCTR. If pCTR is overestimated 2× for one advertiser, they win auctions they shouldn't, and pay prices that don't match value. Second-price-style pricing also depends on predicted values. **Ranking quality (AUC) isn't enough.**
+- **Labels:** impression logs joined with click logs (deduplicated, bot-filtered, with fraudulent clicks removed). Position and placement are recorded.
+- **Conversions:** advertisers often care about purchases. Conversion labels are **delayed** (hours to days) and sparse, so a separate pCVR model (with delayed-feedback techniques) combines with pCTR for conversion-optimised bidding.
+
+**Features:**
+- **User:** ad interaction history (embeddings of clicked categories and advertisers), demographics where allowed, device, location, time.
+- **Ad:** ad ID, campaign ID, advertiser ID, creative embeddings (image and text), landing page category, historical CTR (smoothed).
+- **Context:** page or app, placement and position, query (for search ads), surrounding content.
+- **Crosses:** user segment × ad category, placement × creative format, and so on. These are crucial for linear models, and learned by deep models.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  REQ[Ad request] --> TGT[Targeting + budget filters<br/>~200 candidate ads]
+  TGT --> FE[Feature assembly<br/>user, ad, context, crosses]
+  FS[(Online feature store)] --> FE
+  FE --> M[CTR model server<br/>embeddings + interaction layers]
+  M --> CAL[Calibration layer]
+  CAL --> AUC[Auction<br/>rank by bid × pCTR × quality,<br/>compute prices]
+  AUC --> SERVE[Serve winning ads]
+  SERVE -- impressions --> LOGS[(Impression logs)]
+  CLK[(Click logs)] --> JOIN[Streaming join<br/>impression + click]
+  LOGS --> JOIN
+  JOIN --> TRAIN[Continuous training<br/>incremental updates]
+  TRAIN --> M
+  TRAIN --> CAL
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Model evolution
+
+| Generation | Model | Notes |
+|---|---|---|
+| 1 | **Logistic regression** with hashed sparse features and hand-crafted crosses | Fast, well-calibrated, scales to billions of features; needs feature engineering |
+| 2 | **GBDT features + LR**, or factorisation machines | Trees or factorised pairwise interactions learn crosses automatically |
+| 3 | **Deep CTR models**: embeddings for all sparse IDs, plus explicit interaction layers (cross networks, factorisation-style layers) alongside an MLP | Learns high-order interactions; the current standard |
+| 4 | **Sequence-aware models**: attention over the user's behaviour history relative to the candidate ad | Captures "this user recently browsed running shoes" |
+
+At this scale, small log-loss gains are significant, so each generation is justified by experiments.
+
+### Deep dive 2: Negative downsampling and recalibration
+
+With ~1% CTR, 99% of examples are negatives. Training on all of them is expensive and adds little.
+- **Downsample negatives** at rate w (keep 10%, say).
+- The model's raw output p' is then inflated. **Recalibrate**: `p = p' / (p' + (1 − p') / w)`.
+- Then fit a **calibration layer** (isotonic or Platt) on recent, un-downsampled data, and monitor calibration **by segment** (advertiser, placement, country), since miscalibration often hides in slices.
+
+### Deep dive 3: Freshness and online learning
+
+New campaigns launch every minute; creatives fatigue; seasonality shifts behaviour.
+- **Streaming joins** of impressions and clicks (with a wait window for late clicks) produce labelled examples within minutes. See [Flink](/learn/hld/flink/).
+- **Incremental training:** update the model continuously or every few hours from the latest data, warm-starting from the current weights. Periodically do a full retrain to avoid drift accumulation.
+- **Safety:** validate each update (log loss and calibration on a fresh holdout) before pushing, and roll back automatically if metrics degrade. A bad model directly loses money.
+- **Embedding freshness:** new ad IDs get embeddings as soon as they appear in training data. Until then, rely on non-ID features.
+
+### Deep dive 4: Cold start for new ads
+
+- **No ID history:** use advertiser history, campaign category, creative content embeddings (image and text models), and landing page features. The model must not depend only on ad ID embeddings.
+- **Priors:** start the ad's smoothed historical CTR at its advertiser's or category's average.
+- **Exploration:** give new ads some impressions despite uncertain pCTR (an exploration bonus in the auction, or a dedicated traffic share), so their true CTR is learned quickly.
+
+### Deep dive 5: Evaluation
+
+- **Offline:** **normalised log loss** (relative to a baseline that predicts the average CTR), AUC, and **calibration** (predicted vs. observed CTR by bucket and by segment), on a time-split holdout.
+- **Online A/B:** platform **revenue**, advertiser **ROI** proxies (conversions per cost), CTR, and **user experience** guardrails (ad hides, page abandonment, latency). Advertisers' outcomes matter: inflated short-term revenue from poorly matched ads loses advertisers over time.
+- **Auction-aware simulation:** replay auctions with new predictions to estimate revenue and price effects before live tests.
+
+### Deep dive 6: Serving at a million requests per second
+
+- **Feature assembly:** user features fetched once per request; ad features cached (ads are shared across many requests); context computed inline.
+- **Model:** embeddings looked up from large sharded tables (sometimes on separate parameter servers), a modest MLP and interaction layers, and quantization. CPU serving is common for efficient deep CTR models; GPUs for heavier sequence models.
+- **Two-stage scoring:** a cheap model prunes candidates; an expensive one scores the top ~50.
+- **Fallbacks:** if the model is unavailable, use smoothed historical CTRs, so the auction keeps running.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Binary classification of clicks, sensible features, logistic regression or GBDT, AUC and log loss |
+| Senior | Why calibration matters for auctions, downsampling with recalibration, sparse embeddings and feature crosses, freshness through frequent training, new-ad cold start |
+| Staff | Delayed conversion modelling, auction and pricing interactions, segment-level calibration monitoring, online learning safety, advertiser ecosystem metrics, auction simulation |
+
+## Common mistakes
+
+- Optimising **AUC only**, and ignoring calibration.
+- Forgetting to **recalibrate** after negative downsampling.
+- Daily or weekly retraining in a market that changes hourly.
+- Models that rely only on ad ID, failing for new ads.
+- Measuring revenue without advertiser outcomes or user guardrails.
+
+<Quiz questions={[
+  { q: "Why must pCTR be calibrated in an ad auction?", options: ["For prettier dashboards", "Auction ranking and pricing use bid × pCTR, so miscalibration misallocates impressions and misprices clicks", "AUC requires it", "It reduces latency"], answer: 1, explanation: "Probabilities directly drive money decisions." },
+  { q: "Negatives are downsampled to 10%. The model predicts 0.05 on the downsampled scale. Roughly what's the corrected probability?", options: ["0.05", "~0.0052", "0.5", "0.10"], answer: 1, explanation: "p = 0.05 / (0.05 + 0.95/0.1) = 0.05 / 9.55 ≈ 0.0052." },
+  { q: "How should the system handle a brand-new ad with no click history?", options: ["Don't show it", "Use advertiser, category and creative-content features with priors, plus exploration impressions", "Assign pCTR = 1", "Wait a month"], answer: 1, explanation: "Non-ID features and exploration solve ad cold start." },
+  { q: "Why train incrementally or online for CTR prediction?", options: ["It's cheaper only", "Campaigns, creatives and behaviour change within hours, so stale models lose accuracy and revenue", "Batch training is impossible", "To avoid calibration"], answer: 1, explanation: "Freshness is a major source of gains in ads." }
+]} />
+
+## Related
+
+- [Ad click aggregator (HLD)](/learn/hld/ad-click-aggregator/) · [Core ML concepts (calibration)](/learn/ml/core-concepts/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Training pipelines](/learn/ml/training-pipelines/) · [Serving & inference](/learn/ml/serving-and-inference/)

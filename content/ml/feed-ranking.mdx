@@ -1,0 +1,164 @@
+---
+title: Design Social Feed Ranking
+description: An ML design for ranking a social media feed, covering objectives beyond engagement (meaningful interactions, integrity), candidate sourcing from friends, follows, groups and unconnected recommendations, multi-task prediction of reactions, comments, shares and hides, the value model and its trade-offs, real-time and graph features, integrity and misinformation demotion, creator and network effects in experiments, and serving.
+track: ml
+type: problem
+difficulty: hard
+tags: [feed-ranking, multi-task, social-graph, integrity, ranking, experiments]
+order: 101
+prompt: |
+  Design the ranking system for a social network's main feed, similar to Facebook, Instagram or LinkedIn. Each time a user opens the feed, there are thousands of eligible posts from friends, followed accounts, groups and recommended content. Rank them so users see what's most valuable to them. Assume 1 billion daily users and a 150 ms latency budget for ranking.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Objective:** valuable experiences, not raw time spent. A **value model** over multi-task predictions: P(like), P(comment), P(share), P(meaningful comment), dwell time, minus P(hide, report, unfollow), plus **integrity demotions** for misinformation, clickbait and borderline content.
+- **Inventory:** posts from **friends, follows, groups** (connected) plus **recommended** unconnected content, gathered by candidate sourcing with recency windows, then ranked together (or in separate blended slots).
+- **Features:** social-graph **affinity** (interaction history between viewer and author), post content embeddings, engagement velocity, viewer interests, and real-time session context.
+- **Ranking:** a light ranker prunes thousands to hundreds; a heavy multi-task model scores them; re-ranking handles diversity (authors and formats), freshness and integrity.
+- **Experiments** are hard: **network effects** (ranking changes what people post and comment), so use cluster randomisation and creator-side metrics, and watch long-term **retention** and survey-based value.
+</TLDR>
+
+Feed ranking is similar to [video recommendations](/learn/ml/video-recommendations/), with two big differences: the **social graph** drives most candidates and features, and **people produce the content**, so ranking changes their behaviour, which complicates evaluation.
+
+## 1. Functional requirements
+
+- Rank eligible posts (text, photos, videos, links, reshares) from friends, followed accounts, joined groups, and recommended sources.
+- Respect user controls: favourites, snooze, unfollow, hide, "see less like this".
+- Support pagination and refresh, showing new posts at the top since the last visit.
+
+## 2. Non-functional requirements
+
+- **Latency:** ~150 ms for ranking (the whole feed request has more budget for fetching and rendering).
+- **Scale:** 1B daily users, each loading the feed several times: **~50–100k ranking requests a second** at peak.
+- **Freshness:** new posts from close friends should appear within seconds to minutes.
+- **Integrity:** demote misinformation, clickbait and engagement bait; never show policy-violating content.
+- **Fairness:** don't systematically suppress certain creators or viewpoints; be explainable ("why am I seeing this?").
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Ranking requests | 1B DAU × ~10 feed loads | ~10B/day ≈ **~115k/s average** |
+| Eligible inventory per request | Friends' and follows' posts in a recency window, plus groups, plus recommendations | **~1,000–5,000 posts** |
+| Heavy-ranked per request | After light ranking | ~500 |
+| Scorings per second | 115k × 500 | **~57M/s**, so batched GPU serving and distilled models |
+
+## 4. ML problem framing
+
+**Value model:**
+
+```text
+value = Σ wᵢ · P(actionᵢ)  +  w_dwell · E[dwell]  −  Σ wⱼ · P(negativeⱼ)  −  integrity_penalty
+actions:   like, comment, share, save, meaningful comment (long, replied-to)
+negatives: hide, report, unfollow, "see less", quick scroll-past
+```
+
+- **Comments and shares** usually get higher weights than likes: they signal deeper engagement.
+- **Engagement bait** ("comment YES if you agree") inflates comments, so integrity classifiers detect and demote it.
+- Weights are tuned with experiments against **survey-based value** ("Was this post worth your time?") and **retention**.
+
+**Labels:** impression logs with actions (from impression to action within a session window), with **dwell time** for viewed posts and **position** recorded.
+
+**Features:**
+- **Viewer–author affinity:** frequency and recency of interactions (likes, comments, messages, profile visits) between them, a strong predictor.
+- **Author features:** posting frequency, historical engagement, account type (friend, page, creator).
+- **Post features:** type (photo, video, link), text and image embeddings, topic, age, engagement velocity (reactions in the first minutes, normalised by audience), integrity scores.
+- **Viewer features:** interests, typical engagement by post type, device, connection speed (video vs. photo preference on slow networks).
+- **Context and session:** time since last visit, posts already seen this session, current scroll depth.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  REQ[Feed request] --> INV[Inventory collection]
+  INV --> F[Friends + follows posts<br/>recency window]
+  INV --> G[Groups posts]
+  INV --> REC[Recommended unconnected<br/>two-tower retrieval]
+  F --> MRG[Merge + eligibility filters<br/>privacy, blocks, seen, policy]
+  G --> MRG
+  REC --> MRG
+  MRG --> LR[Light ranker<br/>~3,000 to ~500]
+  LR --> HR[Heavy multi-task ranker]
+  FS[(Feature store<br/>affinity, velocity, embeddings)] --> HR
+  INT[Integrity classifiers] --> HR
+  HR --> VM[Value model]
+  VM --> RR[Re-ranking<br/>diversity, freshness, slots]
+  RR --> OUT[Ranked feed]
+  OUT -- impressions + actions --> LOGS[(Logs)] --> TRAIN[Training] --> HR
+```
+
+- **Inventory collection** fetches recent posts from the viewer's connections (from a feed or post index; see the [news feed](/learn/hld/news-feed/) design for fan-out mechanics), plus group posts and recommended posts.
+- **Eligibility** enforces privacy settings, blocks, already-seen posts and policy removals.
+- **Ranking** is a light, then a heavy multi-task model. **Re-ranking** blends sources and enforces diversity.
+
+## 6. Deep dives
+
+### Deep dive 1: Affinity features from the social graph
+
+The strongest signals are relational:
+- **Interaction counts** between viewer and author over several windows (7, 28, 90 days), by type (likes, comments, messages, tags), with time decay.
+- **Reciprocity:** do they interact with each other, or only one way?
+- **Graph embeddings:** learned embeddings of users from the interaction graph, with similarity as a feature.
+- **Computation:** batch jobs for long windows and stream processing for recent interactions, stored in the online feature store keyed by (viewer, author). The (viewer, author) space is huge, so store only pairs with recent interactions, with defaults for the rest.
+
+### Deep dive 2: Connected vs. recommended content
+
+Recommended (unconnected) content is a growing share of modern feeds:
+- It's **retrieved** via two-tower models and interest-based sources (see [recommendation systems](/learn/ml/recommendation-systems/)).
+- Scores across sources must be **comparable**. Either rank everything with the same model and value function (with "source" as a feature), or allocate **slots** (say up to 30% recommended) and rank within each.
+- Users react differently to unconnected content: **more negative feedback risk**. Weight negatives carefully, and give user controls ("show fewer suggested posts").
+
+### Deep dive 3: Integrity in ranking
+
+- Integrity classifiers (misinformation flags from fact-checkers, clickbait, engagement bait, borderline content, low-quality pages) produce scores used as **demotion multipliers** or penalties in the value model.
+- Policy-violating content is **removed** before ranking. See [harmful content detection](/learn/ml/harmful-content-detection/).
+- Track **integrity prevalence** (share of views on demoted categories) as a guardrail metric in every experiment.
+
+### Deep dive 4: Freshness and real-time signals
+
+- **Engagement velocity** (reactions per impression in the first minutes) identifies posts taking off. Compute it with streaming counters.
+- **Time since posted** and "new since last visit" features; boost very recent posts from close friends.
+- **Session context:** if the user already saw three videos this session, diversify formats; if they're scrolling quickly, favour lighter content.
+
+### Deep dive 5: Experimentation with network effects
+
+Ranking changes affect not just viewers but **authors**: if a change shows fewer posts from small creators, they get fewer reactions, and may post less. A user-randomised test misses that.
+- **Cluster randomisation:** assign tightly connected groups (graph clusters) to the same arm, reducing interference between treatment and control.
+- **Creator-side metrics:** posting rates, reactions received, new creator retention.
+- **Long-term holdouts** for cumulative effects on retention.
+- **Surveys** for perceived value, since engagement alone can mislead.
+
+### Deep dive 6: Serving at scale
+
+- **Light ranker** (a small model or distilled network on CPUs) prunes thousands of candidates. The **heavy ranker** runs on GPUs with dynamic batching. See [serving & inference](/learn/ml/serving-and-inference/).
+- **Feature fetch** is the bottleneck: batch reads of post features (shared across viewers, so highly cacheable) and (viewer, author) affinity features.
+- **Fallbacks:** if ranking times out, show chronological posts from close friends.
+- **Explanations:** store top contributing factors for "why am I seeing this post?".
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Collect posts from connections, rank with a model predicting engagement, sensible features |
+| Senior | Multi-task value model with negative signals, affinity features from the graph, integrity demotions, light/heavy ranking, freshness via velocity features |
+| Staff | Survey-based value and long-term metrics, blending connected and recommended inventory, network effects and cluster-randomised experiments, creator ecosystem health, explanation and fairness |
+
+## Common mistakes
+
+- Ranking purely by predicted engagement, which rewards bait and outrage.
+- Ignoring the social graph's affinity signals.
+- Evaluating with user-randomised tests only, ignoring author-side effects.
+- No integrity or diversity in re-ranking.
+- Forgetting privacy and eligibility filtering before ranking.
+
+<Quiz questions={[
+  { q: "Which feature family is usually the strongest predictor in social feed ranking?", options: ["Time of day", "Viewer–author affinity from interaction history", "Post length", "Device type"], answer: 1, explanation: "People engage most with those they interact with." },
+  { q: "Why demote engagement bait even though it drives comments?", options: ["It's expensive to serve", "It inflates engagement metrics without real value, harming long-term satisfaction", "Comments can't be predicted", "It's always illegal"], answer: 1, explanation: "Integrity demotions protect the value model from gaming." },
+  { q: "Why use cluster-randomised experiments for feed ranking?", options: ["They're cheaper", "Ranking changes affect authors and their connections, so user-level randomisation leaks effects between arms", "Clusters are faster", "To reduce latency"], answer: 1, explanation: "Network interference biases user-randomised tests." },
+  { q: "What's a good fallback if the ranking service times out?", options: ["Show an error", "Show recent posts from close connections in chronological order", "Show ads only", "Show nothing"], answer: 1, explanation: "Degrade gracefully with a reasonable default." }
+]} />
+
+## Related
+
+- [Video recommendations](/learn/ml/video-recommendations/) · [Recommendation systems](/learn/ml/recommendation-systems/) · [News feed (HLD)](/learn/hld/news-feed/) · [Harmful content detection](/learn/ml/harmful-content-detection/) · [Evaluation metrics](/learn/ml/evaluation-metrics/)

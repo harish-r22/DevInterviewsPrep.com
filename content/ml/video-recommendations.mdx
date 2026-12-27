@@ -1,0 +1,189 @@
+---
+title: Design Video Recommendations (YouTube)
+description: An end-to-end ML design for a video recommendation system, covering objective and value model, labels from watch behaviour, candidate generation with two-tower retrieval and other sources, a multi-task ranking model, re-ranking for diversity and safety, cold start for new videos and users, freshness, exploration, offline and online evaluation, and serving at scale.
+track: ml
+type: problem
+difficulty: hard
+tags: [recommendations, two-tower, ranking, multi-task, cold-start, video]
+order: 100
+prompt: |
+  Design the recommendation system for the home feed of a video platform like YouTube. There are about 2 billion monthly users and 1 billion videos, with 500,000 new videos uploaded every hour. When a user opens the app, show a personalised list of videos they're likely to enjoy, within about 200 ms. The goal is long-term user satisfaction, not just clicks.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Objective:** long-term satisfaction, approximated by a **value model** over multi-task predictions: P(click), expected **watch time**, P(like), P(share), minus P(dislike / "not interested"), validated against retention and survey satisfaction in A/B tests.
+- **Funnel:** candidate sources (**two-tower ANN retrieval**, subscriptions, co-watch, trending, fresh uploads, exploration) → ~1,000 candidates → **multi-task deep ranker** → **re-ranking** for diversity, freshness and safety → ~20–50 videos.
+- **Labels:** impressions with outcomes (watch duration, completion, likes, dislikes, hides), with **position bias** handled in training and **point-in-time features**.
+- **Cold start:** new videos get **content embeddings** (title, thumbnail, transcript, audio) and guaranteed **exploration** impressions. New users get popular-by-region items and onboarding signals.
+- **Serving:** precomputed item embeddings in an ANN index, batched feature fetches, a GPU ranker within a ~200 ms budget, with fallbacks. **Evaluation:** recall@k for retrieval, nDCG and calibration for ranking, then A/B tests on watch time and retention, with guardrails.
+</TLDR>
+
+Video recommendations is the canonical ML design question. Interviewers expect the **funnel architecture**, but they score the **framing** (why not just clicks?), the **labels**, the **cold start** plan and the **evaluation**.
+
+## 1. Functional requirements
+
+- Show a **personalised home feed** of videos when the user opens the app.
+- Refresh with new recommendations on each visit and on scroll (pagination).
+- Respect user signals: "not interested", "don't recommend channel", watch history and subscriptions.
+- Support logged-out and brand-new users.
+
+**Out of scope:** search ranking (see [search ranking](/learn/ml/search-ranking/)), "up next" autoplay (similar design, different context), ads.
+
+## 2. Non-functional requirements
+
+- **Latency:** ~200 ms end to end for the first page.
+- **Scale:** ~2B monthly users; at peak, perhaps **~100k feed requests a second**.
+- **Freshness:** new uploads should be recommendable within minutes; trending topics within hours.
+- **Quality:** optimise **long-term satisfaction**, not short-term clicks; avoid clickbait and borderline content.
+- **Safety and fairness:** never recommend policy-violating content; give new creators a chance.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Feed requests | ~500M daily users × ~10 feed loads | ~5B/day ≈ **60k/s average, ~150k/s peak** |
+| Candidates scored per request | ~1,000 retrieved, ~500 ranked | **~75M ranker scorings/s** at peak |
+| Impression logs | 5B requests × 20 items | **~100B impressions/day** (heavily sampled for training) |
+| Item embeddings | 1B videos × 128 dims × 2 bytes (FP16) | **~256 GB**, sharded ANN index (or PQ-compressed to tens of GB) |
+| New videos | 500k/hour | ~140/s needing embeddings and indexing |
+
+**Takeaways:** ranking must be a heavily optimised, batched model on GPUs. Retrieval must be ANN over a sharded index. Training data must be sampled.
+
+## 4. ML problem framing
+
+**Why not just clicks?** Clicks reward clickbait thumbnails. Watch time alone rewards long or compulsive content. So combine signals:
+
+```text
+value = w1·P(click) · E[watch_minutes | click]
+      + w2·P(like) + w3·P(share) + w4·P(subscribe)
+      − w5·P(dislike or "not interested")
+      + small boosts (freshness, creator diversity)
+```
+
+Weights are tuned with experiments against **long-term metrics** (7- and 28-day retention, satisfaction surveys).
+
+**Labels (from impression logs):**
+- Click: did the user start the video?
+- Watch time: minutes watched (capped, and normalised by video length to avoid only long videos winning); "satisfied watch" = watched at least X% or Y seconds.
+- Explicit: like, dislike, share, subscribe, "not interested", survey responses (sparse but valuable).
+
+**Features:**
+- **User:** watch history (sequence of recent video embeddings), subscriptions, long-term topic interests, language, country, device, account age.
+- **Video:** content embeddings (title and description text, thumbnail image, transcript, audio), creator, age since upload, length, category, quality and integrity scores, historical engagement rates (smoothed).
+- **Context:** time of day, day of week, device, network speed.
+- **User–video:** affinity to this creator, similarity of the video to recent watches, whether the user watched other videos in the series.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  REQ[Home feed request] --> CG[Candidate generation]
+  subgraph Sources
+    TT[Two-tower ANN<br/>~500]
+    SUB[Subscriptions<br/>new uploads ~200]
+    CW[Co-watch with<br/>recent videos ~200]
+    TR[Trending by region ~100]
+    FR[Fresh uploads +<br/>exploration ~100]
+  end
+  CG --> TT
+  CG --> SUB
+  CG --> CW
+  CG --> TR
+  CG --> FR
+  TT --> MRG[Merge, dedupe, filter<br/>seen, blocked, unsafe]
+  SUB --> MRG
+  CW --> MRG
+  TR --> MRG
+  FR --> MRG
+  MRG --> RK[Multi-task ranker<br/>GPU, batched]
+  FS[(Online feature store)] --> RK
+  RK --> VM[Value model]
+  VM --> RR[Re-ranking<br/>diversity, freshness, safety]
+  RR --> RESP[Feed: 20–50 videos]
+  RESP -- impressions + outcomes --> LOGS[(Logs)]
+  LOGS --> TRAIN[Training pipelines] --> RK
+  TRAIN --> TT
+```
+
+1. **Candidate generation** pulls ~1,000 candidates from several sources in parallel. See [recommendation systems](/learn/ml/recommendation-systems/).
+2. **Filtering** removes watched, dismissed, unsafe and region-unavailable videos.
+3. **Ranking** scores ~500 candidates with a multi-task deep model; a **value model** combines the heads.
+4. **Re-ranking** applies diversity (limit per creator and topic), freshness boosts, and integrity demotions.
+5. **Logging** of impressions, positions, features and outcomes feeds training.
+
+## 6. Deep dives
+
+### Deep dive 1: Two-tower candidate generation
+
+- **User tower:** inputs are the recent watch sequence (embeddings of the last ~50 videos, pooled or attention-encoded), subscriptions, demographics and context. Output: a 128-dim user embedding.
+- **Item tower:** video ID embedding plus content embeddings (text, thumbnail, transcript) and metadata.
+- **Training:** positives are "satisfied watches". Negatives are in-batch, with log-frequency correction for popular videos, plus hard negatives (impressions the user skipped). Retrain daily.
+- **Serving:** item embeddings in a **sharded ANN index** (HNSW or IVF-PQ). The user embedding is computed per request; retrieve the top ~500 in ~10–20 ms. See [vector search](/learn/rag/vector-search/).
+- **Evaluation:** recall@500 against held-out satisfied watches.
+
+### Deep dive 2: The ranking model
+
+- **Architecture:** embedding layers for IDs, dense features, a feature-interaction layer (cross network or attention between candidate and user history), then **multi-task heads**: P(click), watch time (regression on log minutes, conditioned on click), P(like), P(dislike), P(share). Mixture-of-experts gating reduces task interference. See [training pipelines](/learn/ml/training-pipelines/).
+- **Position bias:** include position as a training feature (and a separate shallow "position tower" whose output is dropped at serving), so the model learns relevance rather than "top slots get clicks".
+- **Calibration** matters, since the heads are combined in the value model.
+- **Serving cost:** 500 candidates × ~150k requests/s needs heavy batching on GPUs, quantization, and possibly a **light ranker** first (cheap model: 1,000 → 300) with distillation from the heavy ranker.
+
+### Deep dive 3: Cold start and freshness
+
+**New videos (500k an hour):**
+- At upload, compute **content embeddings** (thumbnail image model, title and description text model, transcript from speech recognition, audio features). The item tower can embed the video immediately, so it's retrievable within minutes.
+- **Exploration budget:** show new videos to small, relevant audiences (similar to the creator's past viewers, or topic-matched users), and collect early engagement quickly.
+- **Real-time engagement features:** stream-processed counters (CTR and watch rate over the first hours) feed the ranker, so promising videos rise fast. See [Flink](/learn/hld/flink/).
+
+**New users:**
+- Popular and trending by region and language; an onboarding topic picker.
+- **Session-based adaptation:** the user tower uses the first few watches immediately.
+
+### Deep dive 4: Re-ranking, diversity and integrity
+
+- **Diversity:** cap the number of videos per creator and per topic in the top 20; an MMR-style penalty for similarity to items already placed.
+- **Freshness:** boost recent uploads from subscriptions.
+- **Integrity:** remove policy-violating videos (see [harmful content detection](/learn/ml/harmful-content-detection/)); **demote borderline content** with an integrity classifier score; reduce clickbait using a "clickbait" classifier or a gap between CTR and satisfaction.
+- **Creator fairness:** ensure exposure for new and smaller creators via exploration slots.
+
+### Deep dive 5: Evaluation
+
+- **Offline:** recall@k for each candidate source; ranking nDCG@20 and per-head metrics (AUC and log loss for clicks and likes, error for watch time), calibration; slices for new users, new videos, regions and languages.
+- **Online A/B:** primary metric of **watch time per user** plus **satisfied watches**; long-term **7/28-day retention**, measured in long-running holdouts; **guardrails** on dislike and "not interested" rates, reports, latency, creator-side metrics (upload rates), and integrity prevalence.
+- **Surveys:** sampled "were you satisfied with this recommendation?" responses as a direct satisfaction signal, also used as training labels.
+
+### Deep dive 6: Feedback loops and exploration
+
+The system trains on what it chose to show, so it risks a **filter bubble** and popularity amplification.
+- Reserve **exploration traffic** (a few percent of slots) using uncertainty-aware selection, and log propensities.
+- Track **catalogue coverage** and **creator exposure distribution** over time.
+- Use long-term holdouts to check that optimisations improve **retention**, not just short-term watch time.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Candidate generation + ranking, reasonable features, watch-time label, offline metrics and an A/B test |
+| Senior | Multi-task value model with negative signals, two-tower retrieval with negative sampling, position bias, cold start via content embeddings and exploration, re-ranking for diversity, latency-aware serving |
+| Staff | Long-term satisfaction vs. proxies, feedback loops and creator ecosystem effects, light/heavy ranker cascades and serving cost, long-term holdouts, integrity integration, surveys as labels |
+
+## Common mistakes
+
+- Optimising **clicks** alone.
+- One giant model over a billion videos.
+- No plan for **new videos** or **new users**.
+- Ignoring position bias in logged data.
+- No re-ranking: a feed of 20 near-identical videos.
+- Offline metrics only, with no long-term online evaluation.
+
+<Quiz questions={[
+  { q: "Why combine several predictions in a value model instead of ranking by P(click)?", options: ["It's cheaper", "Clicks alone reward clickbait; combining watch time, likes and negative feedback better reflects satisfaction", "Models can't predict clicks", "Regulations require it"], answer: 1, explanation: "Multiple signals counter proxy gaming." },
+  { q: "How can a video uploaded 5 minutes ago be recommended?", options: ["It can't until it has views", "Content embeddings (thumbnail, title, transcript) give it an item-tower embedding immediately, plus exploration impressions", "By retraining the whole model", "By copying another video's ID"], answer: 1, explanation: "Content features solve item cold start." },
+  { q: "What's the main purpose of re-ranking?", options: ["Retrieve candidates", "Optimise the list as a whole: diversity, freshness, integrity and fairness", "Compute embeddings", "Log impressions"], answer: 1, explanation: "Independent scores don't guarantee a good list." },
+  { q: "Which online metric best captures long-term success?", options: ["CTR on day 1", "Retention over weeks in long-running holdouts, alongside watch time and satisfaction surveys", "Number of videos uploaded", "Latency"], answer: 1, explanation: "Short-term engagement can diverge from long-term satisfaction." }
+]} />
+
+## Related
+
+- [Recommendation system architecture](/learn/ml/recommendation-systems/) · [Feed ranking](/learn/ml/feed-ranking/) · [Problem framing](/learn/ml/problem-framing/) · [Serving & inference](/learn/ml/serving-and-inference/) · [Video streaming (HLD)](/learn/hld/video-streaming/)
