@@ -1,0 +1,165 @@
+---
+title: Data, Labels & Features
+description: How to get training data and features right, covering data sources and logging, label definitions (explicit, implicit, human-labelled, weak labels), delayed and noisy labels, negative sampling, selection and position bias, data leakage with examples, feature types (user, item, context, interaction, embeddings), feature engineering, freshness and real-time features, feature stores, training-serving skew and point-in-time correctness, and privacy.
+track: ml
+type: concept
+difficulty: medium
+tags: [features, labels, feature-store, data-leakage, training-serving-skew, logging]
+order: 40
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Data beats models.** Most ML system quality comes from **good labels, good features and consistent pipelines**.
+- Labels come from **explicit feedback** (ratings, reports), **implicit behaviour** (clicks, watch time, purchases), **human annotation**, or **weak heuristics**. Each has noise, delay and bias. Define them precisely, with time windows.
+- Watch for **leakage** (features using information unavailable at prediction time), **selection bias** (you only see outcomes for what the old system showed), and **position bias** (higher positions get more clicks regardless of relevance).
+- Features: **user**, **item**, **context**, **user–item interaction** (the most predictive), and **embeddings**. Fresh **real-time features** (last few actions) often add a lot.
+- A **feature store** serves the same feature definitions **offline** (for training, with point-in-time correctness) and **online** (low-latency serving), preventing **training–serving skew**.
+</TLDR>
+
+## 1. Logging: the foundation
+
+Ranking and recommendation systems learn from **what happened when items were shown**. Log, per impression:
+- **Request context:** user ID, time, device, location, query, surface.
+- **What was shown:** item IDs, **positions**, model version, scores, and whether it came from exploration.
+- **What happened:** clicks, dwell, watch time, likes, hides, purchases, with timestamps.
+- **Feature snapshots** (or keys to reconstruct them) **as of serving time**.
+
+Logging served features is the most reliable way to avoid training–serving skew: train on exactly what the model saw.
+
+## 2. Labels
+
+| Source | Examples | Pros | Cons |
+|---|---|---|---|
+| **Implicit behaviour** | Clicks, watch time, purchases, dwell, skips | Abundant, free, real-time | Noisy, biased by position and presentation; proxies for satisfaction |
+| **Explicit feedback** | Ratings, likes, "not interested", reports | Clearer intent | Sparse; skewed toward vocal users |
+| **Outcomes** | Chargebacks, refunds, cancellations | Ground truth for business impact | **Delayed** (days to months) |
+| **Human annotation** | Content policy labels, relevance judgments | High quality for hard concepts | Expensive, slow; needs guidelines and quality control |
+| **Weak supervision** | Heuristics, keyword rules, model-generated labels | Cheap and scalable | Noisy; can encode bias |
+
+**Define labels precisely:** "positive = watched at least 30 s within the session after an impression", "fraud = chargeback with fraud reason code within 90 days". Choose windows that balance label completeness against freshness.
+
+### Delayed labels
+
+Fraud chargebacks arrive weeks later; conversions may take days. Options:
+- Train on data **old enough** for labels to mature (fully labelled but stale).
+- Use **early proxy labels** (manual review outcomes, user reports) for recent data.
+- Model the delay explicitly (estimate the probability a conversion is still coming).
+- Monitor with metrics that account for label lag.
+
+### Noisy labels
+
+- Use **multiple annotators** and agreement metrics for human labels; adjudicate disagreements.
+- Clean obvious noise (bot traffic, accidental clicks under 1 s).
+- Use loss functions and models robust to noise; weight labels by confidence.
+
+## 3. Negative examples
+
+For implicit feedback, "not clicked" is ambiguous: not seen? Not interested? Seen but busy?
+- **Impression-based negatives:** items shown but not engaged with. These are the most informative for ranking.
+- **Random negatives:** for retrieval models, sample random items as negatives (cheap, but easy).
+- **Hard negatives:** items that look relevant but weren't chosen. They improve fine discrimination.
+- **Downsampling negatives** keeps training tractable when positives are rare. Correct the probabilities afterwards (see [core concepts](/learn/ml/core-concepts/)).
+
+## 4. Biases in logged data
+
+- **Selection bias:** you only observe outcomes for items the current system **chose** to show, so the model can't learn about items it never shows. Mitigate with **exploration** (a small share of traffic shows random or uncertain items), and inverse propensity weighting.
+- **Position bias:** users click top positions more, regardless of relevance. Mitigate by including **position as a feature during training** (set to a constant at serving), by using randomised position experiments to estimate the bias, or with models that separately estimate "probability seen" and "probability relevant".
+- **Popularity bias:** popular items get more data and more exposure, so the rich get richer. Counter with exploration, diversity and fairness constraints.
+- **Feedback loops:** the model's choices become its training data, reinforcing its own beliefs. Exploration and periodic audits are the defence.
+
+## 5. Data leakage
+
+Leakage means a feature contains information **unavailable at prediction time**, or derived from the label. It produces great offline metrics and failure in production.
+
+| Example | Why it leaks |
+|---|---|
+| "Number of chargebacks on this card", computed over all time, including after the transaction | Uses the future |
+| "Account was closed" as a fraud feature | Accounts are often closed **because** of the fraud |
+| A random train/test split on time-series data | Training sees future patterns |
+| Target encoding computed on the full dataset | Each row's own label leaks into its feature |
+| Video watch counts at **training time** instead of **impression time** | The video got popular later; that wasn't known when it was shown |
+
+Prevention: **point-in-time correct** feature computation (each training example uses only data available before its timestamp), time-based splits, and suspicion of any feature with surprisingly high importance.
+
+## 6. Feature types
+
+| Category | Examples |
+|---|---|
+| **User** | Demographics (where allowed), language, country, account age, long-term interests, embedding of watch or purchase history |
+| **Item** | Category, creator, age, length, price, text and image embeddings, quality scores, historical CTR |
+| **Context** | Time of day, day of week, device, network, location, surface (home vs. search), current session |
+| **User–item interaction** | Has the user engaged with this creator before? Similarity between user and item embeddings, past CTR of this user on this category |
+| **Real-time / session** | Last N items viewed, current query, actions in the last 10 minutes |
+| **Counters and aggregates** | Item CTR over 1 h, 24 h and 7 d windows; user activity counts |
+
+**Interaction features** and **real-time session features** are often the most predictive. They capture what this user wants **now**.
+
+**Feature engineering basics:**
+- **Normalise** numeric features (log-transform heavy-tailed counts).
+- **Bucketise** continuous values for some models.
+- **Embeddings** for high-cardinality categoricals (IDs).
+- **Crosses** (country × category) for linear models; neural networks learn interactions themselves.
+- **Smoothing** for ratios with few observations (CTR with 2 impressions is noise): use priors or Bayesian averages.
+
+## 7. Freshness and real-time features
+
+| Freshness | Computation | Examples |
+|---|---|---|
+| **Batch** (daily or hourly) | Spark or SQL jobs over the warehouse | Long-term user interests, item quality scores |
+| **Near-real-time** (seconds to minutes) | Stream processing over event logs | Item CTR in the last hour, trending scores |
+| **Request-time** | Computed in the serving path | Session items, query features, time since last action |
+
+Stream processing (see [Flink](/learn/hld/flink/) and [Kafka](/learn/hld/kafka/)) keeps counters fresh. The trade-off is engineering complexity and cost. Add real-time features where they measurably help, typically session context, trending items, fraud velocity counts.
+
+## 8. Feature stores and training–serving skew
+
+**Training–serving skew:** the model sees different feature values (or definitions) in production than in training, because training used a batch SQL query and serving used a different code path, a different time window, or stale data. It's one of the most common causes of production ML underperformance.
+
+A **feature store** addresses it:
+
+```mermaid
+flowchart LR
+  SRC[Events, databases] --> PIPE[Feature pipelines<br/>one definition per feature]
+  PIPE --> OFF[(Offline store<br/>history, point-in-time joins)]
+  PIPE --> ON[(Online store<br/>latest values, ms lookups)]
+  OFF --> TRAIN[Training datasets]
+  ON --> SERVE[Online inference]
+  SERVE -- log served features --> LOGS[(Logs)]
+```
+
+- **One definition** per feature, computed by the same pipeline for both stores.
+- **Offline store:** full history, with **point-in-time joins** (the feature value as of each training example's timestamp), which prevents leakage.
+- **Online store:** latest values with millisecond reads (a key-value store such as Redis or DynamoDB). See [Redis](/learn/hld/redis/).
+- **Logging served features** as an alternative or complement: train directly on what serving saw.
+- Also: feature discovery and reuse across teams, monitoring of feature distributions, and access control.
+
+## 9. Privacy and responsible data use
+
+- Use only data you're **permitted** to use for this purpose; honour consent, opt-outs and regional rules.
+- Minimise and **aggregate** personal data; avoid sensitive attributes unless needed (and allowed) for fairness evaluation.
+- Apply **retention limits** and deletion requests to training data and features.
+- Watch for **proxy features** that encode protected attributes (postcode as a proxy for ethnicity, say), and evaluate fairness across groups.
+
+<Callout type="interview">
+Label and leakage discussion earns a lot of credit: **"Positive = watched at least 30 seconds after an impression, with impressions that got no engagement as negatives. Features are computed point-in-time from the feature store, so nothing from after the impression leaks in. Position goes in as a training feature to absorb position bias, and a small exploration slice reduces selection bias."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Undefined or vague labels.
+- Features computed with future information.
+- Separate code paths for training and serving features.
+- Ignoring position and selection bias in logged data.
+- Treating every non-click as a confident negative.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which feature leaks information in a fraud model?", options: ["Transaction amount", "Whether the account was later closed (often closed because of the fraud)", "Device type", "Time of day"], answer: 1, explanation: "It's derived from events after, and caused by, the label." },
+  { q: "What does point-in-time correctness mean for training features?", options: ["Features are computed at midnight", "Each training example uses feature values as they were at its own timestamp", "Features never change", "Only real-time features are used"], answer: 1, explanation: "It prevents future information from leaking into training." },
+  { q: "How can you reduce position bias when training a ranker on click logs?", options: ["Ignore position", "Include position as a feature in training and set it to a constant at serving, or estimate bias with randomisation", "Only train on top results", "Remove clicks"], answer: 1, explanation: "The model learns position effects separately from relevance." },
+  { q: "What problem does a feature store primarily solve?", options: ["Model accuracy", "Training–serving skew, by serving the same feature definitions offline (with history) and online (low latency)", "Image storage", "A/B testing"], answer: 1, explanation: "Consistent definitions across training and serving." }
+]} />
+
+## Related
+
+- [Problem framing](/learn/ml/problem-framing/) · [Training pipelines](/learn/ml/training-pipelines/) · [Serving & inference](/learn/ml/serving-and-inference/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/) · [Kafka](/learn/hld/kafka/) · [Flink](/learn/hld/flink/)

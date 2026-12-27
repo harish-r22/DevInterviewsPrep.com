@@ -1,0 +1,141 @@
+---
+title: Serving & Inference
+description: How models make predictions in production, covering batch vs. online vs. streaming inference, latency budgets for multi-stage systems, the serving architecture (feature fetching, model servers, caching), model optimisation (distillation, quantization, pruning), CPU vs. GPU serving and batching, ANN retrieval serving, fallbacks and graceful degradation, deployment strategies (shadow, canary, A/B), and capacity estimation.
+track: ml
+type: concept
+difficulty: medium
+tags: [serving, inference, latency, batch, deployment, model-optimization]
+order: 60
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Choose the inference mode by freshness and latency needs: **batch** (precompute predictions periodically), **online** (compute at request time), or **streaming** (compute as events arrive). Many systems mix them.
+- Online systems have a **latency budget** (often 50–200 ms end to end) split across **feature fetching**, **candidate retrieval**, **ranking** and **re-ranking**. Multi-stage architectures exist to fit expensive models into that budget.
+- Serving path: **fetch features** (online feature store, request context) → **run the model** (model server, batched, CPU or GPU) → **post-process** (business rules, calibration) → respond, with **caching** and **fallbacks** everywhere.
+- Make models cheaper with **distillation**, **quantization**, **pruning**, smaller architectures and **precomputed embeddings** (user and item towers computed ahead of time).
+- Deploy safely: **shadow** (score without acting), **canary**, then **A/B test**, with instant **rollback** through the model registry.
+</TLDR>
+
+## 1. Inference modes
+
+| Mode | How | Pros | Cons | Examples |
+|---|---|---|---|---|
+| **Batch** | Precompute predictions for all users or items on a schedule; store them; look them up | Cheap, simple, no latency pressure on the model | Stale; wasted work for inactive users; can't use request context | Daily "recommended for you" emails; churn scores |
+| **Online (real-time)** | Compute at request time using fresh features and context | Fresh, context-aware | Latency budget; serving infrastructure cost | Feed ranking, search, fraud checks at checkout |
+| **Streaming** | Compute as events arrive, updating scores or features continuously | Near-real-time without blocking requests | Stream infrastructure complexity | Real-time fraud velocity, trending detection |
+| **Hybrid** | Batch-precompute expensive parts (embeddings, candidate lists); finish online | Balance of freshness and cost | More moving parts | Most large recommenders |
+
+## 2. Latency budgets
+
+A feed request with a 200 ms budget might allocate:
+
+| Stage | Budget | Notes |
+|---|---|---|
+| Request handling, auth | 10 ms | |
+| Candidate generation (several sources, in parallel) | 30–50 ms | ANN retrieval over embeddings, follow graph, trending |
+| Feature fetching for ~500 candidates | 20–30 ms | Batched reads from the online feature store |
+| Ranking ~500 candidates | 40–60 ms | A heavier model, batched on GPU or CPU |
+| Re-ranking (diversity, rules), hydration | 20 ms | |
+| Network and slack | 30 ms | Tail latency headroom |
+
+That's why systems use **funnels**: cheap models over many candidates, expensive models over few. See [recommendation systems](/learn/ml/recommendation-systems/).
+
+**Tail latency** (p99) matters: with many parallel calls, the slowest dominates. Use timeouts, hedged requests and partial results ("rank what we have").
+
+## 3. Serving architecture
+
+```mermaid
+flowchart LR
+  REQ[Request] --> SVC[Prediction service]
+  SVC --> CTX[Request context<br/>query, device, session]
+  SVC --> OFS[(Online feature store<br/>user + item features)]
+  SVC --> CACHE[(Prediction / embedding cache)]
+  SVC --> MS[Model server<br/>batched inference]
+  REG[(Model registry)] --> MS
+  MS --> POST[Post-processing<br/>calibration, rules]
+  POST --> RESP[Response]
+  SVC -- log features + predictions --> LOG[(Logs)]
+```
+
+- **Feature fetching:** batch reads for all candidates in one round trip. Fall back to defaults when features are missing.
+- **Model servers:** a dedicated inference service (TorchServe, Triton, TF Serving, or custom), separate from business logic, so models can scale and deploy independently.
+- **Dynamic batching** on the server: group concurrent requests into batches for GPU efficiency, within a small wait budget (a few ms).
+- **Caching:** cache precomputed **item embeddings**, popular predictions, and user embeddings for the session.
+- **Logging:** log features and predictions for training, monitoring and debugging. See [data & features](/learn/ml/data-and-features/).
+
+## 4. Making models cheaper and faster
+
+| Technique | Idea | Typical effect |
+|---|---|---|
+| **Distillation** | Train a small student model to mimic a large teacher | Large speed-up with small quality loss |
+| **Quantization** | INT8 or FP16 weights and activations | 2–4× smaller and faster. See [quantization](/learn/genai/quantization/) |
+| **Pruning** | Remove unimportant weights, neurons or features | Smaller models; feature pruning also reduces fetch cost |
+| **Architecture choices** | Fewer layers, smaller embedding dimensions, cheaper interaction layers | Direct latency savings |
+| **Two-tower precomputation** | Item embeddings computed offline; user embedding once per request; scoring is a dot product | Retrieval over millions in milliseconds |
+| **Feature budget** | Drop features that cost a lot to fetch but add little | Lower latency and simpler pipelines |
+| **Early exit / cascades** | Cheap model first; expensive model only for uncertain or top candidates | Big savings in funnels |
+
+**CPU vs. GPU:** tree models and small networks often serve well on CPUs. Large deep rankers and transformers benefit from GPUs with batching. Choose per stage by throughput per dollar at your latency target.
+
+## 5. Retrieval serving with ANN
+
+For candidate generation over millions of items:
+- Precompute **item embeddings** and index them in an **ANN index** (HNSW, IVF-PQ). See [vector search](/learn/rag/vector-search/).
+- At request time, compute the **user embedding** (from features and recent history) and retrieve the top few hundred nearest items in milliseconds.
+- Apply **filters** (region, language, safety, already seen) during or after retrieval.
+- **Refresh** the index as new items arrive (incremental inserts) and as embeddings are retrained (rebuild and swap).
+
+## 6. Fallbacks and graceful degradation
+
+| Failure | Fallback |
+|---|---|
+| Feature store slow or down | Use cached or default feature values; drop to a model that needs fewer features |
+| Ranking model times out | Return candidates in retrieval order, or a cached ranked list |
+| Model server unavailable | Previous model version; heuristic ranking (popular, recent) |
+| New user with no history | Popular and trending items, onboarding signals, context (region, language) |
+| Fraud model unavailable | Rules engine with conservative limits. See [fraud detection](/learn/ml/fraud-detection/) |
+
+Never fail the whole request because a model is unavailable. Degrade quality, not availability, and alert.
+
+## 7. Deployment strategies
+
+1. **Offline validation gates** (see [training pipelines](/learn/ml/training-pipelines/)).
+2. **Shadow mode:** the new model scores live traffic alongside the current one, without affecting users. Compare predictions, latency and errors.
+3. **Canary:** serve a small slice of traffic (1–5%) and watch system and business metrics.
+4. **A/B test:** a controlled experiment for the decision. See [evaluation metrics](/learn/ml/evaluation-metrics/).
+5. **Gradual rollout** to 100%, with **instant rollback** via the model registry.
+
+Version **models and feature definitions together**: a model expecting a feature that serving doesn't provide (or computes differently) is a classic incident.
+
+## 8. Capacity estimation
+
+Example: 50,000 feed requests a second at peak, ranking 500 candidates each:
+- **25M candidate scorings a second.**
+- If one GPU scores ~200,000 candidates a second at your batch size and latency, you need **~125 GPUs**, plus headroom (say 30%) and redundancy across zones: roughly **170**.
+- Feature fetching: 50,000 requests × (1 user + 500 items) ≈ 25M feature lookups a second. Batch the reads, cache item features heavily (items are shared across users), and keep payloads small.
+
+Back-of-the-envelope numbers like these justify **funnels**, **caching** and **distillation**.
+
+<Callout type="interview">
+Tie serving choices to requirements: **"Feed ranking needs fresh context, so it's online, within a 200 ms budget: parallel ANN retrieval over precomputed item embeddings, batched feature fetches, a distilled ranking model on GPUs with dynamic batching, then rule-based re-ranking. If ranking times out, we return retrieval order. New models go shadow, canary, then A/B."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Proposing a heavy model for millions of candidates within a tight latency budget.
+- Computing features differently in serving than in training.
+- No fallback when the model or feature store fails.
+- Deploying straight to 100% of traffic.
+- Ignoring tail latency across many parallel calls.
+</Callout>
+
+<Quiz questions={[
+  { q: "When is batch inference appropriate?", options: ["Checkout fraud scoring", "Predictions that tolerate staleness and don't need request context, like daily recommendation emails", "Search ranking", "Real-time bidding"], answer: 1, explanation: "Batch is cheap and simple when freshness isn't critical." },
+  { q: "Why do two-tower models make retrieval fast?", options: ["They're tiny", "Item embeddings are precomputed, so scoring is a user embedding plus ANN search over a vector index", "They don't use embeddings", "They run on CPUs only"], answer: 1, explanation: "Heavy work moves offline; online scoring is a nearest-neighbour lookup." },
+  { q: "The ranking model times out. What's a good fallback?", options: ["Return an error", "Return candidates in retrieval order or a cached ranked list, and alert", "Retry forever", "Show nothing"], answer: 1, explanation: "Degrade quality, not availability." },
+  { q: "What does shadow deployment do?", options: ["Hides the model", "Runs the new model on live traffic without affecting users, so predictions and latency can be compared", "Deletes the old model", "Serves 50% of traffic"], answer: 1, explanation: "It validates behaviour safely before exposure." }
+]} />
+
+## Related
+
+- [Recommendation systems](/learn/ml/recommendation-systems/) · [Data & features](/learn/ml/data-and-features/) · [Training pipelines](/learn/ml/training-pipelines/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/) · [Vector search](/learn/rag/vector-search/) · [Caching](/learn/hld/caching/)

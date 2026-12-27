@@ -1,0 +1,154 @@
+---
+title: Training Pipelines
+description: How production models are trained, covering dataset construction and splits, sampling and class balance, baselines and model progression, multi-task learning, hyperparameter tuning, distributed training (data and model parallelism, embedding tables), training at scale with sparse features, transfer learning and pretrained encoders, retraining cadence and continual learning, reproducibility with experiment tracking and model registries, and validation gates before deployment.
+track: ml
+type: concept
+difficulty: medium
+tags: [training, pipelines, multi-task, distributed-training, mlops, retraining]
+order: 50
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- A training pipeline is **code, not a notebook**: build datasets (with point-in-time features), train, evaluate, register and deploy, **automatically and reproducibly**.
+- Use **time-based splits** (train on the past, validate on the next period), handle **imbalance** with sampling and weights, and keep a fixed **holdout** for comparisons.
+- Progress models deliberately: **heuristic → logistic regression / GBDT → deep model**, keeping each step only if it beats the last on offline metrics and online tests.
+- **Multi-task learning** predicts several outcomes (click, watch time, like) with a shared model, which is efficient and helps sparse tasks. Large recommenders train **huge embedding tables** with distributed, sparse-aware training.
+- **Retrain regularly** (daily or more for fast-changing domains, with warm starts or incremental updates), track every run (data version, code, parameters, metrics), and gate deployment on **validation checks** (metrics vs. the current model, slices, calibration, latency).
+</TLDR>
+
+## 1. The pipeline
+
+```mermaid
+flowchart LR
+  LOGS[(Logs + labels)] --> DS[Dataset builder<br/>labels, point-in-time features,<br/>sampling, splits]
+  FS[(Feature store)] --> DS
+  DS --> TR[Training<br/>distributed if needed]
+  TR --> EV[Evaluation<br/>overall + slices,<br/>vs. production model]
+  EV --> GATE{Passes gates?}
+  GATE -- yes --> REG[(Model registry<br/>versioned artifacts)]
+  GATE -- no --> ALERT[Alert / investigate]
+  REG --> DEP[Deploy<br/>shadow, canary, A/B]
+```
+
+Orchestrate it with a workflow scheduler (see [job scheduler](/learn/hld/job-scheduler/)), so it runs on a schedule or a trigger with retries, and with lineage linking each model to its data and code.
+
+## 2. Building datasets
+
+- **Labels:** joined to impressions or events with the right windows. See [data, labels & features](/learn/ml/data-and-features/).
+- **Features:** point-in-time joins from the offline feature store, or logged serving features.
+- **Splits:** **time-based**: train on days 1–28, validate on day 29, test on day 30. Random splits leak future patterns.
+- **Grouped splits** where needed: all of a user's data in one split, to test generalisation to new users.
+- **Sampling:**
+  - Downsample frequent negatives (and correct probabilities afterwards).
+  - Cap examples per user, so heavy users don't dominate.
+  - Deduplicate repeated impressions.
+- **Data validation:** schema checks, missing-value rates, distribution checks against previous runs. Catch broken upstream data **before** it trains a bad model.
+
+## 3. Baselines and model progression
+
+1. **Heuristic baseline:** most popular, most recent, rules. It gives a reference, and is a fallback in production.
+2. **Simple model:** logistic regression or gradient-boosted trees on core features. Often captures most of the achievable gain, and is easy to debug.
+3. **Richer model:** deep networks with embeddings, sequence features, multi-task heads, when data and gains justify it.
+
+At each step, compare on the **same** offline evaluation and run an **online test**. Keep complexity only where it pays. See [core concepts](/learn/ml/core-concepts/).
+
+## 4. Multi-task learning
+
+Ranking often needs several predictions: P(click), expected watch time, P(like), P(share), P(hide).
+
+```mermaid
+flowchart TB
+  F[User, item, context features<br/>+ embeddings] --> SH[Shared layers]
+  SH --> H1[Head: P click]
+  SH --> H2[Head: watch time]
+  SH --> H3[Head: P like]
+  SH --> H4[Head: P hide]
+  H1 --> VM[Value model<br/>weighted combination]
+  H2 --> VM
+  H3 --> VM
+  H4 --> VM
+```
+
+- **Benefits:** one model to serve (cheaper), shared representations help **sparse tasks** (likes are rarer than clicks), consistent features.
+- **Challenges:** tasks can **conflict** (improving one hurts another). Architectures with task-specific experts and gates (multi-gate mixture-of-experts) reduce interference. Balance loss weights carefully.
+- The **value model** combines the heads with tuned weights. See [problem framing](/learn/ml/problem-framing/).
+
+## 5. Hyperparameter tuning
+
+- Tune the important ones first: learning rate, model size or depth, regularisation, embedding dimensions, and for trees the number and depth of trees.
+- Use **random search** or **Bayesian optimisation** rather than exhaustive grids. Use early stopping on bad trials.
+- Tune on the **validation** set and report on the untouched **test** set.
+- At large scale, tune on a **sample** of data, then confirm on full data.
+
+## 6. Training at scale
+
+**Data parallelism:** each worker trains on a different shard of data with a full model copy, and gradients are synchronised (all-reduce). It's the standard approach for dense models.
+
+**Huge embedding tables:** recommender models can have **billions of IDs** × 64–256 dimensions: terabytes of parameters, mostly **sparse** (each example touches only a few rows).
+- **Shard embedding tables** across machines (model parallelism for the sparse part), with data parallelism for the dense layers.
+- Only fetch and update the rows touched by a batch.
+- Tricks: **hashing** IDs into fewer buckets (accepting collisions), frequency thresholds (rare IDs share an "unknown" embedding), mixed-dimension embeddings (smaller for rare IDs).
+
+**Hardware:** GPUs or TPUs for deep models. CPU clusters are often fine for GBDTs and linear models.
+
+See [pretraining](/learn/genai/pretraining/) for parallelism in very large models.
+
+## 7. Transfer learning and pretrained encoders
+
+- Use **pretrained encoders** for content understanding: text embeddings, image and video embeddings, multilingual models. Fine-tune them on your task, or use their embeddings as features.
+- Pretrained models help a lot with **cold start** (new items have content but no interactions) and **low-data tasks** (a new content policy with few labels).
+- Large foundation models can **generate labels** or features for training smaller, faster production models (distillation). See [fine-tuning](/learn/genai/fine-tuning/).
+
+## 8. Retraining and continual learning
+
+Data distributions change: new items, trends, seasonality, adversaries. Models go stale.
+
+| Strategy | How | Use when |
+|---|---|---|
+| **Periodic full retrain** | Retrain from scratch on a sliding window (say the last 30 days), daily or weekly | Most systems; simple and robust |
+| **Warm start / fine-tune** | Start from yesterday's model and train on new data | Faster, cheaper daily updates |
+| **Incremental / online learning** | Update continuously from streaming data | Very fast-changing domains (ads, trending news); more complex and risky |
+| **Event-triggered** | Retrain when drift or performance drops are detected | Complements a schedule. See [monitoring](/learn/ml/monitoring-and-mlops/) |
+
+**Embedding freshness:** new items need embeddings quickly. Generate content-based embeddings at upload time, and update interaction-based embeddings frequently.
+
+## 9. Reproducibility and tracking
+
+- **Experiment tracking:** log every run's data version and snapshot, code commit, hyperparameters, metrics and artifacts.
+- **Model registry:** versioned models with metadata (training data, metrics, owner, status: candidate, staging, production), so you can **roll back** instantly.
+- **Data versioning:** know exactly which data trained which model, which matters for debugging and audits.
+- **Deterministic pipelines** where possible (fixed seeds, pinned dependencies).
+
+## 10. Validation gates before deployment
+
+Automatic checks before a new model can serve:
+- **Offline metrics** at least as good as the production model on the latest data (within noise), **overall and per important slice** (new users, regions, languages).
+- **Calibration** checks if probabilities feed decisions.
+- **Prediction sanity:** score distributions similar to the current model; no NaNs; no big shifts in predicted positive rate.
+- **Latency and size** within serving budgets.
+- **Fairness and policy** checks where relevant.
+- Then **shadow** deployment (score live traffic without acting), **canary**, and **A/B test**. See [serving & inference](/learn/ml/serving-and-inference/).
+
+<Callout type="interview">
+Describe training as a **system**: "A scheduled pipeline builds time-split datasets from logged features and matured labels, trains a multi-task model warm-started from yesterday's, evaluates against the production model overall and by slice, and only registers and canaries it if it passes gates. Every run is tracked, so we can reproduce and roll back."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Manual, notebook-based training that can't be reproduced.
+- Random splits on temporal data.
+- No comparison against the current production model before deploying.
+- Ignoring slices, so averages hide regressions for new users or small markets.
+- Never retraining, then wondering why performance decays.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why use time-based train/validation splits?", options: ["They're faster", "They mimic production (train on the past, predict the future) and prevent future information leaking into training", "Random splits are illegal", "To reduce data"], answer: 1, explanation: "Temporal leakage inflates offline metrics." },
+  { q: "What's a main benefit of multi-task learning for ranking?", options: ["It removes the need for labels", "Shared representations serve several predictions in one model and help sparse tasks", "It always improves every task", "It needs no tuning"], answer: 1, explanation: "Efficiency and transfer across related objectives." },
+  { q: "How do large recommenders handle embedding tables with billions of IDs?", options: ["Store them in one GPU", "Shard them across machines, update only touched rows, and use hashing or frequency thresholds", "Avoid embeddings", "Use one-hot encoding"], answer: 1, explanation: "Sparse, sharded embedding training is standard at scale." },
+  { q: "What should happen before a newly trained model serves traffic?", options: ["Nothing", "Automated validation against the production model, by slice, plus latency checks, then shadow or canary and A/B testing", "Delete the old model", "Retrain again"], answer: 1, explanation: "Gates catch regressions before users do." }
+]} />
+
+## Related
+
+- [Data & features](/learn/ml/data-and-features/) · [Core concepts](/learn/ml/core-concepts/) · [Serving & inference](/learn/ml/serving-and-inference/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/) · [Recommendation systems](/learn/ml/recommendation-systems/)

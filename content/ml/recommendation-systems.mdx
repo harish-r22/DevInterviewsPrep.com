@@ -1,0 +1,153 @@
+---
+title: Recommendation System Architecture
+description: The standard architecture behind large-scale recommenders, covering the multi-stage funnel (candidate generation, ranking, re-ranking), collaborative filtering and matrix factorisation, two-tower retrieval models and negative sampling, multiple candidate sources, ranking models with rich features, re-ranking for diversity, freshness and business rules, cold start for users and items, exploration, and the end-to-end serving and training loop.
+track: ml
+type: concept
+difficulty: hard
+tags: [recommendations, two-tower, collaborative-filtering, ranking, cold-start, retrieval]
+order: 80
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Large recommenders are **funnels**: **candidate generation** (millions → hundreds, cheap, high recall), **ranking** (hundreds → dozens, expensive, precise), and **re-ranking** (final ordering with diversity, freshness, business and safety rules).
+- **Collaborative filtering** learns from user–item interactions ("people like you watched this"). **Matrix factorisation** and **two-tower neural models** represent users and items as embeddings, whose dot product predicts affinity.
+- **Two-tower retrieval:** a user tower and an item tower trained contrastively (with in-batch and hard negatives). Item embeddings are precomputed into an **ANN index**, so retrieval is one user embedding plus a nearest-neighbour search.
+- Use **multiple candidate sources** (embedding retrieval, follows and subscriptions, co-visitation, trending, fresh content) and merge them. **Ranking** uses rich features and multi-task predictions combined in a value model.
+- Plan for **cold start** (content features, popularity, onboarding, exploration) and **feedback loops** (exploration, diversity constraints).
+</TLDR>
+
+## 1. The funnel
+
+```mermaid
+flowchart LR
+  CORPUS[(Item corpus<br/>millions to billions)] --> CG[Candidate generation<br/>several sources, ANN<br/>~1,000s]
+  CG --> LR[Light ranker<br/>optional, cheap model<br/>~500]
+  LR --> HR[Heavy ranker<br/>multi-task deep model<br/>~50–100]
+  HR --> RR[Re-ranking<br/>diversity, freshness,<br/>rules, safety]
+  RR --> OUT[Final list<br/>10–50 items]
+```
+
+**Why stages?** Scoring every item with an expensive model is impossible within a latency budget: a billion items × 1 ms = 11 days per request. Each stage narrows the set so the next can afford more computation per item.
+
+| Stage | Goal | Model cost per item | Metric |
+|---|---|---|---|
+| Candidate generation | Don't miss good items (**recall**) | Tiny (dot product) | Recall@k |
+| Light ranking | Cheaply prune to a manageable set | Small | Recall / nDCG of top-k |
+| Heavy ranking | Order precisely (**precision**) | Large | nDCG, log loss, online metrics |
+| Re-ranking | Optimise the **list as a whole** | Rules or small models | Diversity, business metrics |
+
+## 2. Collaborative filtering
+
+The core idea: users who agreed in the past tend to agree in the future.
+- **Item–item co-occurrence** ("users who watched X also watched Y"): simple and effective for "more like this". Compute co-visitation counts, normalised for popularity.
+- **Matrix factorisation:** approximate the user × item interaction matrix as the product of user and item embedding matrices. Affinity = dot product of a user vector and an item vector. It's learned from implicit feedback, with weighting for confidence.
+- **Limitations:** cold start (new users or items have no interactions), and little use of content or context features.
+
+## 3. Two-tower retrieval models
+
+The workhorse of modern candidate generation:
+
+```mermaid
+flowchart TB
+  UF[User features<br/>history, demographics,<br/>context] --> UT[User tower<br/>neural network]
+  IF[Item features<br/>ID, content embeddings,<br/>metadata] --> IT[Item tower<br/>neural network]
+  UT --> UE[User embedding]
+  IT --> IE[Item embedding]
+  UE --> DOT((dot product<br/>= affinity))
+  IE --> DOT
+```
+
+- **Training:** positive pairs (user, item they engaged with). Negatives from the **batch** (other users' positives) plus **hard negatives**. A contrastive / softmax loss pushes positives above negatives.
+- **Sampling bias correction:** in-batch negatives over-represent popular items, so apply a log-frequency correction so popular items aren't unfairly penalised.
+- **Serving:** precompute all item embeddings into an **ANN index** (see [vector search](/learn/rag/vector-search/)). At request time, compute the user embedding once and retrieve the top few hundred items in milliseconds.
+- **Content features** in the item tower (text, image, video embeddings) let **new items** get reasonable embeddings immediately, which helps cold start.
+- **User history** can be encoded with sequence models (transformers over recent interactions), capturing evolving interests.
+
+## 4. Multiple candidate sources
+
+No single retriever catches everything. Combine sources and merge with quotas:
+
+| Source | Captures |
+|---|---|
+| Two-tower embedding retrieval | General personalised relevance |
+| Follows / subscriptions | Explicit interests (creators, friends, topics) |
+| Co-visitation / item-to-item | "More like what you just watched" |
+| Trending and popular (by region and language) | What's hot now; cold-start fallback |
+| Fresh content | New uploads that need exposure |
+| Exploration | Items the model is uncertain about |
+
+Merge, **deduplicate**, filter (already seen, blocked, unsafe, unavailable in region), and send a few hundred to ranking.
+
+## 5. Ranking
+
+The ranker scores each candidate with rich features (see [data & features](/learn/ml/data-and-features/)):
+- **User features**, **item features**, **context** (time, device, surface), and crucially **user–item interaction** features (affinity to this creator, embedding similarity, past engagement with this topic).
+- **Multi-task heads:** P(click), expected watch time or dwell, P(like), P(share), P(hide or report).
+- A **value model** combines them with tuned weights. See [problem framing](/learn/ml/problem-framing/).
+- **Position bias handling** in training (position as a feature, set to a constant at serving).
+- Architectures: deep networks with embedding layers and feature-interaction layers (cross networks, attention over user history); gradient-boosted trees for smaller systems.
+
+## 6. Re-ranking
+
+The ranker scores items **independently**, but users see a **list**. Re-ranking optimises the list:
+- **Diversity:** avoid many items from the same creator or topic in a row (MMR-style penalties, or per-creator caps). See [reranking](/learn/rag/reranking/).
+- **Freshness:** boost recent items where timeliness matters.
+- **Business rules:** promoted content slots, regional and legal restrictions, age-appropriateness.
+- **Safety and integrity:** demote borderline content, remove policy-violating items.
+- **Fairness:** ensure exposure for new and smaller creators.
+- **Already seen / dismissed** items removed.
+
+## 7. Cold start
+
+**New users:**
+- Popular and trending items by region and language.
+- **Onboarding:** ask for interests (topics, creators) in the first session.
+- Context signals: device, location, referral source.
+- **Fast adaptation:** session-based models that use the first few interactions immediately.
+
+**New items:**
+- **Content-based embeddings** (from text, image and video encoders) place them near similar items.
+- **Exploration traffic:** guarantee a small amount of exposure to collect initial engagement.
+- **Creator priors:** an established creator's new upload inherits signal from their history.
+
+## 8. Exploration vs. exploitation
+
+Always recommending the predicted best items (**exploitation**) starves the system of information about everything else.
+- **Epsilon-greedy:** a small fraction of slots show random or less-certain candidates.
+- **Thompson sampling / upper confidence bounds:** prefer items with high **uncertainty** as well as high predicted value.
+- Log **propensities** (probability each item was shown) to correct for exploration in training and off-policy evaluation.
+
+## 9. The full loop
+
+```text
+Offline: logs → labels + point-in-time features → train two-tower + ranker → validate → registry
+         → rebuild item embedding index (daily) + incremental inserts for new items
+Online:  request → candidate sources (ANN, follows, trending, fresh) → filter → rank (multi-task)
+         → value model → re-rank (diversity, rules) → response → log impressions + outcomes
+```
+
+See [serving & inference](/learn/ml/serving-and-inference/) for latency budgets, and [monitoring](/learn/ml/monitoring-and-mlops/) for feedback loops.
+
+<Callout type="interview">
+The standard answer shape: **"A funnel: several candidate sources, including two-tower ANN retrieval for personalised recall, follows, trending and fresh content; a multi-task ranker with rich user–item features combined in a value model; then re-ranking for diversity, freshness and safety. Cold start uses content embeddings and exploration, and a small exploration slice keeps feedback loops in check."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Proposing to score the whole catalogue with a deep model.
+- Only one candidate source.
+- Treating the ranked list as independent scores, with no diversity or re-ranking.
+- No cold-start plan for new users and items.
+- No exploration.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why do recommenders use a multi-stage funnel?", options: ["For simplicity", "Expensive models can't score millions of items within a latency budget; cheap stages narrow candidates for precise later stages", "To use more GPUs", "Because of regulations"], answer: 1, explanation: "Each stage trades breadth for per-item computation." },
+  { q: "What's the key metric for candidate generation?", options: ["Precision@1", "Recall@k", "Log loss", "Latency only"], answer: 1, explanation: "Retrieval must not lose good items; ranking sorts them out." },
+  { q: "How does a two-tower model help new items?", options: ["It doesn't", "Content features in the item tower give new items meaningful embeddings before they have interactions", "It ignores new items", "By retraining every second"], answer: 1, explanation: "Content-based embeddings address item cold start." },
+  { q: "What does re-ranking add on top of the ranker?", options: ["Nothing", "List-level optimisation: diversity, freshness, business and safety rules", "Candidate generation", "Feature computation"], answer: 1, explanation: "Users see a list, not independent scores." }
+]} />
+
+## Related
+
+- [Video recommendations](/learn/ml/video-recommendations/) · [Feed ranking](/learn/ml/feed-ranking/) · [Serving & inference](/learn/ml/serving-and-inference/) · [Vector search](/learn/rag/vector-search/) · [Problem framing](/learn/ml/problem-framing/)

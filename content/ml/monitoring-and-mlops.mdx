@@ -1,0 +1,150 @@
+---
+title: Monitoring & MLOps
+description: How to keep production ML healthy, covering what to monitor (system health, data quality, feature and prediction distributions, model performance, business metrics), types of drift (data, concept, label) and how to detect them, delayed-label monitoring, alerting and dashboards, retraining triggers, feedback loops and exploration, incident response for ML, the MLOps lifecycle and maturity levels, platform components, and governance.
+track: ml
+type: concept
+difficulty: medium
+tags: [monitoring, mlops, drift, retraining, observability, governance]
+order: 70
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- ML systems fail **silently**: the service is up, but predictions get worse. Monitor four layers: **system health** (latency, errors), **data quality** (schema, missing values, volumes), **distributions** (features and predictions vs. a baseline), and **model and business performance** (metrics against labels, plus KPIs).
+- **Drift:** **data drift** (input distributions change), **concept drift** (the relationship between inputs and labels changes, as in fraud tactics) and **label drift** (the base rate changes). Detect it with distribution distances (PSI, KL) and performance tracking.
+- Labels are often **delayed**, so use **proxy signals** (prediction distributions, early feedback, human review samples) until true labels arrive.
+- Respond with **retraining** (scheduled and drift-triggered), **rollback**, and **fallbacks**. Watch **feedback loops**, and keep **exploration** traffic.
+- **MLOps** automates the lifecycle: data and feature pipelines, training, validation, deployment and monitoring, with versioning, lineage and governance (model cards, access, fairness reviews).
+</TLDR>
+
+## 1. Why ML monitoring is different
+
+A normal service fails loudly: errors, timeouts. An ML model can fail **quietly**:
+- An upstream team renames a field, a feature becomes null, and the model keeps predicting, badly.
+- User behaviour shifts (a holiday, a viral trend, a new market) and the model's assumptions no longer hold.
+- Fraudsters adapt to the model, so yesterday's patterns stop working.
+- The model's own recommendations narrow what users see, and data diversity shrinks.
+
+Without ML-specific monitoring, these show up weeks later as a vague drop in business metrics.
+
+## 2. What to monitor
+
+| Layer | Metrics | Alert examples |
+|---|---|---|
+| **System** | Latency (p50/p99), error rate, throughput, resource use, timeouts, fallback rate | p99 latency over budget; fallback rate above 1% |
+| **Data quality** | Schema checks, missing or null rates, value ranges, row volumes, freshness of feature tables | A feature's null rate jumps from 0.5% to 40%; a table is 6 hours stale |
+| **Feature distributions** | Distribution distance vs. training or last week's baseline, per feature | PSI over 0.25 on a key feature |
+| **Prediction distributions** | Mean predicted score, positive rate at threshold, score histogram | Predicted fraud rate doubles overnight |
+| **Model performance** | Precision, recall, AUC, calibration, nDCG once labels arrive, overall and **by slice** | Recall drops 10% for a region |
+| **Business** | CTR, watch time, conversion, fraud losses, complaints | Revenue per session down significantly vs. the forecast |
+
+**Slices** matter: aggregate metrics hide problems in new users, small countries, specific devices or languages.
+
+## 3. Drift
+
+| Type | What changes | Example | Detection |
+|---|---|---|---|
+| **Data (covariate) drift** | The distribution of inputs P(X) | New app version changes device mix; a new market launches | Feature distribution distances |
+| **Concept drift** | The relationship P(Y given X) | Fraudsters change tactics; user tastes shift | Performance decline on fresh labels |
+| **Label (prior) drift** | The base rate P(Y) | Fraud rate spikes during a holiday sale | Label rate tracking; predicted positive rate |
+| **Upstream / pipeline drift** | How a feature is computed | A unit change from seconds to milliseconds; a bug | Data quality checks, schema contracts |
+
+**Measuring distribution shift:**
+- **PSI (population stability index):** compares binned distributions. A common rule of thumb: under 0.1 is stable, 0.1–0.25 is moderate drift, over 0.25 is significant.
+- **KL / Jensen–Shannon divergence, Kolmogorov–Smirnov tests** for continuous features.
+- For embeddings, track distances between mean vectors, or use a drift classifier (can a model tell old data from new?).
+
+Not all drift hurts: prioritise features with high **importance**, and confirm with performance metrics when possible.
+
+## 4. Monitoring with delayed labels
+
+Fraud chargebacks take weeks; conversions take days. Until labels arrive:
+- Watch **prediction distributions** and **feature drift** as early warnings.
+- Use **early proxies:** user reports, manual review outcomes, short-window engagement.
+- **Human review samples:** label a small random sample of predictions daily for fast, unbiased quality estimates.
+- Once true labels mature, compute real performance and compare with the proxies.
+
+## 5. Responding to problems
+
+| Situation | Response |
+|---|---|
+| Pipeline or data bug | Fix upstream; block training on bad data (validation gates); retrain if a bad model shipped |
+| Bad model deployed | **Roll back** via the model registry immediately |
+| Gradual drift | Retrain on recent data (scheduled cadence, or triggered by drift and performance thresholds) |
+| Sudden concept shift (new fraud pattern) | Emergency rules as a stopgap; label new examples quickly; retrain; consider online learning |
+| Model unavailable | Fallbacks (previous model, heuristics, rules). See [serving](/learn/ml/serving-and-inference/) |
+
+**Retraining triggers:** a **schedule** (daily or weekly) plus **event triggers** (drift above a threshold, performance below a threshold, a big product change). Always pass the same validation gates as a normal release. See [training pipelines](/learn/ml/training-pipelines/).
+
+## 6. Feedback loops and exploration
+
+Recommendation and ranking models create their own training data:
+- **Degenerate loops:** the model shows only what it already believes users like, so it never learns about other items, and diversity shrinks.
+- **Popularity amplification:** popular items get more exposure, so more clicks, so more exposure.
+- **Adversarial loops:** fraud and spam models train on data shaped by attackers' responses to the previous model.
+
+Mitigations:
+- **Exploration:** reserve a small share of traffic for randomised or uncertainty-driven choices (epsilon-greedy, Thompson sampling, bandits), and log the propensities.
+- **Diversity and fairness constraints** in re-ranking.
+- **Holdout groups** that receive non-personalised or older-model experiences, to measure long-term effects.
+- **Periodic audits** of catalogue coverage and exposure distribution.
+
+## 7. Incident response for ML
+
+- **Runbooks:** how to roll back a model, disable a feature, switch to fallback rules, and pause retraining.
+- **Kill switches** for models that take automatic actions (blocking transactions, removing content).
+- **Root cause analysis:** data change, code change, model change, or world change? Lineage (which data and code produced which model) makes this fast.
+- **Post-incident:** add validation checks and monitors that would have caught it.
+
+## 8. The MLOps lifecycle
+
+```mermaid
+flowchart LR
+  D[Data + feature pipelines<br/>validated, versioned] --> T[Training pipeline<br/>tracked experiments]
+  T --> V[Validation gates]
+  V --> R[(Model registry)]
+  R --> DEP[Deployment<br/>shadow, canary, A/B]
+  DEP --> M[Monitoring<br/>system, data, drift, performance]
+  M -- drift / decay --> T
+  M -- incidents --> RB[Rollback]
+  DEP --> LOGS[(Prediction + outcome logs)]
+  LOGS --> D
+```
+
+**Maturity levels (roughly):**
+1. **Manual:** notebooks, manual deploys, no monitoring.
+2. **Automated training:** pipelines retrain on a schedule; models are registered.
+3. **Automated delivery:** CI/CD for models with validation gates, staged rollouts and monitoring-triggered retraining.
+
+**Platform components:** feature store, training orchestration, experiment tracking, model registry, serving infrastructure, monitoring and drift detection, data validation, lineage and metadata.
+
+## 9. Governance
+
+- **Model cards:** purpose, training data, metrics by slice, limitations, owners.
+- **Access control and approvals** for training on sensitive data and deploying high-impact models.
+- **Fairness reviews:** performance and outcomes across groups, for models affecting people (credit, hiring, moderation).
+- **Audit trails:** who changed what, when, and which model made each decision (essential in regulated domains).
+- **Data retention and deletion** propagated to training sets and features.
+
+<Callout type="interview">
+A strong monitoring answer covers the layers and the loop: **"Beyond latency and errors, I'd monitor data quality and feature drift (PSI on top features), prediction distributions as early warnings while labels are delayed, and performance by slice once labels arrive, with daily human-labelled samples. Retraining is scheduled plus drift-triggered, through the same validation gates, with one-click rollback, and a small exploration slice limits feedback loops."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Monitoring only system health.
+- No plan for delayed labels.
+- Aggregate-only metrics that hide slice regressions.
+- Automatic retraining without validation gates (which can automatically ship a broken model).
+- No exploration, letting feedback loops narrow the system.
+</Callout>
+
+<Quiz questions={[
+  { q: "Fraudsters change tactics so existing features predict fraud less well. What kind of drift is this?", options: ["Data drift", "Concept drift", "Label drift", "No drift"], answer: 1, explanation: "The relationship between inputs and the label changed." },
+  { q: "Labels arrive 60 days late. What gives early warning of model problems?", options: ["Nothing until labels arrive", "Feature and prediction distribution monitoring, proxy signals and daily human-labelled samples", "Only latency metrics", "Retraining daily without checks"], answer: 1, explanation: "Early signals bridge the label delay." },
+  { q: "A key feature's PSI is 0.35. What does it suggest?", options: ["Stable distribution", "Significant distribution shift worth investigating", "Perfect model", "Missing labels"], answer: 1, explanation: "Above 0.25 is commonly treated as significant drift." },
+  { q: "Why keep a small exploration slice in a recommender?", options: ["To lower costs", "To gather data on items the model wouldn't otherwise show, limiting feedback loops and selection bias", "To test latency", "It's required by law"], answer: 1, explanation: "Exploration keeps the training data informative." }
+]} />
+
+## Related
+
+- [Training pipelines](/learn/ml/training-pipelines/) · [Serving & inference](/learn/ml/serving-and-inference/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Data & features](/learn/ml/data-and-features/) · [Metrics & monitoring (HLD)](/learn/hld/metrics-monitoring/)
