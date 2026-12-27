@@ -1,0 +1,170 @@
+---
+title: Authorization (OAuth 2.1)
+description: How MCP authorizes access to remote servers, covering the roles (MCP server as resource server, authorization server, MCP client), the discovery flow (401 with WWW-Authenticate, Protected Resource Metadata, authorization server metadata), client registration (Client ID Metadata Documents, pre-registration, deprecated dynamic registration), authorization code flow with PKCE, resource indicators and audience-bound tokens, token validation, scopes and step-up, issuer validation, forbidden token passthrough, downstream access, stdio credentials, and enterprise patterns.
+track: mcp
+type: concept
+difficulty: hard
+tags: [mcp, oauth, authorization, pkce, security, identity]
+order: 80
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Remote MCP authorization is built on **OAuth 2.1**. The **MCP server is an OAuth resource server**: it validates access tokens. A separate (or co-located) **authorization server** signs users in and issues tokens. The **MCP client** is an OAuth client acting for the user.
+- **Discovery:** an unauthenticated request gets **401** with a `WWW-Authenticate` header pointing to the server's **Protected Resource Metadata** (RFC 9728), which lists its authorization server(s). The client then fetches the **authorization server metadata**.
+- **Client registration:** prefer **Client ID Metadata Documents** (the `client_id` is an HTTPS URL that serves the client's metadata), or pre-registration. **Dynamic Client Registration** is deprecated but kept for compatibility.
+- The client uses the **authorization code flow with PKCE**, includes the **`resource`** parameter (RFC 8707) so tokens are **bound to that MCP server**, and validates the **issuer** (`iss`) in the response. The server must reject tokens **not issued for it**, and must **never pass client tokens through** to other APIs.
+- Use **narrow scopes** with **step-up** (a 403 insufficient-scope response prompting a broader grant only when needed). **stdio** servers don't use this flow: they take credentials from local configuration.
+</TLDR>
+
+## 1. Roles
+
+```mermaid
+flowchart LR
+  U[User] --> C[MCP client<br/>OAuth client in the host]
+  C -- bearer token --> S[MCP server<br/>OAuth resource server]
+  C -- sign-in, consent, tokens --> AS[Authorization server<br/>company IdP or vendor]
+  S -- trusts tokens from --> AS
+  S --> API[Underlying system<br/>APIs, data]
+```
+
+| Role | OAuth term | Responsibilities |
+|---|---|---|
+| MCP server | **Resource server** | Publish Protected Resource Metadata; validate every token (signature, expiry, audience, scopes); enforce per-user access |
+| Authorization server | **Authorization server** | Authenticate users, get consent, issue access and refresh tokens; publish metadata |
+| MCP client | **Client** | Discover metadata, register (or identify itself), run the authorization flow with PKCE, store tokens securely, attach them to requests, refresh them |
+
+Separating the authorization server from the MCP server means you can reuse an existing identity provider (company SSO, a vendor's login) instead of building login into every MCP server.
+
+## 2. The flow end to end
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client
+  participant S as MCP server
+  participant AS as Authorization server
+  participant U as User browser
+  C->>S: POST /mcp (no token)
+  S-->>C: 401 WWW-Authenticate with resource_metadata URL and scope
+  C->>S: GET Protected Resource Metadata
+  S-->>C: resource URI, authorization_servers, scopes
+  C->>AS: GET authorization server metadata
+  AS-->>C: endpoints, supported features
+  C->>U: open authorization URL with PKCE challenge and resource parameter
+  U->>AS: sign in and consent
+  AS-->>C: redirect with code and iss
+  C->>AS: exchange code with PKCE verifier and resource
+  AS-->>C: access token for this MCP server, refresh token
+  C->>S: POST /mcp with Bearer token
+  S-->>C: result
+```
+
+### Step 1: discovery from a 401
+
+When the client calls without a valid token, the server responds **401 Unauthorized** with a `WWW-Authenticate` header that points to its **Protected Resource Metadata** document, and should indicate the **scope** needed for the operation. Clients should treat that scope hint as the scope to request for the current operation, rather than asking for everything up front.
+
+### Step 2: Protected Resource Metadata (RFC 9728)
+
+MCP servers **must** publish it (commonly under `/.well-known/oauth-protected-resource`), and clients **must** use it to find the authorization server:
+
+```json
+{
+  "resource": "https://tickets.example.com/mcp",
+  "authorization_servers": ["https://login.example.com"],
+  "scopes_supported": ["tickets:read", "tickets:write"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+### Step 3: authorization server metadata
+
+The client fetches the authorization server's metadata (via OAuth authorization server metadata or OpenID Connect discovery; clients must support both) to find the authorization and token endpoints and supported features.
+
+### Step 4: client registration
+
+The authorization server must know the client. Options:
+
+| Mechanism | How | When |
+|---|---|---|
+| **Client ID Metadata Documents (CIMD)** | The `client_id` **is an HTTPS URL** hosting the client's metadata (name, redirect URIs, and so on); the authorization server fetches it | **Preferred** when client and server have no prior relationship, the common case for MCP |
+| **Pre-registration** | The client is registered in advance with the authorization server | Known clients, enterprise setups |
+| **Dynamic Client Registration (RFC 7591)** | The client POSTs to a registration endpoint to get a client ID | **Deprecated** in 2026-07-28; kept for authorization servers that don't support CIMD |
+
+Client credentials are bound to the authorization server that issued them: clients must key stored credentials by issuer, and must not reuse them with a different authorization server.
+
+### Step 5: authorization code + PKCE
+
+- The client sends the user to the authorization endpoint with a **PKCE code challenge** (a hash of a random secret), the requested **scopes**, and the **`resource`** parameter (the MCP server's canonical URI).
+- After sign-in and consent, the authorization server redirects back with a **code**, and should include the **`iss`** (issuer) parameter (RFC 9207). The client **must validate** `iss` against the expected issuer before redeeming the code, defending against mix-up attacks.
+- The client exchanges the code plus the **PKCE verifier** for tokens. PKCE ensures a stolen code is useless without the verifier.
+
+### Step 6: calling the server
+
+Every request carries `Authorization: Bearer <token>`. Tokens expire, and the client refreshes them with the refresh token, re-running authorization if refresh fails.
+
+## 3. Audience binding and token validation
+
+**Resource indicators (RFC 8707):** by passing `resource=https://tickets.example.com/mcp`, the client asks for a token **only valid for that server**. The token's **audience** identifies the MCP server.
+
+**Servers must validate every token:**
+- Signature (or introspection with the authorization server).
+- Expiry.
+- **Audience:** the token was issued **for this server**. Reject tokens meant for other services.
+- **Scopes** for the requested operation.
+- Map the subject to a user and tenant, then **authorise in the underlying system**.
+
+Why audience matters: without it, a token a user gave to one MCP server could be **replayed** by that server (or an attacker who stole it) against other servers or APIs trusting the same authorization server.
+
+## 4. No token passthrough
+
+An MCP server **must not** accept tokens that weren't issued for it, and must not **forward** the client's token to downstream APIs. If the server needs to call another API on the user's behalf:
+- Obtain a **separate token for that API**: via token exchange, a separate OAuth grant, or its own service credentials with user-level authorization checks.
+- That keeps audiences correct, permissions auditable, and blast radius contained.
+
+Passthrough breaks accountability (downstream services can't tell which client acted), bypasses controls the downstream API expects, and makes stolen tokens far more powerful.
+
+## 5. Scopes and step-up
+
+- Design **granular scopes** (`tickets:read`, `tickets:write`, `admin`).
+- Request **minimal scopes** first (the 401's scope hint helps).
+- When an operation needs more, the server responds **403** with an `insufficient_scope` error naming the required scope. The client runs authorization again for the additional scope (**step-up**), with the user's consent.
+- The **tool list may vary by authorization:** show only the tools the caller's scopes permit.
+
+## 6. stdio servers
+
+The HTTP authorization flow doesn't apply to stdio. Local servers get credentials from **environment variables or configuration** set up by the user (an API token, a local credentials file). Guidance:
+- Use **least-privilege**, scoped tokens.
+- Don't print secrets to logs.
+- Prefer OS keychains or secret managers over plain-text config where possible.
+
+## 7. Enterprise patterns
+
+- **Company identity provider as the authorization server:** MCP servers trust the corporate IdP. Users sign in with SSO, and group membership maps to scopes and permissions.
+- **Central gateways:** an MCP gateway can terminate authorization, apply policies (which users can use which servers and tools), and route to internal servers. Each internal server should still validate tokens and authorise per user. See [MCP in production](/learn/mcp/mcp-in-production/).
+- **Admin-approved servers and clients:** organisations allowlist which MCP servers and clients may be used, and pre-register them.
+- **Short-lived tokens, refresh rotation, and revocation** when users leave or devices are lost.
+- **Audit logs** linking every tool call to a user, client and token.
+
+<Callout type="interview">
+The core points: **"The MCP server is an OAuth resource server. Clients discover its authorization server from Protected Resource Metadata after a 401, identify themselves (preferably with a Client ID Metadata Document), run authorization code with PKCE and a resource indicator so the token is audience-bound, and validate the issuer. The server validates every token's audience and scopes, authorises per user, and never passes tokens through to other APIs."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Accepting any token from the identity provider without checking its audience.
+- Forwarding the client's token to downstream APIs.
+- Requesting broad scopes up front instead of step-up.
+- Building custom login into each MCP server instead of using an authorization server.
+- Skipping issuer validation, or omitting PKCE.
+</Callout>
+
+<Quiz questions={[
+  { q: "In MCP authorization, what role does the MCP server play?", options: ["Authorization server", "OAuth resource server that validates access tokens", "OAuth client", "Identity provider"], answer: 1, explanation: "It protects resources; an authorization server issues tokens." },
+  { q: "How does a client discover which authorization server to use?", options: ["It's hard-coded in MCP", "From the server's Protected Resource Metadata, referenced in the 401 WWW-Authenticate response", "From DNS TXT records", "From the tool list"], answer: 1, explanation: "RFC 9728 metadata is mandatory for servers and must be used by clients." },
+  { q: "Why include the resource parameter (RFC 8707) when requesting tokens?", options: ["To speed up login", "So the token is audience-bound to this specific MCP server and can't be replayed elsewhere", "It sets the scopes", "It's optional decoration"], answer: 1, explanation: "Audience binding limits a token's usefulness to its intended server." },
+  { q: "Which client registration mechanism is preferred in the 2026-07-28 spec when there's no prior relationship?", options: ["Dynamic Client Registration", "Client ID Metadata Documents, where the client_id is an HTTPS URL to the client's metadata", "Shared passwords", "No registration"], answer: 1, explanation: "DCR is deprecated in favour of CIMD." },
+  { q: "An MCP server needs to call a payroll API for the user. What must it not do?", options: ["Check permissions", "Forward the client's MCP access token to the payroll API", "Use token exchange", "Log the call"], answer: 1, explanation: "Token passthrough is prohibited; get a token issued for the payroll API." }
+]} />
+
+## Related
+
+- [MCP security](/learn/mcp/mcp-security/) · [Transports](/learn/mcp/transports/) · [Building servers](/learn/mcp/building-servers/) · [MCP in production](/learn/mcp/mcp-in-production/) · [Agent security](/learn/agents/agent-security/) · [API gateway](/learn/hld/api-gateway/)

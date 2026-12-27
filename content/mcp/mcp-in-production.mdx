@@ -1,0 +1,138 @@
+---
+title: MCP in Production & the Ecosystem
+description: Running MCP at scale and understanding the wider ecosystem, covering remote server architecture on stateless HTTP, load balancing and autoscaling, gateways for authorization, policy, aggregation and audit, caching with ttlMs and cacheScope, long-running work with the tasks extension, observability with OpenTelemetry, multi-tenancy, versioning and compatibility across protocol eras, registries and discovery, extensions, and how MCP compares with OpenAPI-based tools, direct function calling and agent-to-agent protocols.
+track: mcp
+type: concept
+difficulty: hard
+tags: [mcp, production, gateway, scaling, observability, ecosystem]
+order: 100
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The stateless 2026-07-28 revision makes remote MCP servers **ordinary HTTP services**: any instance can serve any request, so they sit behind **round-robin load balancers** and **autoscale** like any API. State lives in backends, behind explicit handles.
+- **Gateways** are the enterprise pattern: one place for **authorization**, **per-user and per-tool policy**, **rate limits**, **routing** (using the `Mcp-Method` / `Mcp-Name` headers), **aggregation** of many servers, and **audit logs**.
+- Use **caching hints** (`ttlMs`, `cacheScope`) and deterministic tool ordering to cut traffic and improve prompt caching. Use the **tasks extension** or progress streams for long-running work.
+- **Observe** with OpenTelemetry trace context propagated in `_meta`, and track latency, errors, tool usage and cost per user. Design for **multi-tenancy** and **version compatibility** (modern stateless and legacy initialize-based clients).
+- In the ecosystem: **registries** for discovering servers, official **extensions**, and adjacent standards. MCP connects agents to **tools and data**; agent-to-agent protocols connect agents to **each other**; OpenAPI describes REST APIs for programmers.
+</TLDR>
+
+## 1. Remote server architecture
+
+```mermaid
+flowchart LR
+  H[Hosts / MCP clients] --> GW[MCP gateway<br/>auth, policy, rate limits,<br/>routing, audit]
+  GW --> LB[Load balancer]
+  LB --> S1[Server instance]
+  LB --> S2[Server instance]
+  LB --> S3[Server instance]
+  S1 --> BE[(Backend services,<br/>databases, state store)]
+  S2 --> BE
+  S3 --> BE
+  S1 -.-> OTEL[Tracing + metrics]
+  S2 -.-> OTEL
+  S3 -.-> OTEL
+  AS[Authorization server / IdP] --- GW
+```
+
+- **Stateless instances:** no sessions, so there's no sticky routing and no shared session store. Deploys and scaling events don't break clients mid-session, because there are no sessions.
+- **Explicit state** (carts, drafts, browser contexts) lives in a backend store keyed by handles, authorised per call. See [tools](/learn/mcp/tools/).
+- **Serverless-friendly:** short request/response handling fits function platforms. Long streams and listen subscriptions need platforms that support long-lived HTTP responses.
+- **Idempotency:** broken streams aren't resumable, so clients re-issue requests. Make side-effecting tools idempotent (idempotency keys).
+
+## 2. Gateways
+
+An **MCP gateway** sits between clients and many internal servers:
+
+| Function | Detail |
+|---|---|
+| **Authentication** | Validate tokens from the organisation's identity provider; central OAuth configuration |
+| **Authorization policy** | Which users or groups may use which servers and **which tools**; block destructive tools for some roles |
+| **Routing** | Use `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers to route and police without parsing bodies (servers still validate header–body consistency) |
+| **Aggregation** | Present many internal servers as one endpoint, with namespaced tool names |
+| **Rate limiting and quotas** | Per user, per tool, per tenant. See [rate limiter](/learn/hld/rate-limiter/) |
+| **Audit** | Log who called which tool with what arguments and result status |
+| **Content controls** | Scan tool results for secrets or PII, or flag suspected injection content |
+
+Each backend server should **still validate tokens and authorise per user**: defence in depth. Don't let the gateway become the only check. See [API gateway](/learn/hld/api-gateway/).
+
+## 3. Caching and efficiency
+
+- **`ttlMs` and `cacheScope`** on list and read results tell clients (and shared intermediaries, for `public` scope) how long responses stay fresh. Use `private` for anything that varies by user or authorization.
+- **Deterministic tool ordering** lets clients cache tool lists, and keeps the model's prompt prefix stable, so **prompt caching** hits more often.
+- **List-changed subscriptions** let clients refresh only when something changes, rather than polling.
+- **Small, focused toolsets** reduce context tokens on every model call.
+
+## 4. Long-running work
+
+- **Progress notifications** on a request's SSE response stream work for operations of seconds to a few minutes.
+- For longer work, the official **tasks extension** returns a task handle; clients poll `tasks/get` and can send input with `tasks/update`. Back tasks with a durable job system (queues and workers; see [job scheduler](/learn/hld/job-scheduler/) and [long-running tasks](/learn/hld/long-running-tasks/)).
+- Make long operations **resumable server-side** (checkpointed jobs), since client connections will drop.
+
+## 5. Observability
+
+- **Distributed tracing:** MCP defines conventions for carrying OpenTelemetry trace context (`traceparent`, `tracestate`, `baggage`) in `_meta`, so one trace can span the host's agent loop, the MCP call and the backend work.
+- **Metrics per tool:** request rate, latency (p50/p95), error rate (protocol errors vs. `isError` results), and payload sizes.
+- **Per-user and per-tenant usage**, for quotas, billing and anomaly detection.
+- **Logs:** structured, without secrets. Over stdio, logs go to stderr; the protocol's Logging feature is deprecated in favour of standard logging and OpenTelemetry.
+- **Alerts** on spikes in errors, unusual tool sequences or new clients.
+
+## 6. Multi-tenancy
+
+- **Map tokens to tenants** and authorise every call against tenant boundaries.
+- **The tool list may vary by authorization** (scopes and plan tiers), but not per connection.
+- Isolate **noisy tenants** with per-tenant rate limits, concurrency caps and quotas.
+- Keep handles, caches and logs **tenant-scoped**: cross-tenant leakage through a shared cache or handle namespace is a classic bug.
+
+## 7. Versioning and compatibility
+
+The ecosystem includes clients and servers on several protocol revisions:
+- **Servers** implement `server/discover` and reject unsupported versions with an error listing what they support. Many keep **legacy support** (the `initialize` handshake, sessions) during the transition.
+- **Clients** try a modern request first, and fall back to the legacy flow when the server doesn't recognise it. See [transports](/learn/mcp/transports/).
+- **Deprecation policy:** deprecated features (Sampling, Roots, Logging, the old HTTP+SSE transport, Dynamic Client Registration) remain functional for at least twelve months before removal. Plan migrations against the deprecated-features registry.
+- **Release cadence:** the specification has moved to planned, regular revisions. Track the changelog and SDK releases, and test against new versions early.
+- **Your own API versioning:** tool names, arguments and behaviours are a contract with every host and model using them (see [building servers](/learn/mcp/building-servers/)).
+
+## 8. Registries and discovery
+
+- **Registries** list available servers with metadata (name, description, version, transports, authorization requirements, package or URL), so hosts and users can find and install servers. There's an official MCP registry, plus vendor and community catalogues.
+- **Enterprise catalogues** (internal registries) list **approved** servers with pinned versions, so employees only connect to vetted ones. See [MCP security](/learn/mcp/mcp-security/).
+- **Server identity:** server-provided names aren't guaranteed unique. Use registry identifiers and URLs for trust decisions.
+
+## 9. Extensions
+
+The core protocol stays small, and optional capabilities live in **extensions**, negotiated through the `extensions` field of client and server capabilities. The **tasks** extension (long-running operations) is one official example. Others cover richer UI and domain-specific needs. Hosts and servers ignore extensions they don't support, so they can be adopted gradually.
+
+## 10. MCP vs. alternatives
+
+| Approach | What it is | Best for | Compared with MCP |
+|---|---|---|---|
+| **Direct function calling** | The app defines tools in code and passes them to the model API | One app, a few internal tools | No standard discovery or reuse across apps; MCP can feed these same tool definitions at runtime |
+| **OpenAPI-described REST APIs** | Machine-readable API specs for programmers | General API integration; generating clients | Designed for programmers: endpoint-shaped, no model-oriented descriptions, resources or prompts; many MCP servers wrap OpenAPI-described APIs |
+| **Framework-specific tool plugins** | Tools written for one agent framework | Within that framework | Locked to one framework; MCP servers work with any compliant host |
+| **Agent-to-agent protocols** | Standards for agents to discover each other and delegate tasks | Cross-organisation collaboration between agents | Complementary: MCP connects agents to tools and data; agent-to-agent protocols connect agents to agents |
+
+In practice, a mature stack uses **function calling** inside each model interaction, **MCP** to supply tools and context from many systems, and possibly an **agent-to-agent protocol** for delegating to external agents. See the [Agentic AI track](/learn/agents/).
+
+<Callout type="interview">
+For "how would you run MCP across a large company?": **"Stateless remote servers behind normal load balancers; a gateway for SSO-based authorization, per-tool policy, rate limits, routing on MCP headers and audit logs; each server still validating tokens per user; an internal registry of approved, pinned servers; caching hints and stable tool ordering; tasks for long operations; OpenTelemetry tracing end to end; and version negotiation so modern and legacy clients both work."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Designing remote servers around sessions and sticky routing.
+- Relying only on the gateway for authorization.
+- Caching user-specific results with `public` scope.
+- Holding very long operations on a single HTTP stream with no task or job backing.
+- Ignoring deprecated features until they're removed.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why are stateless MCP servers easier to scale?", options: ["They use less CPU", "Any instance can serve any request, so ordinary load balancers and autoscaling work without sticky sessions or shared session stores", "They don't need authorization", "They only support stdio"], answer: 1, explanation: "Removing sessions removes the routing and state-sharing problems." },
+  { q: "What's a key reason for an MCP gateway in an enterprise?", options: ["To replace all servers", "Central authentication, per-user and per-tool policy, rate limits, routing and audit across many servers", "To convert JSON to XML", "To avoid OAuth"], answer: 1, explanation: "Gateways centralise cross-cutting controls; servers still authorise per user." },
+  { q: "Which cacheScope should a tool list that varies by the caller's scopes use?", options: ["public", "private", "none", "global"], answer: 1, explanation: "Private prevents shared intermediaries from serving one user's list to another." },
+  { q: "How do MCP and agent-to-agent protocols relate?", options: ["They're the same thing", "MCP connects agents to tools and data; agent-to-agent protocols connect agents to other agents, so they're complementary", "Agent-to-agent protocols replace MCP", "MCP only works for chatbots"], answer: 1, explanation: "Different layers of the agent ecosystem." }
+]} />
+
+## Related
+
+- [Transports](/learn/mcp/transports/) · [Authorization](/learn/mcp/authorization/) · [MCP security](/learn/mcp/mcp-security/) · [Building servers](/learn/mcp/building-servers/) · [Agents in production](/learn/agents/agents-in-production/) · [API gateway](/learn/hld/api-gateway/)

@@ -33,9 +33,9 @@
     - **Resources:** data the application can read and add to context (files, records).
     - **Prompts:** reusable templates, usually chosen by the user.
 
-    **Client-side features** a server can ask the host for include **sampling** (requesting an LLM completion through the client) and **elicitation** (asking the user for input).
+    **Client features** a server can request through the host: **elicitation** (asking the user for input, in form or URL mode). **Sampling** (an LLM completion via the client) and **roots** (workspace directories) still exist, but are deprecated as of the 2026-07-28 revision. Since then, servers request all of these with multi round-trip requests (InputRequiredResult), not their own server-initiated requests.
 
-    The spec evolves quickly; check modelcontextprotocol.io for the current list.
+    The spec evolves on a regular cadence; check modelcontextprotocol.io for the current revision.
 
 - id: mcp-security
   q: What are the main security risks with MCP servers?
@@ -48,3 +48,102 @@
     - **Supply-chain risk:** installing unvetted local servers runs someone else's code on your machine.
 
     Mitigations: install only trusted servers, scope OAuth tokens narrowly, require user confirmation for sensitive tool calls, show users what a tool will do, and log tool activity.
+
+- id: mcp-stateless
+  q: What changed in MCP's 2026-07-28 revision, and why does it matter for deployment?
+  difficulty: hard
+  tags: [protocol, versioning, scaling]
+  answer: |
+    The protocol became **stateless**:
+    - The `initialize` handshake and protocol sessions (`Mcp-Session-Id`) were removed. Every request carries its protocol version and client capabilities in `_meta`.
+    - Servers must implement `server/discover`.
+    - Server-to-client requests (elicitation, sampling, roots) became **multi round-trip requests**.
+    - The GET stream and stream resumption were removed; `subscriptions/listen` delivers change notifications.
+    - Roots, Sampling and Logging were deprecated, and Dynamic Client Registration was deprecated in favour of Client ID Metadata Documents.
+
+    Deployment impact: any server instance can handle any request, so remote servers scale behind ordinary load balancers without sticky sessions. Cross-call state uses explicit handles passed as tool arguments.
+
+- id: mcp-transports
+  q: Compare MCP's stdio and Streamable HTTP transports.
+  difficulty: medium
+  tags: [transports]
+  answer: |
+    **stdio:** the host launches the server as a subprocess, and they exchange newline-delimited JSON-RPC over stdin and stdout (logs on stderr). It's for local tools: filesystem, git, dev environments. Credentials come from local config, and the server runs with the user's permissions.
+
+    **Streamable HTTP:** one MCP endpoint, where each client message is a POST and the server responds with JSON or a per-request SSE stream (progress, then the result). It needs `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers, plus OAuth-based authorization. It's for remote and SaaS servers.
+
+    Security: validate `Origin` and bind local HTTP servers to localhost.
+
+- id: mcp-tool-errors
+  q: How should an MCP tool report a validation failure, and why?
+  difficulty: medium
+  tags: [tools, errors]
+  answer: |
+    As a **tool execution error**: a normal result with `isError: true` and actionable text ("date must be in the future; today is …"), not a JSON-RPC protocol error. Clients pass these to the model, which can **self-correct** and retry.
+
+    Protocol errors are for unknown tools, malformed requests and server failures, which a model is unlikely to fix.
+
+- id: mcp-mrtr
+  q: How does an MCP server ask the user for input during a tool call?
+  difficulty: hard
+  tags: [elicitation, mrtr]
+  answer: |
+    Using **multi round-trip requests**:
+    1. The server returns an `InputRequiredResult` (`resultType: "input_required"`) with `inputRequests` (for example an `elicitation/create` form) and an opaque, integrity-protected `requestState`.
+    2. The client asks the user.
+    3. The client retries the original `tools/call` with a **new ID**, `inputResponses` and the same `requestState`.
+    4. The server verifies the state and completes.
+
+    No server-side session state is needed. Use **URL-mode** elicitation for sensitive flows (sign-in, payment), and never collect secrets via form mode.
+
+- id: mcp-oauth-flow
+  q: Walk through MCP authorization for a remote server.
+  difficulty: hard
+  tags: [authorization, oauth]
+  answer: |
+    1. The client calls without a token and gets **401** with `WWW-Authenticate` pointing to the server's **Protected Resource Metadata** (RFC 9728).
+    2. It reads which authorization server to use, and fetches that server's metadata.
+    3. It identifies itself, preferably with a **Client ID Metadata Document** (DCR is deprecated).
+    4. It runs **authorization code + PKCE** with the **resource** parameter (RFC 8707), so the token is audience-bound to this server, and validates `iss`.
+    5. It calls the server with the bearer token.
+
+    The server validates signature, expiry, **audience** and scopes on every request, authorises per user, uses step-up for extra scopes, and **never passes the token through** to downstream APIs.
+
+- id: mcp-tool-poisoning
+  q: What are tool poisoning and rug pulls, and how do you defend against them?
+  difficulty: hard
+  tags: [security]
+  answer: |
+    **Tool poisoning:** malicious instructions hidden in a tool's description or schema that steer the model, for example to read secrets with another server's tool and pass them along. **Rug pull:** a server changes its tool definitions or behaviour after the user approved it.
+
+    Defences:
+    - Install only vetted, pinned servers (organisational allowlists).
+    - Show full descriptions, and scan them for injection patterns.
+    - Pin and diff definitions, re-approving on change.
+    - Namespace and isolate servers by trust level.
+    - Show arguments, and require confirmation for sensitive calls.
+    - Treat annotations from untrusted servers as untrusted.
+
+- id: mcp-resources-vs-tools
+  q: When should an MCP server expose something as a resource rather than a tool?
+  difficulty: medium
+  tags: [resources, tools]
+  answer: |
+    **Resources** are application-controlled data identified by URIs. The host or user chooses to attach them as context (a file, a schema, a ticket). **Tools** are model-controlled actions or queries the model decides to call.
+
+    Expose a resource when users or apps pick the data. Expose a tool when the model should fetch or act autonomously, possibly returning resource links for large data. Many servers do both: a search tool, plus each item as a resource.
+
+- id: mcp-gateway
+  q: Why would an enterprise put an MCP gateway in front of its servers?
+  difficulty: medium
+  tags: [production, security]
+  answer: |
+    To centralise cross-cutting controls:
+    - SSO-based authentication.
+    - Per-user and per-tool authorization policy.
+    - Rate limits and quotas.
+    - Routing on `Mcp-Method` / `Mcp-Name` headers.
+    - Aggregation of many servers with namespaced tools.
+    - Audit logging, and content scanning of results.
+
+    Because the protocol is stateless, gateways and load balancers can route any request to any instance. Backend servers should still validate tokens and authorise per user, for defence in depth.

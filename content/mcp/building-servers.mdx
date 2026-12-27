@@ -1,0 +1,170 @@
+---
+title: Building MCP Servers
+description: How to design and build a good MCP server, covering when to build one, choosing what to expose (tools, resources, prompts), designing a model-friendly surface over an existing API, an example server with an SDK, input validation and errors, authorization and multi-tenancy, handling large data and long operations, testing with an inspector and evaluations, packaging and distribution for stdio and remote use, versioning, and a worked design for an internal ticketing system.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, servers, sdk, api-design, testing, deployment]
+order: 70
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Build an MCP server when you want **many AI applications** to use a system through one integration: your SaaS product, an internal API, a database, a developer tool.
+- Design for the **model, not the programmer**: a small set of **task-shaped tools** with clear descriptions, constrained schemas, concise results and actionable errors. Don't mirror every REST endpoint.
+- Use an **official SDK** (several languages are available, at different support tiers). It handles JSON-RPC, transports, schemas and protocol versions, so you write handlers.
+- Validate inputs, return **tool execution errors** the model can act on, **authorise every call** per user (remote servers act as OAuth resource servers), keep servers **stateless** with explicit handles, and paginate or link large data.
+- Test with an **inspector** tool, unit tests and **agent-level evaluations** on realistic tasks. Distribute local servers as packages (run over stdio), and remote servers as HTTPS endpoints with authorization.
+</TLDR>
+
+## 1. When to build one
+
+Good candidates:
+- **Your product:** let customers use it from any AI assistant or agent.
+- **Internal systems:** ticketing, wikis, deployment tools, analytics, so internal agents and assistants share one integration.
+- **Data sources:** databases, data warehouses and search indexes, exposed safely with read-only tools and resources.
+- **Developer tooling:** local build, test and debug tools, via stdio.
+
+Check first whether a well-maintained server already exists. Many vendors publish official ones.
+
+## 2. Choose what to expose
+
+| Primitive | Use for | Example (ticketing system) |
+|---|---|---|
+| **Tools** | Actions and queries the model should decide to make | `search_tickets`, `get_ticket`, `create_ticket`, `add_comment`, `update_status` |
+| **Resources** | Data the user or app attaches as context | `tickets://WEB-4821`, `tickets://projects/WEB/workflow` |
+| **Prompts** | Reusable user-invoked workflows | `/triage_ticket`, `/weekly_summary` |
+
+Start with **tools** (the most widely supported), then add resources and prompts where hosts and users benefit. See [tools](/learn/mcp/tools/) and [resources & prompts](/learn/mcp/resources-and-prompts/).
+
+## 3. Design a model-friendly surface
+
+Wrapping an existing API **endpoint by endpoint** usually gives a poor server:
+
+| Endpoint-shaped | Model-friendly |
+|---|---|
+| `GET /users?email=`, `GET /tickets?assignee_id=`, `GET /tickets/{id}/comments` | `search_tickets(query, assignee_email, status)` returning tickets with assignee names and comment counts |
+| Requires internal numeric IDs | Accepts human identifiers (`WEB-4821`, emails, project keys) and resolves them inside |
+| Returns full JSON records with 60 fields | Returns the 6–8 fields the model needs, in readable form |
+| Errors: `404` | "No ticket WEB-4812. Did you mean WEB-4821 (Login crash on Safari)?" |
+
+Principles (detailed in [tool design for agents](/learn/agents/tool-design/)):
+- **Few, distinct, task-shaped tools** (often 5–20).
+- **Descriptions** that say what the tool does, **when** to use it, and what it returns.
+- **Constrained schemas**: enums, formats, defaults, few required fields.
+- **Concise results** with pagination, truncation notes and resource links for big data.
+- **Separate read and write tools**, and mark destructive ones with annotations so hosts can ask for confirmation.
+- **Deterministic tool order** in `tools/list` (it helps client caching and prompt caching).
+
+## 4. A minimal server (sketch)
+
+Official SDKs typically let you declare tools with decorators or registration functions, deriving JSON Schemas from type annotations. The shape (illustrative; check your SDK version's exact API):
+
+```python
+from mcp_sdk import Server, ToolError   # illustrative import; names vary by SDK and version
+
+server = Server(name="tickets", version="1.2.0")
+
+@server.tool(
+    description=(
+        "Search tickets by free text, status or assignee email. Returns up to 20 tickets "
+        "with key, title, status and assignee. Use get_ticket for full details."
+    ),
+    annotations={"readOnlyHint": True},
+)
+async def search_tickets(query: str = "", status: str = "open", assignee_email: str | None = None,
+                         ctx=None) -> list[dict]:
+    if status not in {"open", "in_progress", "closed", "any"}:
+        raise ToolError(f"status must be open, in_progress, closed or any; got '{status}'")
+    user = ctx.auth.user                      # from the validated access token (remote servers)
+    rows = await tickets_api.search(user=user, q=query, status=status, assignee=assignee_email, limit=20)
+    return [{"key": r.key, "title": r.title, "status": r.status, "assignee": r.assignee_name} for r in rows]
+
+@server.tool(description="Create a ticket in a project. Returns the new ticket key.",
+             annotations={"destructiveHint": False, "idempotentHint": False})
+async def create_ticket(project: str, title: str, body: str, ctx=None) -> dict:
+    ...
+
+if __name__ == "__main__":
+    server.run()   # stdio by default; or serve Streamable HTTP for remote use
+```
+
+What the SDK handles: JSON-RPC framing, transports, `server/discover` and version handling, schema generation, request metadata, pagination helpers, and turning `ToolError` into `isError` results.
+
+## 5. Validation and errors
+
+- **Validate every argument** beyond schema types: ranges, formats, existence, allowed values for this user.
+- **Return tool execution errors** (`isError: true`) with **actionable text**: what was wrong, what's valid, how to find the right value. Don't return them as protocol errors. See [protocol basics](/learn/mcp/protocol-basics/).
+- **Retry transient failures** to upstream APIs inside the server, and only report persistent failures.
+- **Never leak** stack traces, secrets or internal hostnames in error messages.
+
+## 6. Authorization and multi-tenancy
+
+- **Remote servers** are **OAuth resource servers**: publish Protected Resource Metadata, validate bearer tokens on **every** request (signature, expiry, **audience = this server**), and map tokens to users and tenants. See [authorization](/learn/mcp/authorization/).
+- **Authorise per call** against the user's permissions in the underlying system. A tool must never return data the user couldn't see in the product itself.
+- **Scopes:** design scopes such as `tickets:read` and `tickets:write`, and return tools appropriate to the caller's scopes (the tool list may vary by authorization).
+- **Downstream calls:** use credentials **issued for the downstream API** (for example via a token exchange), never forward the client's MCP token to other services ("token passthrough" is forbidden).
+- **Local servers** use credentials from configuration or environment, so document the minimal permissions needed.
+
+## 7. State, large data and long operations
+
+- **Stateless:** don't rely on per-connection state. For multi-step workflows, return **handles** (draft IDs, cart IDs) and authorise their use on every call. See [tools](/learn/mcp/tools/).
+- **Large data:** paginate lists, summarise, and return **resource links** for big payloads instead of inlining megabytes.
+- **Long operations:** stream **progress notifications** on the request's SSE response, or use the **tasks** extension, so clients poll for completion. Make side-effecting tools **idempotent** (accept an idempotency key), because clients re-issue requests after broken streams.
+- **Needing user input:** use **elicitation** through multi round-trip requests. See [client features](/learn/mcp/client-features/).
+
+## 8. Testing
+
+1. **Unit tests** for each handler: valid input, invalid input, permission denied, upstream failures.
+2. **Protocol testing with an inspector:** interactive tools exist for connecting to a server, listing tools, calling them with arguments, and viewing raw messages. Use them to check schemas, descriptions and results.
+3. **Agent-level evaluations:** connect the server to a real host or model, and run realistic tasks ("find the open crash tickets assigned to Maria and add a comment summarising them"). Read transcripts: does the model pick the right tools, pass valid arguments, and recover from errors? Iterate on descriptions and result formats. See [evaluating agents](/learn/agents/agent-evaluation/).
+4. **Security tests:** cross-tenant access attempts, oversized inputs, path traversal for file servers, injection payloads in data your tools return.
+
+## 9. Packaging and distribution
+
+| Mode | How users run it | Notes |
+|---|---|---|
+| **Local (stdio)** | A package launched by the host (via a package runner, a container, or a binary) | Document configuration and required permissions; sign and version releases |
+| **Remote (Streamable HTTP)** | A URL users add to their host; they sign in via OAuth | You operate it: scaling, monitoring, security, uptime. See [MCP in production](/learn/mcp/mcp-in-production/) |
+| **Both** | The same handlers, two entry points | Common for developer-facing tools |
+
+Publish metadata (name, description, version, transport, auth requirements) in a **registry** so hosts and users can discover the server.
+
+## 10. Versioning and change management
+
+- **Tool names are an API:** avoid renaming or removing tools abruptly. Add new tools or optional arguments for backward-compatible changes.
+- **Description changes alter model behaviour**, so evaluate them like code changes.
+- Changing a tool's behaviour or permissions after users approved it can look like a **rug pull** to security-conscious hosts. Communicate changes, and bump versions.
+- Support the **protocol versions** your users' hosts speak, using your SDK's negotiation and fallback support.
+
+## 11. Worked design: internal ticketing server
+
+- **Transport:** Streamable HTTP behind the company gateway; OAuth via the company identity provider; scopes `tickets:read` and `tickets:write`.
+- **Tools:** `search_tickets`, `get_ticket` (with recent comments), `create_ticket`, `add_comment`, `update_status` (validated against the project's workflow), and `assign_ticket` (resolves email to user).
+- **Resources:** `tickets://{key}` for attaching a ticket; `tickets://projects/{project}/workflow` for status rules.
+- **Prompts:** `/triage_ticket {key}` (classify severity, suggest an assignee); `/weekly_summary {project}`.
+- **Safety:** write tools marked for confirmation; per-user authorization through the ticketing API; rate limits per user; audit logs of every call.
+- **Testing:** an evaluation suite of 30 realistic requests run in a staging instance; transcripts reviewed after each description change.
+
+<Callout type="interview">
+For "design an MCP server for X", structure it like this: **"I'd expose a small set of task-shaped tools with clear descriptions and constrained schemas, a few resources for attachable context, and prompts for common workflows; validate and authorise every call per user, with OAuth for remote use; return actionable isError results; stay stateless with explicit handles; and test with an inspector plus agent-level evals."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- One tool per REST endpoint, with raw JSON responses.
+- Returning everything the user's token can't see, or forwarding the client's token downstream.
+- Logging to stdout in stdio servers.
+- No evaluation with a real model, so descriptions are never tested.
+- Breaking tool names or behaviour without versioning.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the main problem with exposing every REST endpoint as an MCP tool?", options: ["It's illegal", "Models need many steps with opaque IDs and raw payloads, reducing reliability; task-shaped tools work better", "MCP limits tools to five", "Endpoints can't be wrapped"], answer: 1, explanation: "Design the surface for the model, not the programmer." },
+  { q: "A remote MCP server needs to call a downstream API on the user's behalf. What should it use?", options: ["Forward the client's MCP access token", "Credentials issued for the downstream API (for example via token exchange); never pass through the MCP token", "No authentication", "The server admin's password"], answer: 1, explanation: "Token passthrough is forbidden; tokens are audience-bound." },
+  { q: "How should you test whether tool descriptions work well?", options: ["Only unit tests", "Run realistic tasks with a real model and read the transcripts, iterating on descriptions and results", "Count the tools", "Ask users later"], answer: 1, explanation: "Agent-level evaluation reveals selection and argument problems." },
+  { q: "How should a long-running export tool behave?", options: ["Block for an hour on one HTTP request with no updates", "Stream progress notifications, or return a task via the tasks extension, and be idempotent for retries", "Fail immediately", "Use stdout"], answer: 1, explanation: "Long work needs progress, durability and safe retries." }
+]} />
+
+## Related
+
+- [Tools](/learn/mcp/tools/) · [Tool design for agents](/learn/agents/tool-design/) · [Authorization](/learn/mcp/authorization/) · [MCP security](/learn/mcp/mcp-security/) · [MCP in production](/learn/mcp/mcp-in-production/) · [API design](/learn/hld/api-design/)

@@ -1,0 +1,178 @@
+---
+title: Client Features & Multi Round-Trip Requests
+description: What MCP clients provide back to servers, covering the multi round-trip request (MRTR) pattern of the 2026-07-28 revision (InputRequiredResult, inputRequests, inputResponses, requestState), elicitation in form and URL modes, the deprecated sampling and roots features and their migrations, securing requestState, long-running work with the tasks extension, and how older revisions handled server-initiated requests.
+track: mcp
+type: concept
+difficulty: hard
+tags: [mcp, elicitation, mrtr, sampling, roots, tasks]
+order: 60
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Sometimes a server needs something from the client mid-request: **user input** (elicitation), an **LLM completion** (sampling) or the user's **workspace roots**. Since 2026-07-28, servers ask through **multi round-trip requests (MRTR)**, not by sending their own requests.
+- MRTR: the server answers `tools/call` (or `prompts/get`, `resources/read`) with an **`InputRequiredResult`** (`resultType: "input_required"`) containing **`inputRequests`** and optionally an opaque **`requestState`**. The client gathers the answers and **retries the original request** with **`inputResponses`** (and the same `requestState`), under a **new request ID**.
+- **Elicitation** asks the user for information: **form mode** (a simple JSON schema rendered as a form) or **URL mode** (send the user to a web page for sensitive flows like sign-in or payment). The user can **accept, decline or cancel**.
+- **Sampling** and **Roots** are **deprecated**: call model provider APIs directly instead of sampling, and pass directories through tool parameters, resource URIs or configuration instead of roots.
+- `requestState` passes through the client, so it's **attacker-controlled**: servers must **integrity-protect** it (HMAC or AEAD) and bind it to the user, request and expiry. Long-running work can use the official **tasks** extension.
+</TLDR>
+
+## 1. Why clients provide features
+
+Servers usually just answer requests, but some operations need help from the client side:
+- **User input:** "Which of these 3 projects should I deploy?", "Please confirm the amount", "Sign in to your account".
+- **An LLM call:** a server wants a summary or classification without having its own model access (sampling, now deprecated).
+- **Workspace context:** which directories the user has opened (roots, now deprecated).
+
+The client (inside the host) owns the **user interface**, the **model connection** and the **user's consent**, so it's the right place for these.
+
+## 2. Multi round-trip requests (MRTR)
+
+In earlier revisions, servers sent their **own JSON-RPC requests** to the client in the middle of handling a request. That required a persistent connection and per-connection state. The stateless 2026-07-28 revision replaces it with MRTR:
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant C as Client
+  participant S as Server
+  C->>S: tools/call deploy (id 1)
+  Note over S: Needs to know which environment
+  S-->>C: InputRequiredResult with inputRequests (elicitation) and requestState
+  Note over C,S: First request is finished
+  C->>U: Show form - choose environment
+  U-->>C: staging
+  C->>S: tools/call deploy (id 2) with inputResponses and the same requestState
+  Note over S: Verifies requestState and completes
+  S-->>C: Result - deployed to staging
+```
+
+**Server side:**
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1,
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "env_choice": {
+        "method": "elicitation/create",
+        "params": {
+          "mode": "form",
+          "message": "Which environment should I deploy to?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": { "environment": { "type": "string", "enum": ["staging", "production"] } },
+            "required": ["environment"]
+          }
+        }
+      }
+    },
+    "requestState": "AEAD-protected blob"
+  }
+}
+```
+
+**Client retry:**
+
+```json
+{
+  "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+  "params": {
+    "name": "deploy",
+    "arguments": { "service": "web" },
+    "inputResponses": { "env_choice": { "action": "accept", "content": { "environment": "staging" } } },
+    "requestState": "AEAD-protected blob"
+  }
+}
+```
+
+Rules worth knowing:
+- MRTR is allowed on **`tools/call`**, **`prompts/get`** and **`resources/read`** only.
+- `inputRequests` is a map from server-chosen keys to requests: **elicitation**, **sampling** or **list roots**. The server must only request types the client declared in its capabilities.
+- The client must echo **`requestState` exactly**, never inspect or modify it, and use a **new JSON-RPC ID** for the retry.
+- If answers are missing, the server can return **another** `InputRequiredResult` asking again. It can't assume the client will ever retry.
+- The server needs **no stored state** between the two requests: everything it needs is in the retry (arguments, input responses and `requestState`). Any instance can handle the retry.
+
+## 3. Elicitation
+
+Elicitation lets a server ask the **user** for structured information through the client.
+
+**Form mode:**
+- The server sends a **message** and a **`requestedSchema`**: a simple JSON Schema (flat objects of primitive fields like strings, numbers, booleans and enums) that the client renders as a form.
+- The user responds with one of three actions: **`accept`** (with `content` matching the schema), **`decline`** (explicitly no), or **`cancel`** (dismissed).
+- Servers must handle all three gracefully. Decline and cancel are normal outcomes, not errors.
+
+**URL mode:**
+- For interactions that **shouldn't pass through the client or the model**, such as signing in to a third-party service, entering payment details, or completing OAuth for a downstream API. The server provides a URL, and the client asks the user's permission to open it in a browser.
+- Sensitive data goes **directly** between the user and the server's web page, never through the MCP client or the LLM context.
+- After the out-of-band step, the client **retries the original request**, and the server checks whether the interaction completed, correlating it through its own data in `requestState` if needed.
+
+**Guidance for elicitation:**
+- **Never use form mode to collect secrets** (passwords, API keys, card numbers). Use URL mode or proper authorization flows.
+- Clients should show **which server** is asking, and let users review and change what they send.
+- Ask **only what's needed**, and keep forms short.
+
+## 4. Sampling (deprecated)
+
+Sampling let a server ask the **client's** LLM for a completion (`sampling/createMessage`), with model preferences and a token limit. The idea was that servers could use AI without their own model keys, with the user in control.
+
+In practice, it added complexity and security questions (servers influencing the host's model, cost attribution, consent UX). The 2026-07-28 revision **deprecates Sampling**: it remains functional during the deprecation window (at least twelve months under the lifecycle policy), but new implementations shouldn't adopt it. **Migration:** servers that need a model should call **model provider APIs directly**. The related `includeContext` values `"thisServer"` and `"allServers"` are deprecated too.
+
+## 5. Roots (deprecated)
+
+Roots let a client tell a server which **directories or files** (as `file://` URIs) the user had opened, scoping a filesystem or code server to the current workspace.
+
+It's also **deprecated** in 2026-07-28. **Migration:** pass directories or files as **tool parameters**, **resource URIs**, or **server configuration** (for example, the allowed directory given when launching a local server). Either way, servers must still **enforce** boundaries themselves: never trust a path argument without checking it's within the allowed scope.
+
+## 6. Securing requestState
+
+`requestState` travels through the client, so a malicious or buggy client can tamper with it. Servers **must** treat it as **attacker-controlled input**:
+- If it affects authorization, resource access or business logic, **integrity-protect** it (HMAC or AEAD encryption) and **reject** anything that fails verification.
+- To prevent replay, include inside the protected payload, and verify on receipt:
+  - the **authenticated user** it was issued to,
+  - a short **expiry**,
+  - an identifier of the **originating request** (method plus a digest of key parameters).
+- For one-time operations (a single redemption, a payment), enforce **single use** on the server side: integrity checks alone don't prevent reuse within the TTL.
+
+## 7. Long-running work: the tasks extension
+
+Some tool calls take minutes or hours (a data export, a large build). Holding an HTTP stream open that long is fragile, and since stream resumption was removed, a broken stream loses the request.
+
+The official **tasks extension** (`io.modelcontextprotocol/tasks`), moved out of the core protocol in 2026-07-28, handles this:
+- The server returns a **task handle** instead of the final result (servers may do so even without the client asking per request).
+- The client **polls** with `tasks/get` for status and results.
+- `tasks/update` lets the client send additional input to a running task.
+
+Clients and servers advertise support through the `extensions` capability. See [MCP in production](/learn/mcp/mcp-in-production/).
+
+## 8. How older revisions did it
+
+In revisions up to 2025-11-25:
+- Servers sent **`elicitation/create`**, **`sampling/createMessage`** and **`roots/list`** as their **own requests** to the client, over stdio or the SSE stream.
+- A `notifications/roots/list_changed` notification told servers when roots changed, and URL-mode elicitation had its own completion notification.
+- That required **persistent, stateful connections**, which made horizontally scaled remote servers harder to run.
+
+MRTR keeps the same capabilities, but expresses them as **request → "I need more" → retry**, which works with stateless servers.
+
+<Callout type="interview">
+If asked how an MCP server gets user input: **"It returns an InputRequiredResult with an elicitation request (form mode for simple fields, URL mode for sensitive flows like sign-in or payment) and an integrity-protected requestState. The client asks the user, then retries the original call with inputResponses and the same requestState, so the server stays stateless. Sampling and roots still exist but are deprecated."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Collecting passwords or API keys with form-mode elicitation.
+- Trusting `requestState` without integrity protection and binding to the user.
+- Reusing the same JSON-RPC ID for the retry.
+- Building new features on deprecated sampling or roots.
+- Treating decline or cancel as errors.
+</Callout>
+
+<Quiz questions={[
+  { q: "In the 2026-07-28 revision, how does a server ask the user a question during tools/call?", options: ["It sends its own elicitation request on a session stream", "It returns an InputRequiredResult with inputRequests; the client retries the call with inputResponses", "It emails the user", "It can't"], answer: 1, explanation: "Multi round-trip requests replace server-initiated requests." },
+  { q: "Which elicitation mode suits a third-party sign-in?", options: ["Form mode", "URL mode, so credentials go directly between the user and the server's page", "Sampling", "Roots"], answer: 1, explanation: "Sensitive data must not pass through the client or the model." },
+  { q: "Why must servers integrity-protect requestState?", options: ["It's large", "It passes through the client and could be tampered with to alter behaviour or bypass checks", "JSON requires it", "For compression"], answer: 1, explanation: "Treat it as attacker-controlled input; bind it to the user, request and expiry." },
+  { q: "What's the recommended migration away from deprecated Sampling?", options: ["Use Roots", "Have the server call model provider APIs directly", "Use stdio", "Use prompts"], answer: 1, explanation: "Servers that need an LLM integrate with a provider themselves." }
+]} />
+
+## Related
+
+- [Protocol basics](/learn/mcp/protocol-basics/) · [Tools](/learn/mcp/tools/) · [Transports](/learn/mcp/transports/) · [MCP security](/learn/mcp/mcp-security/) · [MCP in production](/learn/mcp/mcp-in-production/)
