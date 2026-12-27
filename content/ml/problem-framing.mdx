@@ -1,0 +1,139 @@
+---
+title: Problem Framing
+description: How to turn a business goal into a well-posed ML problem, covering deciding whether ML is needed, defining the prediction target precisely, proxy vs. true objectives, task types (classification, regression, ranking, retrieval), multi-objective formulations and value models, how predictions become decisions, constraints that shape the design, and worked framings for common interview questions.
+track: ml
+type: concept
+difficulty: medium
+tags: [problem-framing, objectives, ml-system-design, multi-objective, proxies]
+order: 30
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Framing is the highest-leverage step: a perfect model of the **wrong target** is useless. Start from the **business goal**, then define a **precise, measurable prediction** that moves it.
+- First ask: **does this need ML?** Rules or heuristics may be enough, and they make a great baseline.
+- Define the target exactly: "**P(user watches ≥ 30 s | video shown)**", not "engagement". Watch for **proxies** that can be gamed (clicks reward clickbait).
+- Pick the task type (**classification, regression, ranking, retrieval**) and how predictions become **decisions**: rank, threshold, route to humans, set a price.
+- Real products have **multiple objectives**: predict several outcomes and combine them in a **value model** with tunable weights, plus constraints (diversity, safety, fairness, latency).
+</TLDR>
+
+## 1. Does this need ML?
+
+ML helps when:
+- The pattern is **too complex for hand-written rules** (what will this user enjoy? Is this image violent?).
+- There's **enough data** with signal (labels, or behaviour that can serve as labels).
+- The problem is **repeated at scale**, and small improvements are valuable.
+- The environment **changes**, and the system must adapt by retraining.
+
+It's often overkill when rules work well, data is scarce, errors are unacceptable without explanations, or the decision is rare. Even when ML is right, **rules make a strong baseline** and a safety net ("never recommend content flagged by the safety team").
+
+## 2. From business goal to prediction target
+
+| Business goal | Weak framing | Better framing |
+|---|---|---|
+| Increase engagement on a video platform | "Predict engagement" | Rank videos by a weighted sum of P(watch ≥ 30 s), expected watch time, P(like) and P(share), with a penalty for P(dislike or "not interested") |
+| Reduce payment fraud losses | "Detect fraud" | P(transaction is charged back as fraud within 90 days), used with cost-based thresholds to approve, challenge or block |
+| Improve search | "Return relevant results" | Rank documents by P(click and dwell > 30 s) or graded relevance, given the query and user |
+| Keep the platform safe | "Find bad posts" | Per-policy classifiers: P(violates hate-speech policy), with thresholds for auto-removal and human review |
+| Reduce churn | "Predict churn" | P(subscriber cancels in the next 30 days), used to target retention offers where **uplift** is highest |
+
+Ask clarifying questions:
+- What does success look like, and how is it measured today?
+- What **action** will we take with the prediction?
+- What's the cost of each kind of error?
+- What time horizon? (A watch now vs. retention next month.)
+
+## 3. Proxies and their dangers
+
+The true goal (long-term satisfaction, safety, lifetime value) is often slow or impossible to measure directly, so we optimise **proxies**:
+- **Clicks** are fast and plentiful, but reward **clickbait**.
+- **Watch time** is better, but can reward long, low-quality content, or compulsive use.
+- **Explicit feedback** (likes, ratings, surveys) is closer to satisfaction, but sparse.
+
+Mitigations:
+- **Combine** several signals, including negative ones (hides, "not interested", reports, quick abandons).
+- Validate proxies against **long-term metrics** (retention, survey satisfaction) in experiments.
+- Add **quality and integrity** signals (penalise borderline content, demote clickbait classifiers' hits).
+- Monitor for **gaming**, since creators and sellers adapt to whatever you reward.
+
+## 4. Task types
+
+| Task | Output | Examples | Typical metrics |
+|---|---|---|---|
+| **Binary classification** | P(positive) | Click, fraud, violation, churn | PR-AUC, log loss, precision/recall at threshold |
+| **Multi-class / multi-label** | P(each class) | Content categories, policy types | Per-class precision/recall, macro F1 |
+| **Regression** | A number | Watch time, delivery time, price | MAE, RMSE, quantile loss |
+| **Ranking** | An ordering | Feed, search, recommendations | nDCG, MRR, precision@k |
+| **Retrieval** | A candidate set from millions | Candidate generation | Recall@k |
+| **Uplift / causal** | The **effect** of an action | Who to send a discount to | Uplift curves, A/B tests |
+
+Many systems combine them: **retrieval → ranking (with per-item classification heads) → re-ranking with rules**. See [recommendation systems](/learn/ml/recommendation-systems/).
+
+## 5. Multiple objectives and value models
+
+Real products balance many goals. A common pattern is **multi-task prediction + a value model**:
+
+```text
+score(user, item) =  w1 · P(click)
+                   + w2 · E[watch_time]
+                   + w3 · P(like)
+                   + w4 · P(share)
+                   − w5 · P(hide or report)
+                   + business terms (freshness boost, creator diversity)
+```
+
+- One **multi-task model** predicts all the components (sharing representations is efficient, and helps sparse tasks).
+- Weights are **tuned with online experiments** and product judgment, not learned from a single loss.
+- **Constraints** applied after scoring: safety filters, diversity (no more than 2 items from the same creator in the top 10), freshness, legal and regional rules.
+- Changing weights changes product behaviour, so treat them as product decisions, with owners.
+
+## 6. How predictions become decisions
+
+| Decision type | Example | Design implication |
+|---|---|---|
+| **Rank** | Order feed items by score | Need well-ordered scores; calibration matters less unless scores are combined |
+| **Threshold** | Block a transaction if P(fraud) > t | Need calibrated probabilities and cost-based thresholds |
+| **Tiered action** | Auto-remove, send to review, or allow | Multiple thresholds; human review capacity |
+| **Allocate** | Choose who gets a limited offer | Uplift modelling and budget constraints |
+| **Price / bid** | Ad bid = value × P(conversion) | Calibration is critical |
+
+## 7. Constraints that shape the design
+
+- **Latency:** a feed needs results in ~100–200 ms, which pushes toward multi-stage architectures and precomputation. See [serving & inference](/learn/ml/serving-and-inference/).
+- **Scale:** billions of items means retrieval with ANN indexes before ranking.
+- **Freshness:** news and trends need near-real-time features and frequent retraining.
+- **Cold start:** new users and items need content features and exploration.
+- **Privacy and regulation:** what data may be used, for whom, and with what explanations.
+- **Fairness:** exposure for creators, consistent quality across user groups, avoiding discriminatory outcomes.
+- **Interpretability:** regulated decisions (credit, fraud disputes) need reasons.
+
+## 8. Worked framings
+
+**"Design YouTube recommendations"** → Objective: long-term satisfaction, measured by watch time and return visits. Target: multi-task predictions (P(click), expected watch time, P(like), P(dislike)) combined in a value model. Task: retrieval (millions → hundreds) plus ranking. Constraints: 200 ms, freshness, diversity, safety. See [video recommendations](/learn/ml/video-recommendations/).
+
+**"Detect fraudulent payments"** → Objective: minimise fraud losses plus friction costs. Target: P(chargeback for fraud within 90 days). Decision: approve, challenge (step-up authentication) or block, by cost-based thresholds. Constraints: under 100 ms at checkout, extreme imbalance, adversaries, delayed labels. See [fraud detection](/learn/ml/fraud-detection/).
+
+**"Moderate harmful content"** → Objective: minimise prevalence of violating content views, with few wrongful removals. Target: per-policy violation probabilities. Decisions: remove, demote, human review. Constraints: many languages and modalities, evolving adversaries, reviewer capacity. See [harmful content detection](/learn/ml/harmful-content-detection/).
+
+<Callout type="interview">
+Say the target out loud, precisely: **"I'll predict the probability that this user watches at least 30 seconds of this video if we show it, plus expected watch time and the probability of negative feedback, and combine them in a value model whose weights we tune with A/B tests against long-term retention."** Precision here earns credibility for everything after.
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Vague targets ("engagement", "relevance").
+- Optimising a single proxy (clicks) with no negative signals.
+- Not saying how predictions become decisions.
+- Ignoring constraints (latency, cold start, fairness) until the end.
+- Assuming ML is needed when rules would do.
+</Callout>
+
+<Quiz questions={[
+  { q: "Which is the best-framed target for a video recommender?", options: ["Predict engagement", "P(user watches at least 30 seconds | video shown), alongside predicted watch time and negative feedback", "Predict the best video", "Maximise clicks"], answer: 1, explanation: "Precise, measurable targets, with negative signals to counter clickbait." },
+  { q: "Why is optimising clicks alone risky?", options: ["Clicks are hard to log", "It rewards clickbait and can hurt long-term satisfaction", "Clicks are too rare", "Models can't predict clicks"], answer: 1, explanation: "Proxies can be gamed; combine signals and validate long-term." },
+  { q: "What's a value model in ranking?", options: ["A model that predicts price", "A weighted combination of several predicted outcomes, with weights tuned by experiments", "A database", "A single-label classifier"], answer: 1, explanation: "It balances multiple objectives explicitly." },
+  { q: "For deciding who should receive a retention discount, what framing is best?", options: ["P(churn) only", "Uplift: the effect of the discount on each user's churn probability", "Random selection", "Regression on age"], answer: 1, explanation: "Target users whose behaviour the offer actually changes." }
+]} />
+
+## Related
+
+- [Introduction & framework](/learn/ml/introduction/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Data & features](/learn/ml/data-and-features/) · [Recommendation systems](/learn/ml/recommendation-systems/) · [Video recommendations](/learn/ml/video-recommendations/)

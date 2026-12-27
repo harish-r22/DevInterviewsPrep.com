@@ -323,6 +323,81 @@ export const curriculum: Partial<Record<TrackSlug, CurriculumSection[]>> = {
       items: [{ slug: "mcp-in-production", title: "MCP in production & the ecosystem" }],
     },
   ],
+  ml: [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "How ML system design interviews work, and a framework for any question.",
+      items: [{ slug: "introduction", title: "Introduction & the ML design framework" }],
+    },
+    {
+      id: "fundamentals",
+      title: "ML fundamentals",
+      description: "The core concepts every ML design answer relies on.",
+      items: [
+        { slug: "core-concepts", title: "Core ML concepts" },
+        { slug: "evaluation-metrics", title: "Evaluation metrics & experimentation" },
+      ],
+    },
+    {
+      id: "building-blocks",
+      title: "Building blocks",
+      description: "The stages of a production ML system, from framing to monitoring.",
+      items: [
+        { slug: "problem-framing", title: "Problem framing" },
+        { slug: "data-and-features", title: "Data, labels & features" },
+        { slug: "training-pipelines", title: "Training pipelines" },
+        { slug: "serving-and-inference", title: "Serving & inference" },
+        { slug: "monitoring-and-mlops", title: "Monitoring & MLOps" },
+        { slug: "recommendation-systems", title: "Recommendation system architecture" },
+      ],
+    },
+    {
+      id: "problems",
+      title: "Design problems",
+      description: "Classic ML system design questions, worked end to end.",
+      items: [
+        { slug: "video-recommendations", title: "Video recommendations (YouTube)" },
+        { slug: "feed-ranking", title: "Social feed ranking" },
+        { slug: "ad-click-prediction", title: "Ad click prediction" },
+        { slug: "search-ranking", title: "Search ranking" },
+        { slug: "fraud-detection", title: "Payment fraud detection" },
+        { slug: "harmful-content-detection", title: "Harmful content detection" },
+      ],
+    },
+  ],
+  "genai-design": [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "How GenAI system design interviews differ, and a framework for answering them.",
+      items: [{ slug: "introduction", title: "Introduction & the GenAI design framework" }],
+    },
+    {
+      id: "building-blocks",
+      title: "Building blocks",
+      description: "Platform components shared by most LLM products.",
+      items: [
+        { slug: "llm-gateway", title: "LLM gateway" },
+        { slug: "llmops", title: "LLMOps: evaluation, prompts & monitoring" },
+      ],
+    },
+    {
+      id: "problems",
+      title: "Design problems",
+      description: "LLM-powered products and platforms, designed end to end.",
+      items: [
+        { slug: "customer-support-chatbot", title: "Customer support chatbot" },
+        { slug: "enterprise-knowledge-assistant", title: "Enterprise knowledge assistant" },
+        { slug: "coding-assistant", title: "AI coding assistant" },
+        { slug: "deep-research-agent", title: "Deep research agent" },
+        { slug: "text-to-sql", title: "Text-to-SQL analytics assistant" },
+        { slug: "document-extraction", title: "Document extraction pipeline" },
+        { slug: "image-generation-service", title: "Image generation service" },
+        { slug: "llm-inference-platform", title: "LLM inference platform" },
+      ],
+    },
+  ],
 };
 
 export const getCurriculum = (track: string) => curriculum[track as TrackSlug];

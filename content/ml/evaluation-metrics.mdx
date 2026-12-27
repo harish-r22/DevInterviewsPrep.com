@@ -1,0 +1,136 @@
+---
+title: Evaluation Metrics & Experimentation
+description: How to measure ML systems offline and online, covering classification metrics (precision, recall, F1, ROC-AUC vs. PR-AUC, log loss) with a worked confusion matrix, choosing thresholds by cost, ranking metrics (precision@k, recall@k, MRR, MAP, nDCG), regression metrics, calibration, offline evaluation pitfalls, A/B testing design (randomisation, metrics, sample size, duration), guardrail metrics, novelty effects, interleaving, and why offline and online results disagree.
+track: ml
+type: concept
+difficulty: medium
+tags: [metrics, evaluation, ab-testing, ndcg, precision-recall, experimentation]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Pick metrics that match **how predictions are used**. **Precision** = of what we flagged, how much was right; **recall** = of what was really positive, how much we caught. Use **PR-AUC** for rare positives, **ROC-AUC** for balanced problems, **log loss** when probabilities matter.
+- Choose **thresholds by cost**: the expected cost of false positives vs. false negatives, or a fixed precision or recall target.
+- **Ranking metrics** focus on the top of the list: **precision@k**, **recall@k** (retrieval), **MRR**, **MAP**, and **nDCG** (graded relevance with a position discount).
+- Offline metrics are **proxies**. The final judge is an **online A/B test** on the business metric, with **guardrail metrics** (latency, complaints, revenue) so wins don't hide harm.
+- Design experiments carefully: randomisation unit, sample size and **minimum detectable effect**, duration (full weekly cycles), and watch for **novelty effects**, network effects and peeking. Offline and online results often disagree. Know why.
+</TLDR>
+
+## 1. Classification metrics with a worked example
+
+A fraud model scores 10,000 transactions, 100 of which are really fraud. At some threshold:
+
+| | Predicted fraud | Predicted legit |
+|---|---|---|
+| **Actually fraud (100)** | TP = 80 | FN = 20 |
+| **Actually legit (9,900)** | FP = 120 | TN = 9,780 |
+
+| Metric | Formula | Value |
+|---|---|---|
+| **Accuracy** | (TP + TN) / all | 9,860 / 10,000 = **98.6%** (misleading: "all legit" scores 99%) |
+| **Precision** | TP / (TP + FP) | 80 / 200 = **40%** |
+| **Recall** (TPR) | TP / (TP + FN) | 80 / 100 = **80%** |
+| **F1** | 2PR / (P + R) | 2 × 0.4 × 0.8 / 1.2 ≈ **0.53** |
+| **False positive rate** | FP / (FP + TN) | 120 / 9,900 ≈ **1.2%** |
+
+**ROC-AUC vs. PR-AUC:**
+- **ROC curve:** recall vs. false positive rate across thresholds. ROC-AUC is the probability a random positive scores above a random negative. With **heavy imbalance**, it can look excellent (0.98) while precision is poor, because the FPR denominator (all negatives) is huge.
+- **PR curve:** precision vs. recall. **PR-AUC** is much more informative for rare positives (fraud, abuse, rare diseases).
+
+**Log loss** measures the quality of predicted **probabilities**, punishing confident wrong predictions heavily. Use it when probabilities feed decisions (ad auctions, expected value).
+
+## 2. Choosing a threshold
+
+A score becomes a decision only at a **threshold**:
+- **Cost-based:** if a missed fraud costs $200 and a false alarm (blocking a good customer) costs $5 in support and churn, flag when `p × 200 > (1 − p) × 5`, i.e. when p > ~2.4%.
+- **Constraint-based:** "precision must be at least 90% for auto-blocking", or "catch 95% of the most severe content".
+- **Capacity-based:** "the review team can handle 2,000 cases a day", so flag the top 2,000 by score.
+- **Multiple thresholds:** auto-act above a high threshold, send to human review in the middle, allow below. See [fraud detection](/learn/ml/fraud-detection/).
+
+## 3. Ranking metrics
+
+Recommendations and search care about the **top** of the list.
+
+| Metric | What it measures | Notes |
+|---|---|---|
+| **Precision@k** | Share of the top k that are relevant | Simple and intuitive |
+| **Recall@k** | Share of all relevant items found in the top k | Key for **candidate generation**: did retrieval find the good items? |
+| **MRR** | Mean of 1 / rank of the first relevant item | Good when one right answer matters (navigational search) |
+| **MAP** | Mean of average precision across queries | Rewards ranking all relevant items high |
+| **nDCG@k** | Sum of graded relevance discounted by log of position, normalised by the ideal ordering | Standard for search and recommendations with graded relevance |
+
+**nDCG, worked out:** relevance grades for the top 3 results are [3, 2, 0] (3 = perfect).
+- DCG = 3/log₂(2) + 2/log₂(3) + 0/log₂(4) = 3 + 1.26 + 0 = **4.26**.
+- The ideal order [3, 2, 0] gives the same, so nDCG = **1.0**.
+- If the order were [0, 2, 3]: DCG = 0 + 1.26 + 3/2 = 2.76, so nDCG = 2.76 / 4.26 ≈ **0.65**.
+
+**Beyond accuracy:** **diversity** (variety in the list), **coverage** (share of the catalogue ever recommended), **novelty** and **serendipity**, and **fairness** (exposure across creators or groups).
+
+## 4. Regression metrics
+
+- **MAE:** average absolute error, in the target's units; robust to outliers.
+- **RMSE:** penalises large errors more.
+- **MAPE:** percentage error, intuitive but unstable near zero.
+- **Quantile loss:** for predicting ranges (P50, P90 delivery times). See [ETA-style problems](/learn/hld/ride-sharing/).
+
+## 5. Offline evaluation pitfalls
+
+- **Leakage:** features that include future information. Use **time-based splits** that mimic production: train on weeks 1–8, test on week 9.
+- **Selection bias in logged data:** you only observe outcomes for items the **old** system showed. A new model that would show different items can't be fully evaluated on the old logs. (Counterfactual and off-policy evaluation, and exploration traffic, help.)
+- **Position bias:** items shown higher get clicked more because of position, not relevance. Account for position in training and evaluation.
+- **Metric–goal mismatch:** offline AUC on clicks may not reflect long-term satisfaction.
+- **Segment blindness:** report metrics by segment (new vs. returning users, regions, devices), since averages hide regressions.
+
+## 6. Online A/B testing
+
+**Design:**
+1. **Hypothesis and primary metric:** "The new ranker increases daily watch time per user."
+2. **Guardrail metrics:** latency, crash rate, revenue, complaints and reports, unsubscribes. They must not regress significantly.
+3. **Randomisation unit:** usually **users** (consistent experience), sometimes sessions or requests. Use clusters (regions, social groups) when users affect each other.
+4. **Sample size:** from the baseline metric's variance and the **minimum detectable effect** (MDE) you care about. Smaller effects need far more traffic, roughly 4× the users to detect half the effect.
+5. **Duration:** at least one or two **full weeks**, to cover weekly cycles. Decide it up front.
+6. **Analysis:** confidence intervals and significance on the primary metric. Check guardrails. Look at segments for heterogeneous effects.
+
+**Pitfalls:**
+- **Peeking:** checking repeatedly and stopping when significant inflates false positives. Use fixed horizons or sequential testing methods.
+- **Novelty and primacy effects:** users react to change itself at first. Watch the effect over time.
+- **Network effects and interference:** in social or marketplace products, treatment users affect control users (a ranking change shifts what creators post). Use cluster or switchback designs.
+- **Multiple comparisons:** testing many metrics and variants produces false wins. Pre-register the primary metric.
+- **Sample ratio mismatch:** if the split isn't the intended 50/50, something is broken in assignment or logging.
+
+**Interleaving** (for rankers): mix results from two rankers in one list and see which ranker's items users prefer. It's far more sensitive than A/B tests for ranking changes, so it's useful for screening before a full experiment.
+
+## 7. Why offline and online disagree
+
+- The **offline metric is a proxy** (clicks) for the real goal (long-term satisfaction, retention).
+- **Logged data bias:** offline data reflects the old model's choices.
+- **Feedback loops:** online, the new model changes behaviour and future data.
+- **Serving differences:** features stale or computed differently in production (training–serving skew), or latency changes the user experience.
+- **Ecosystem effects:** creators, advertisers or fraudsters adapt.
+
+Treat offline evaluation as a **filter** (don't ship models that are clearly worse) and online experiments as the **decision**.
+
+<Callout type="interview">
+A complete evaluation plan in two sentences: **"Offline, I'd use a time-based split and measure [PR-AUC / nDCG@10 / recall@500 for retrieval] by segment, with calibration checks. Online, an A/B test randomised by user for two weeks, with [business metric] as primary and latency, revenue and complaint rate as guardrails."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Accuracy or ROC-AUC alone on rare-positive problems.
+- Random splits for temporal data.
+- A/B tests without guardrails, or stopped early when they look good.
+- Ignoring position bias and logged-data bias.
+- Declaring victory from offline metrics alone.
+</Callout>
+
+<Quiz questions={[
+  { q: "With TP = 80, FP = 120 and FN = 20, what's precision?", options: ["80%", "40%", "60%", "20%"], answer: 1, explanation: "80 / (80 + 120) = 40%." },
+  { q: "Why prefer PR-AUC over ROC-AUC for fraud detection?", options: ["It's faster", "With rare positives, ROC-AUC can look excellent while precision is poor; PR-AUC reflects performance on the rare class", "ROC-AUC needs labels", "PR-AUC is always higher"], answer: 1, explanation: "The huge negative count hides false positives in the FPR." },
+  { q: "Which metric best evaluates candidate generation in a recommender?", options: ["Log loss", "Recall@k: whether the good items made it into the candidate set", "MAPE", "Accuracy"], answer: 1, explanation: "Retrieval must not lose relevant items." },
+  { q: "What's the risk of peeking at an A/B test daily and stopping when it's significant?", options: ["None", "Inflated false-positive rate", "It reduces sample size requirements", "It removes novelty effects"], answer: 1, explanation: "Repeated looks increase the chance of a spurious 'win'." },
+  { q: "What's a guardrail metric?", options: ["The primary metric", "A metric that must not regress (latency, revenue, complaints) even if the primary metric improves", "A random metric", "An offline metric only"], answer: 1, explanation: "Guardrails catch harmful side effects of a winning change." }
+]} />
+
+## Related
+
+- [Core ML concepts](/learn/ml/core-concepts/) · [Problem framing](/learn/ml/problem-framing/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/) · [Evaluating LLMs](/learn/genai/evaluation/) · [RAG evaluation](/learn/rag/rag-evaluation/)

@@ -1,0 +1,133 @@
+---
+title: Core ML Concepts
+description: The ML fundamentals that come up in every design discussion, covering supervised, unsupervised and self-supervised learning, bias-variance and overfitting, regularisation, loss functions, gradient descent and optimisers, model families and when to use them (linear models, trees and gradient boosting, neural networks, embeddings), class imbalance, calibration, and interpretability.
+track: ml
+type: concept
+difficulty: medium
+tags: [ml-fundamentals, bias-variance, regularization, gradient-boosting, neural-networks, loss-functions]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Supervised learning** maps inputs to labelled outputs (classification, regression, ranking). Unsupervised learning finds structure (clustering, anomaly detection). **Self-supervised** learning creates labels from the data itself, which is how embeddings and LLMs are pretrained.
+- **Bias–variance:** simple models **underfit** (high bias), complex models **overfit** (high variance). Fix overfitting with more data, **regularisation** (L1/L2, dropout, early stopping) and simpler models. Fix underfitting with better features and more capacity.
+- **Loss functions** encode what you care about: log loss for probabilities, MSE or MAE for regression, pairwise or listwise losses for ranking. Models are trained with **gradient descent** variants (SGD, Adam).
+- **Model choice:** **logistic regression** (fast, interpretable baseline), **gradient-boosted trees** (the default for tabular data), **neural networks** (unstructured data, huge scale, embeddings, multi-task). Use **embeddings** for high-cardinality entities.
+- Handle **class imbalance** with resampling and class weights, and evaluate with precision/recall, not accuracy. **Calibrate** probabilities when they feed decisions (bids, thresholds).
+</TLDR>
+
+## 1. Learning paradigms
+
+| Paradigm | Data | Examples |
+|---|---|---|
+| **Supervised** | Inputs with labels | Spam classification, click prediction, price regression, ranking |
+| **Unsupervised** | Inputs only | Customer segmentation (clustering), anomaly detection, dimensionality reduction |
+| **Self-supervised** | Labels derived from the data | Predicting masked words or the next token; contrastive image–text learning; item embeddings from co-occurrence |
+| **Semi-supervised / weak supervision** | A few labels plus many unlabelled examples, or noisy heuristic labels | Moderation with limited human labels |
+| **Reinforcement learning / bandits** | Rewards from actions | Exploration in recommendations, bidding, RLHF |
+
+Most ML design interviews are **supervised** at their core, with self-supervised embeddings and bandit-style exploration as supporting pieces.
+
+## 2. Bias, variance and overfitting
+
+- **Bias:** error from wrong assumptions; the model is too simple to capture the pattern (**underfitting**). Training and validation error are both high.
+- **Variance:** error from sensitivity to the particular training data; the model memorises noise (**overfitting**). Training error is low, validation error is high.
+
+| Symptom | Fixes |
+|---|---|
+| **Underfitting** (high train and validation error) | Better or more features, more model capacity, less regularisation, train longer |
+| **Overfitting** (low train error, high validation error) | More data, regularisation, simpler model, early stopping, data augmentation, fewer noisy features |
+
+Always use **held-out validation** (and a final test set), with **time-based splits** for anything temporal: training on the future and validating on the past leaks information.
+
+## 3. Regularisation
+
+- **L2 (ridge / weight decay):** penalises large weights, so they shrink smoothly. The default for most models.
+- **L1 (lasso):** penalises absolute weights, pushing many to exactly zero, which gives **feature selection**.
+- **Dropout:** randomly zeroes activations in neural networks during training, so no single unit is relied on.
+- **Early stopping:** stop training when validation loss stops improving.
+- **Tree-specific:** limit depth, require minimum samples per leaf, subsample rows and columns, and use a lower learning rate with more trees.
+
+## 4. Loss functions
+
+| Task | Loss | Notes |
+|---|---|---|
+| Binary classification | **Log loss** (binary cross-entropy) | Produces probability estimates; standard for CTR prediction |
+| Multi-class | Categorical cross-entropy | With softmax outputs |
+| Regression | **MSE** (penalises big errors), **MAE** (robust to outliers), Huber (both) | Choose by how costly large errors are |
+| Ranking | **Pointwise** (predict relevance per item), **pairwise** (A should rank above B), **listwise** (optimise the whole list's quality) | Pairwise and listwise align better with ranking metrics |
+| Imbalanced classification | Weighted cross-entropy, **focal loss** | Focus on rare or hard examples |
+| Embeddings | **Contrastive** losses (pull positives together, push negatives apart) | Two-tower retrieval models |
+
+## 5. Optimisation
+
+- **Gradient descent:** move parameters against the gradient of the loss. **Stochastic / mini-batch** gradient descent uses batches, for speed and noise that helps generalisation.
+- **Adam** (adaptive per-parameter learning rates with momentum) is the default for neural networks. Plain SGD with momentum is sometimes better for final quality.
+- **Learning rate** is the most important hyperparameter. Use warmup and decay schedules for large models.
+- **Batch normalisation / layer normalisation** stabilise deep network training.
+
+## 6. Model families and when to use them
+
+| Model | Strengths | Weaknesses | Typical use |
+|---|---|---|---|
+| **Logistic / linear regression** | Fast, interpretable, well-calibrated, easy to serve | Needs feature engineering for interactions | Baselines; huge sparse feature sets (historic CTR models) |
+| **Decision trees** | Interpretable, handle mixed features | Overfit alone | Rarely alone |
+| **Random forests** | Robust, little tuning | Larger and slower than boosting at the same quality | Tabular baselines |
+| **Gradient-boosted trees** (XGBoost, LightGBM, CatBoost) | **Best default for tabular data**: handle missing values, nonlinearity and interactions; strong with modest data | Weaker on raw text, images and very high-cardinality IDs; can't learn embeddings | Fraud, risk, ranking with tabular features |
+| **Neural networks** | Unstructured data (text, images, audio), learn embeddings, multi-task, scale with data | Need more data and tuning, harder to interpret | Recommendations at scale, content understanding |
+| **Embedding models / two-tower networks** | Represent users and items as vectors for fast retrieval | Need lots of interaction data | Candidate generation |
+| **Sequence models / transformers** | Model user histories and text | Compute-heavy | Session-based recommendation, NLP |
+
+**Practical advice:** start with logistic regression or gradient-boosted trees as a baseline. Move to neural networks when you have large data, unstructured inputs, or need embeddings and multi-task learning. Many production systems combine them: neural embeddings as features in a tree model, or deep ranking models fed by tabular features.
+
+## 7. Embeddings
+
+**High-cardinality categorical features** (user IDs, video IDs, words) can't be one-hot encoded efficiently. **Embeddings** map each ID to a dense vector (32–256 dimensions), learned during training, where similar entities end up close together.
+- Learned **jointly** with the task (embedding layers in a ranking model), or **separately** (word2vec-style co-occurrence, two-tower retrieval).
+- Enable **nearest-neighbour retrieval** (find items similar to a user's vector). See [vector search](/learn/rag/vector-search/).
+- **Cold start:** new IDs have no learned embedding. Fall back to content features (text, image embeddings, metadata).
+
+## 8. Class imbalance
+
+Fraud might be 0.1% of transactions. A model that predicts "not fraud" for everything is 99.9% accurate and useless.
+- **Evaluate** with precision, recall, PR-AUC and cost-weighted metrics, not accuracy. See [evaluation metrics](/learn/ml/evaluation-metrics/).
+- **Resampling:** downsample negatives (and correct predicted probabilities afterwards), or upsample positives.
+- **Class weights** in the loss.
+- **Threshold tuning** for the operating point the business needs.
+- **Correcting for downsampling:** if negatives were kept at rate w, calibrate predictions with `p = p' / (p' + (1 − p') / w)`, where p' is the model's prediction on the downsampled data.
+
+## 9. Calibration
+
+A model is **calibrated** if, among cases predicted at 0.2, about 20% are actually positive.
+- Matters when probabilities feed **decisions**: ad auctions (bid × predicted CTR), expected-value thresholds, risk scoring.
+- Check with reliability diagrams or expected calibration error.
+- Fix with **Platt scaling** (logistic fit on the scores) or **isotonic regression**, on held-out data, and recalibrate after resampling.
+
+## 10. Interpretability
+
+- **Global:** feature importance (gain-based for trees; permutation importance), partial dependence plots.
+- **Local:** per-prediction explanations such as SHAP values. They're required in regulated domains (credit, fraud disputes) and useful for debugging.
+- Interpretability also catches **leakage**: a suspiciously dominant feature often means the label leaked into the features.
+
+<Callout type="interview">
+When choosing a model, give the **reason**: "For tabular fraud features with a few million labelled examples, I'd start with gradient-boosted trees: strong out of the box, handle missing values, fast to serve, and explainable with SHAP. I'd consider a neural model if we add sequences of transactions or need learned embeddings."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Reporting accuracy on imbalanced problems.
+- Random train/test splits on time-dependent data.
+- Choosing deep learning for small tabular datasets without a tree baseline.
+- Using uncalibrated scores as probabilities in downstream decisions.
+</Callout>
+
+<Quiz questions={[
+  { q: "Training error is low but validation error is high. What's happening?", options: ["Underfitting", "Overfitting (high variance)", "Perfect fit", "Data loss"], answer: 1, explanation: "The model memorised training noise; regularise, simplify or add data." },
+  { q: "What's usually the best default model family for tabular data?", options: ["Transformers", "Gradient-boosted trees", "k-means", "RNNs"], answer: 1, explanation: "They handle nonlinearity, interactions and missing values well with modest tuning." },
+  { q: "Why use embeddings for user and item IDs?", options: ["To make them human-readable", "High-cardinality categories become dense learned vectors where similar entities are close", "To remove the need for training", "To encrypt IDs"], answer: 1, explanation: "Embeddings scale to millions of IDs and capture similarity." },
+  { q: "When is calibration especially important?", options: ["Never", "When predicted probabilities feed decisions like ad bids or expected-cost thresholds", "Only for images", "Only for regression"], answer: 1, explanation: "Decisions need probabilities that match real frequencies." }
+]} />
+
+## Related
+
+- [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Training pipelines](/learn/ml/training-pipelines/) · [Data & features](/learn/ml/data-and-features/) · [Embeddings](/learn/genai/embeddings/) · [Recommendation systems](/learn/ml/recommendation-systems/)

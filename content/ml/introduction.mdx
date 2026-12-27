@@ -1,0 +1,133 @@
+---
+title: Introduction & the ML Design Framework
+description: How ML system design interviews work and how they differ from classic system design, what interviewers evaluate at each level, a repeatable seven-step framework (clarify, frame, data, features, model, evaluation, serving and monitoring), time management, common pitfalls, and how this track is organised.
+track: ml
+type: concept
+difficulty: easy
+tags: [ml-system-design, interviews, framework, fundamentals]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- ML system design asks you to design an **end-to-end ML product**: recommendations, ranking, fraud, moderation. The model is only one part. **Framing, data, evaluation, serving and monitoring** usually decide the outcome.
+- Use a repeatable framework: **1. clarify requirements → 2. frame as an ML task → 3. data and labels → 4. features → 5. model → 6. evaluation (offline and online) → 7. serving, monitoring and iteration**.
+- Interviewers look for **business-to-ML translation** (what exactly are we predicting, and why does it move the business metric?), **sound data and label thinking** (leakage, bias, delayed labels), **appropriate model choices** (baselines first), and **production awareness** (latency, scale, drift, feedback loops).
+- Start simple: a strong **baseline** (heuristics, logistic regression, gradient-boosted trees), then justify added complexity.
+- Always connect **offline metrics** to **online A/B tests** and the business goal.
+</TLDR>
+
+## 1. How ML design differs from system design
+
+| Classic system design | ML system design |
+|---|---|
+| Correctness is mostly deterministic | Quality is statistical: you optimise metrics |
+| Requirements → APIs → storage → scaling | Requirements → **ML objective** → data → model → evaluation → serving |
+| Failure: outages, inconsistency | Also: **bad predictions**, bias, drift, feedback loops, silent degradation |
+| Tested with unit and integration tests | Also needs offline evaluation, online experiments and monitoring of model quality |
+
+You'll still draw boxes and arrows, but the deep dives are about **labels, features, models, metrics and the data loop**.
+
+## 2. What interviewers evaluate
+
+| Area | Questions they're asking themselves |
+|---|---|
+| **Problem framing** | Did they translate the business goal into a precise ML task with the right target? |
+| **Data** | Do they know where labels come from, how noisy or delayed they are, and how to avoid leakage? |
+| **Features** | Are the features predictive, available at serving time, and consistent between training and serving? |
+| **Modelling** | Did they start with a baseline and choose models for good reasons (data size, latency, interpretability)? |
+| **Evaluation** | Do the offline metrics match the goal? Is there an online A/B test plan with guardrail metrics? |
+| **Production** | Did they handle scale, latency, freshness, monitoring, retraining and failure modes? |
+| **Trade-offs** | Can they discuss precision vs. recall, accuracy vs. latency, exploration vs. exploitation? |
+
+| Level | Expectations |
+|---|---|
+| Mid-level | A reasonable end-to-end pipeline, sensible features and model, correct metrics |
+| Senior | Strong framing, label and leakage awareness, multi-stage architectures, offline/online evaluation, serving constraints |
+| Staff | Business trade-offs, feedback loops and bias, system evolution, experimentation strategy, cost, organisational concerns (data contracts, platforms) |
+
+## 3. The framework
+
+**Step 1: clarify requirements (≈5 minutes).**
+- Business goal: what are we improving? Engagement, revenue, safety, cost?
+- Scale: users, items, requests per second, latency budget.
+- Constraints: privacy, fairness, interpretability, cold start, regions and languages.
+
+**Step 2: frame as an ML task (≈5 minutes).** See [problem framing](/learn/ml/problem-framing/).
+- What exactly is the **prediction**? "Probability that the user watches this video for at least 30 seconds."
+- Task type: classification, regression, ranking, retrieval.
+- How the prediction is **used**: ranking, thresholding, routing to humans.
+
+**Step 3: data and labels (≈5–8 minutes).** See [data, labels & features](/learn/ml/data-and-features/).
+- Sources, label definition, positive/negative ratio, delayed labels, noisy labels, sampling, leakage risks.
+
+**Step 4: features (≈5 minutes).**
+- User, item, context and interaction features; embeddings; freshness; training–serving consistency.
+
+**Step 5: model (≈5–8 minutes).** See [core concepts](/learn/ml/core-concepts/) and [training pipelines](/learn/ml/training-pipelines/).
+- Baseline, then the main model, with reasons. Multi-stage architecture when the item corpus is large. See [recommendation systems](/learn/ml/recommendation-systems/).
+
+**Step 6: evaluation (≈5 minutes).** See [evaluation metrics](/learn/ml/evaluation-metrics/).
+- Offline metrics that reflect the goal; online A/B test with primary and guardrail metrics.
+
+**Step 7: serving, monitoring and iteration (≈5–8 minutes).** See [serving](/learn/ml/serving-and-inference/) and [monitoring](/learn/ml/monitoring-and-mlops/).
+- Batch vs. online inference, latency budget, caching, monitoring for drift, retraining cadence, feedback loops.
+
+Leave time for the interviewer's **deep dives**: they'll often pick one area (cold start, label noise, real-time features) and push.
+
+## 4. A reference architecture
+
+```mermaid
+flowchart LR
+  subgraph Offline
+    LOGS[(Event logs<br/>impressions, clicks)] --> ETL[Label + feature pipelines]
+    ETL --> FS[(Feature store<br/>offline)]
+    FS --> TR[Training]
+    TR --> REG[(Model registry)]
+    TR --> EV[Offline evaluation]
+  end
+  subgraph Online
+    REQ[Request] --> CG[Candidate generation]
+    CG --> RK[Ranking model]
+    OFS[(Feature store<br/>online)] --> RK
+    REG --> RK
+    RK --> RR[Re-ranking<br/>business rules, diversity]
+    RR --> RESP[Response]
+  end
+  RESP -- user actions --> LOGS
+  ETL --> OFS
+```
+
+The loop matters: **predictions influence what users see, which becomes the next training data**. That's the source of both the system's power and its feedback-loop risks.
+
+## 5. Common pitfalls
+
+- **Jumping to a model** ("I'd use a transformer") before defining the target and data.
+- **Vague targets:** "predict engagement" without defining it precisely.
+- **Leakage:** features that wouldn't exist at prediction time (future information, label proxies).
+- **Metric mismatch:** optimising offline AUC when the business needs precision at the top of a list.
+- **Ignoring serving:** a model that needs 500 ms of computation in a 100 ms budget.
+- **No monitoring or retraining plan.**
+- **No baseline**, so complexity is never justified.
+
+## 6. How this track is organised
+
+1. **ML fundamentals:** [core concepts](/learn/ml/core-concepts/), [evaluation metrics & experimentation](/learn/ml/evaluation-metrics/).
+2. **Building blocks:** [problem framing](/learn/ml/problem-framing/), [data, labels & features](/learn/ml/data-and-features/), [training pipelines](/learn/ml/training-pipelines/), [serving & inference](/learn/ml/serving-and-inference/), [monitoring & MLOps](/learn/ml/monitoring-and-mlops/), [recommendation architecture](/learn/ml/recommendation-systems/).
+3. **Design problems:** [video recommendations](/learn/ml/video-recommendations/), [feed ranking](/learn/ml/feed-ranking/), [ad click prediction](/learn/ml/ad-click-prediction/), [search ranking](/learn/ml/search-ranking/), [fraud detection](/learn/ml/fraud-detection/), [harmful content detection](/learn/ml/harmful-content-detection/).
+
+For LLM-based products, see [GenAI system design](/learn/genai-design/).
+
+<Callout type="interview">
+Signpost the framework at the start: **"I'll clarify the goal and constraints, frame it as an ML problem, then cover data and labels, features, the model, offline and online evaluation, and finally serving and monitoring. Stop me wherever you'd like to go deeper."** It shows structure and invites the interviewer to steer.
+</Callout>
+
+<Quiz questions={[
+  { q: "What should come before choosing a model in an ML design interview?", options: ["Choosing the GPU", "Clarifying the goal and framing a precise prediction target with its data and labels", "Writing code", "Picking a framework"], answer: 1, explanation: "The target and data determine everything downstream." },
+  { q: "Why start with a baseline model?", options: ["Interviewers require it", "It sets a reference point, often performs well, and justifies (or not) added complexity", "Baselines are always best", "To save GPU memory"], answer: 1, explanation: "Complexity needs to beat something concrete." },
+  { q: "What makes the ML system loop risky as well as powerful?", options: ["It's slow", "Predictions shape what users see, which becomes future training data (feedback loops)", "Logs are expensive", "Models can't be retrained"], answer: 1, explanation: "Feedback loops can amplify biases and reduce exploration." }
+]} />
+
+## Related
+
+- [Problem framing](/learn/ml/problem-framing/) · [Evaluation metrics](/learn/ml/evaluation-metrics/) · [Recommendation systems](/learn/ml/recommendation-systems/) · [Delivery framework (HLD)](/learn/hld/delivery-framework/) · [GenAI system design](/learn/genai-design/)
