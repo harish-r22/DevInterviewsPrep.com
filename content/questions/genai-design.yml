@@ -22,3 +22,100 @@
     Use **Server-Sent Events** (or WebSockets if you need two-way messages) so tokens appear as they're generated, which hides most of the latency.
 
     At scale: keep the streaming tier stateless and long-connection friendly (tune load balancer idle timeouts), apply back-pressure, persist the final message once generation completes, and support resuming or regenerating if the connection drops. Make cancellation propagate to the model call, so users who close the tab stop costing you tokens.
+
+- id: genai-approach-ladder
+  q: How do you decide between prompting, RAG, agents and fine-tuning for a new GenAI product?
+  difficulty: medium
+  tags: [framework]
+  answer: |
+    Climb the ladder only as far as needed:
+    1. **Prompting** a capable model, when it already knows enough and the task is format or instructions.
+    2. **RAG**, when answers need private, fresh or citable knowledge.
+    3. **Tools or agents**, when the system must query live systems or take actions, possibly over several steps.
+    4. **Fine-tuning or distillation**, when behaviour, style, latency or cost can't be met by prompting.
+
+    Justify each step with evaluation results and the cost and latency maths.
+
+- id: llm-gateway-why
+  q: What does an LLM gateway provide, and why centralise it?
+  difficulty: medium
+  tags: [platform, gateway]
+  answer: |
+    - A unified API across providers and self-hosted models.
+    - Routing by task and difficulty, with tested fallbacks.
+    - Per-team rate limits, quotas and budgets, with priority classes.
+    - Response, semantic and prompt caching.
+    - PII redaction and policy enforcement (approved models, data residency).
+    - Token metering with cost attribution, plus logging and audit.
+
+    Centralising avoids duplicated integrations, gives one view of spend and usage, and makes model switches possible without app changes.
+
+- id: support-bot-refunds
+  q: How do you let a support chatbot issue refunds safely?
+  difficulty: medium
+  tags: [tools, safety]
+  answer: |
+    - Take the customer's identity from the authenticated session, never the conversation.
+    - Expose a refund tool that validates eligibility and amount in code (order total, policy window, per-refund auto-limit).
+    - Require human approval above the threshold.
+    - Use idempotency keys to prevent double refunds.
+    - Log every action for audit.
+
+    The model can propose a refund, but code decides whether it's allowed.
+
+- id: enterprise-rag-permissions
+  q: How do you prevent an enterprise knowledge assistant from leaking documents across users?
+  difficulty: hard
+  tags: [rag, permissions]
+  answer: |
+    - Sync ACLs from source systems onto every chunk, and propagate permission changes and deletes within minutes.
+    - Resolve the user's identity and groups from SSO.
+    - Apply a mandatory filter in every retriever (vector and keyword), failing closed.
+    - Isolate tenants with separate indexes, and scope caches by permission set.
+    - Verify that citations come from permitted chunks.
+    - Run leak tests with canary documents and restricted test users.
+
+- id: completion-latency
+  q: How does an AI code-completion service meet a ~150 ms latency budget?
+  difficulty: hard
+  tags: [coding-assistant, latency]
+  answer: |
+    - Debounce triggers, and cancel stale requests as the user types.
+    - Build a compact fill-in-the-middle prompt (prefix, suffix, related snippets) mostly on the client.
+    - Serve a small code-specialised model in regions near users, with batching, prefix caching and request affinity.
+    - Use short outputs with stop conditions, plus quantization and speculative decoding.
+    - Shed load under overload rather than queuing, since late suggestions are useless.
+
+- id: text-to-sql-safety
+  q: What safeguards do you need before executing LLM-generated SQL?
+  difficulty: medium
+  tags: [text-to-sql, security]
+  answer: |
+    - Parse the SQL, and allow only read-only SELECT statements on approved objects.
+    - Enforce limits and required filters on huge tables.
+    - Estimate cost with a dry run, and block or confirm expensive queries.
+    - Execute with the user's entitlements, so row- and column-level security applies, using timeouts and a read-only role.
+    - Feed errors back for bounded self-correction, and show the SQL and assumptions to the user.
+
+- id: inference-capacity
+  q: How do you estimate how many concurrent requests a 70B model replica can serve?
+  difficulty: hard
+  tags: [inference, capacity]
+  answer: |
+    Start from GPU memory: total memory minus weights (140 GB in BF16, ~70 GB in FP8) minus overhead gives the KV-cache budget.
+
+    Divide by KV bytes per token (2 × layers × KV heads × head dim × bytes; about 328 KB for a typical GQA 70B model) to get total cacheable tokens. Divide by the average context length to get concurrent sequences. Then confirm throughput (tokens per second) at the latency SLO with load tests.
+
+- id: research-agent-design
+  q: What are the key design choices for a deep research agent?
+  difficulty: hard
+  tags: [agents, research]
+  answer: |
+    - Run it as a durable background job with progress updates.
+    - Clarify scope, then plan sub-questions.
+    - Use parallel research sub-agents with focused specs and budgets, returning compressed findings.
+    - Keep an evidence store of claims with source URLs and quotes.
+    - Synthesise from evidence, and verify claims against citations.
+    - Rate source quality and dedupe syndicated copies.
+    - Give the agents read-only tools to limit web prompt injection.
+    - Route cheap models for page reading and strong ones for planning and synthesis.

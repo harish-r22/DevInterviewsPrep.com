@@ -1,0 +1,168 @@
+---
+title: Design an LLM Inference Platform
+description: A GenAI system design for a multi-tenant platform that serves many open-weight and fine-tuned LLMs on a GPU fleet, covering the serving stack (continuous batching, paged KV cache, prefix caching), capacity planning with memory and throughput maths, model placement and tensor parallelism, multi-LoRA serving, routing with cache and load awareness, admission control, priorities and SLOs, autoscaling and cold starts, disaggregated prefill and decode, multi-region failover, metering and billing, and observability.
+track: genai-design
+type: problem
+difficulty: hard
+tags: [inference, gpu, serving, kv-cache, multi-tenant, autoscaling, lora]
+order: 107
+prompt: |
+  Design an internal LLM inference platform for a large company. Dozens of product teams want to serve open-weight models (from 8B to 70B parameters) and their own fine-tuned variants, with an API like hosted model providers offer. The platform runs on a fleet of 2,000 GPUs across three regions and must meet latency targets for interactive traffic while also serving large batch workloads efficiently.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Serving engine:** a modern inference server per model replica with **continuous batching**, **paged KV cache**, **prefix caching**, quantization and speculative decoding. That's where most efficiency comes from. See [inference optimization](/learn/genai/inference-optimization/).
+- **Capacity maths:** a replica's concurrency is bounded by **GPU memory**: weights + KV cache (per token × tokens × sequences). Size replicas (GPUs per model via tensor parallelism) and fleet by **tokens per second at target latency**, per model.
+- **Multi-tenancy:** a gateway with auth, quotas, **priority classes** (interactive vs. batch) and per-team SLOs. **Multi-LoRA serving** lets many fine-tunes share one base model.
+- **Routing** sends requests to replicas by **load, KV-cache headroom and prefix-cache affinity** (same conversation to the same replica). **Admission control** queues or sheds rather than overloading GPUs.
+- **Autoscaling** must handle slow **cold starts** (loading weights takes minutes): keep warm pools, pre-download weights, scale on queue depth and latency, and fill idle capacity with **batch** work. Consider **disaggregated prefill and decode** at scale, and multi-region failover.
+</TLDR>
+
+## 1. Functional requirements
+
+- An **OpenAI-style API** (chat, completions, embeddings, tool calling, structured output, streaming) for many models.
+- Teams can **deploy models**: base open-weight models and their **fine-tunes** (full or LoRA adapters).
+- **Interactive** (low latency) and **batch** (high throughput, cheaper) modes.
+- **Quotas, priorities and usage reporting** per team.
+
+## 2. Non-functional requirements
+
+- **Latency SLOs** for interactive traffic, for example time to first token p95 under 1 s and time per output token under 50 ms.
+- **High GPU utilisation:** GPUs are the main cost.
+- **Isolation:** one team's spike or bug shouldn't break others.
+- **Availability:** multi-region; tolerate GPU, node and region failures.
+- **Security:** tenant data isolation, no prompt logging without consent, model weight access control.
+
+## 3. Back-of-the-envelope estimation
+
+**Memory for a 70B model:**
+
+```text
+weights (BF16): 70B × 2 bytes = 140 GB  → at least 2 × 80 GB GPUs; typically 4 or 8 with tensor parallelism
+FP8 weights: ~70 GB → fits 2 GPUs with room for KV cache
+KV cache per token (e.g. 80 layers, 8 KV heads, head dim 128, BF16):
+  2 × 80 × 8 × 128 × 2 bytes ≈ 328 KB/token
+a 4-GPU replica (320 GB) with FP8 weights (70 GB) leaves ~220 GB after overheads
+  → ~670k tokens of KV cache → e.g. ~170 concurrent sequences of 4k tokens
+```
+
+**Throughput:** if that replica sustains ~2,500 output tokens/s at acceptable latency, a team needing 50k output tokens/s at peak needs **~20 replicas** (80 GPUs) for that model, plus headroom.
+
+**Fleet:** 2,000 GPUs across many models means **placement and packing** decisions matter as much as per-replica efficiency.
+
+## 4. Approach
+
+Build on a proven open-source or vendor inference engine for each replica, and build the **platform layer** around it: gateway, routing, scheduling, autoscaling, model registry, metering and observability.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  APPS[Team apps + batch jobs] --> GW[Inference gateway<br/>auth, quotas, priorities,<br/>OpenAI-style API]
+  GW --> RT[Router<br/>load, KV headroom,<br/>prefix affinity]
+  RT --> P1[Model pool: 70B<br/>replicas, TP=4]
+  RT --> P2[Model pool: 8B + LoRA adapters]
+  RT --> P3[Embedding models]
+  GW --> BQ[[Batch queue]]
+  BQ --> RT
+  CTRL[Control plane<br/>deployments, autoscaling,<br/>placement] --> P1
+  CTRL --> P2
+  CTRL --> P3
+  REG[(Model registry<br/>weights, adapters, configs)] --> CTRL
+  P1 --> MET[Metrics + metering<br/>tokens, latency, GPU util]
+  P2 --> MET
+  MET --> CTRL
+```
+
+## 6. Deep dives
+
+### Deep dive 1: The serving engine
+
+Each replica runs an inference server that provides:
+- **Continuous batching:** sequences join and leave the batch every decode step, so GPUs stay busy with mixed-length requests.
+- **Paged KV cache:** memory allocated in blocks, so far more concurrent sequences fit.
+- **Prefix caching:** reuse KV for shared prefixes (system prompts, conversation history), which cuts time to first token and compute.
+- **Chunked prefill:** long prompts don't stall other sequences' decoding.
+- **Quantization** (FP8 or INT4 weights, FP8 KV cache) to fit more and run faster.
+- **Speculative decoding** to cut per-token latency at low batch sizes.
+
+See [inference optimization](/learn/genai/inference-optimization/) and [quantization](/learn/genai/quantization/).
+
+### Deep dive 2: Model placement and multi-LoRA
+
+- **Replica shapes:** 8B models fit on one GPU (many replicas); 70B models use **tensor parallelism** across 2–8 GPUs on one node (NVLink), so tensor-parallel groups must not span slow links.
+- **Packing:** schedule replicas onto nodes to minimise fragmentation (don't strand GPUs). Reserve capacity per tier.
+- **Multi-LoRA serving:** many teams fine-tune the same base model with LoRA. Serve **one base model** with many small adapters loaded on demand, batching requests for different adapters together. Hundreds of fine-tunes can share a few replicas instead of each needing dedicated GPUs. See [LoRA](/learn/genai/peft-lora/).
+- **Full fine-tunes** need their own replicas, so encourage LoRA where quality allows.
+
+### Deep dive 3: Routing and admission control
+
+- **Load-aware routing:** send each request to the replica with the most **KV-cache headroom** and the shortest queue, not round-robin. Request sizes vary enormously.
+- **Prefix-cache affinity:** route a conversation's turns (or requests sharing a long system prompt) to the replica that has the prefix cached, using consistent hashing on a prefix key, with load-based fallback.
+- **Admission control:** if replicas can't take more sequences without breaking SLOs, **queue** briefly with a deadline, then **reject** with a retry-after, instead of overloading and making everyone slow.
+- **Priorities:** interactive traffic preempts batch. Batch jobs fill idle capacity, so GPU utilisation stays high off-peak.
+- **Per-team quotas and fairness:** tokens-per-minute limits and weighted fair queuing between teams. See [rate limiter](/learn/hld/rate-limiter/).
+
+### Deep dive 4: Autoscaling and cold starts
+
+- **Cold starts are slow:** pulling 140 GB of weights and loading them onto GPUs can take minutes. Mitigations:
+  - Cache weights on local NVMe or a nearby fast store; use pre-pulled images.
+  - Keep **warm pools** (minimum replicas) for interactive models.
+  - Load weights in parallel, and use sharded checkpoint formats.
+- **Scaling signals:** queue depth, time-to-first-token and inter-token latency vs. SLO, KV-cache utilisation, not CPU or raw GPU utilisation.
+- **Predictive scaling** for daily patterns (business-hours peaks).
+- **Scale-to-zero** for rarely used models (accepting cold starts), with a clear SLO tier for them.
+- **Fleet-level rebalancing:** move GPUs between model pools as demand shifts. Batch and preemptible work absorbs slack.
+
+### Deep dive 5: Disaggregated prefill and decode
+
+At large scale, **prefill** (compute-heavy, long prompts) and **decode** (memory-bandwidth-heavy) interfere when they share GPUs: long prefills cause decode latency spikes.
+- Run **separate prefill and decode pools**. Prefill workers compute the KV cache and transfer it to decode workers over fast interconnects.
+- Each pool scales independently: RAG-heavy workloads with long prompts need more prefill capacity.
+- The trade-off is KV transfer cost and complexity. Worth it for big deployments with strict latency SLOs.
+
+### Deep dive 6: Reliability, metering and observability
+
+**Reliability:**
+- **Health checks** at GPU, replica and model level (GPU errors, hung processes, degraded throughput); automatic replacement.
+- **Multi-region:** interactive traffic routed to the nearest healthy region; failover with capacity headroom; batch work shifted to wherever capacity is free.
+- **Graceful degradation:** route to a smaller fallback model (if the team allows) when a large model's capacity is exhausted.
+
+**Metering and billing:**
+- Record input, output and cached tokens, model, team and priority for every request. Charge back to teams by token and GPU-time, and report cost per team and model.
+
+**Observability:**
+- Per model and team: TTFT, TPOT, end-to-end latency (p50/p95/p99), throughput, queue time, rejection rate, KV-cache utilisation, prefix-cache hit rate, batch sizes and GPU utilisation.
+- **Tracing** across gateway, router and replica.
+- **Model version tracking:** which weights and configs served each request, for debugging and evaluation. See [LLMOps](/learn/genai-design/llmops/).
+
+**Security:**
+- Tenant isolation at the API level, no prompt or response logging by default (metadata only), encrypted model weights, access control for who can deploy and use which models, and audit logs.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Model servers behind a load balancer, GPUs per model, an API gateway with auth |
+| Senior | Continuous batching and paged KV cache, memory and capacity maths, tensor parallelism, priorities and quotas, autoscaling on queue and latency metrics, multi-LoRA |
+| Staff | KV-aware and prefix-affinity routing, admission control with SLOs, cold-start mitigation and warm pools, batch filling idle capacity, disaggregated prefill/decode, fleet packing, multi-region failover, token metering and chargeback |
+
+## Common mistakes
+
+- Round-robin load balancing that ignores request size and KV headroom.
+- Autoscaling on CPU utilisation, or ignoring multi-minute cold starts.
+- A dedicated replica for every fine-tune instead of multi-LoRA.
+- No admission control, so overload degrades every request.
+- Ignoring prefix caching for long shared system prompts.
+
+<Quiz questions={[
+  { q: "What usually limits how many concurrent sequences a replica can serve?", options: ["CPU cores", "GPU memory for the KV cache after model weights", "Network bandwidth", "Disk space"], answer: 1, explanation: "KV-cache headroom determines concurrency." },
+  { q: "Why route a conversation's turns to the same replica?", options: ["For security", "That replica likely holds the conversation's prefix in its KV cache, cutting prefill time and cost", "It's required by the API", "To balance load evenly"], answer: 1, explanation: "Prefix-cache affinity speeds up multi-turn chats." },
+  { q: "How can hundreds of team fine-tunes share GPUs efficiently?", options: ["Each gets its own 8-GPU replica", "Multi-LoRA serving: one base model with many small adapters batched together", "Merge them all into one model", "Run them on CPUs"], answer: 1, explanation: "Adapters are small; the base model is shared." },
+  { q: "Which metric is best for autoscaling interactive LLM serving?", options: ["CPU utilisation", "Queue depth and time-to-first-token or inter-token latency vs. SLO", "Disk I/O", "Number of teams"], answer: 1, explanation: "Scale on the signals that reflect user-facing latency and saturation." }
+]} />
+
+## Related
+
+- [Inference optimization](/learn/genai/inference-optimization/) · [LLM gateway](/learn/genai-design/llm-gateway/) · [LoRA & multi-LoRA](/learn/genai/peft-lora/) · [Quantization](/learn/genai/quantization/) · [Chat assistant (ChatGPT)](/learn/hld/chatgpt/) · [Rate limiter](/learn/hld/rate-limiter/)

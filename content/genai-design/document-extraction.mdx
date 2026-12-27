@@ -1,0 +1,170 @@
+---
+title: Design a Document Extraction Pipeline
+description: A GenAI system design for extracting structured data from millions of documents (invoices, contracts, forms), covering ingestion and classification, parsing and OCR vs. vision-language models, schema-constrained extraction, validation with business rules, confidence scoring and human review queues, batch processing with queues and provider batch APIs, cost optimisation with model cascades, idempotency and reprocessing, evaluation with field-level accuracy, and compliance.
+track: genai-design
+type: problem
+difficulty: medium
+tags: [document-extraction, structured-output, ocr, batch, human-review, validation]
+order: 105
+prompt: |
+  Design a system that extracts structured data from business documents for an accounts-payable automation product. Customers upload invoices, receipts and purchase orders as PDFs, scans and photos, about 2 million documents a day. For each document, extract fields like vendor, invoice number, dates, line items, tax and totals into a fixed schema, so they can be posted to an accounting system. Accuracy must be very high; mistakes cost money.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- It's a **throughput-oriented batch pipeline**, not a chat product: optimise **accuracy per dollar** and reliability, with minutes of latency acceptable.
+- **Pipeline:** ingest → **classify** the document type → **parse** (text layer, OCR or a **vision-language model** on page images) → **schema-constrained extraction** → **validation** (arithmetic, formats, cross-checks against vendor and PO data) → **confidence routing**: auto-approve, or a **human review** queue.
+- **Accuracy levers:** strong **validation rules** (line items sum to the subtotal; tax plus subtotal equals the total), vendor-specific context and examples, **nullable fields** (no invented values), and **human-in-the-loop** for low-confidence documents, with corrections feeding evaluation and fine-tuning.
+- **Cost levers:** a **model cascade** (cheap model first, escalate on validation failure or low confidence), provider **batch APIs**, and caching for duplicate documents.
+- **Reliability:** queues with retries, idempotent processing keyed by document hash, reprocessing when models improve, and field-level evaluation on a labelled set.
+</TLDR>
+
+## 1. Functional requirements
+
+- Accept documents via upload, email ingestion and API: PDFs (digital and scanned), images and photos, possibly multi-page and in several languages.
+- Classify the type (invoice, receipt, purchase order, other) and extract fields into a **fixed schema**, including **line items**.
+- Return results with **per-field confidence** and source locations (page and bounding box), for review UIs.
+- **Human review** for uncertain documents, with corrections captured.
+- Post approved results to customers' accounting systems.
+
+## 2. Non-functional requirements
+
+- **Accuracy:** very high on critical fields (totals, dates, invoice numbers, vendor). Errors cause wrong payments.
+- **Throughput:** 2M documents/day, with bursts at month end.
+- **Latency:** minutes is fine for most; some customers want near-real-time for urgent invoices.
+- **Cost:** pennies per document at most.
+- **Security and compliance:** financial data, encryption, tenant isolation, retention policies, audit trails.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Documents | 2M/day | **~23/s average**, ~5× at month-end peaks |
+| Pages | ~2 pages average | 4M pages/day |
+| Tokens per page (vision input) | ~1,500 image tokens + instructions + output | **~2,500 tokens/page** |
+| Daily tokens | 4M × 2.5k | **~10B tokens/day**, so cascades and batch pricing matter |
+| Human review | If 5% go to review at ~1 minute each | 100k minutes ≈ 1,700 reviewer-hours a day |
+
+**Takeaways:** reducing the **review rate** while keeping accuracy high is the biggest economic lever, followed by per-page model cost.
+
+## 4. Approach
+
+- **Structured output** with a schema-constrained model call is the core extraction step. See [structured outputs](/learn/genai/structured-outputs/).
+- **Vision-language models** read layouts, tables and scans directly, often better than OCR-plus-text for complex invoices. See [multimodal models](/learn/genai/multimodal/).
+- **Validation code** and **human review** provide the accuracy guarantees the model alone can't.
+- **Fine-tuning** a smaller model on reviewed corrections reduces cost over time. See [fine-tuning](/learn/genai/fine-tuning/).
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  IN[Uploads, email, API] --> STORE[(Object storage<br/>raw documents)]
+  STORE --> Q1[[Ingestion queue]]
+  Q1 --> PRE[Preprocess<br/>dedupe hash, split pages,<br/>deskew, detect text layer]
+  PRE --> CLS[Classify document type]
+  CLS --> EXT[Extraction<br/>model cascade, schema-constrained]
+  EXT --> VAL[Validation<br/>arithmetic, formats,<br/>vendor + PO matching]
+  VAL --> CONF{Confident and valid?}
+  CONF -- yes --> OUT[Approved results]
+  CONF -- no --> HR[Human review queue<br/>prioritised by amount, due date]
+  HR --> OUT
+  HR --> LBL[(Corrections<br/>labels for eval + training)]
+  OUT --> SYNC[Post to accounting systems]
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Parsing: text layer, OCR or vision model
+
+| Input | Approach |
+|---|---|
+| Digital PDF with a text layer | Extract text with layout (positions, tables), and pass it with page images for hard layouts |
+| Scanned PDF / photo | OCR (cheap), or a vision-language model reading the page image directly (more robust to messy layouts, handwriting, stamps) |
+| Poor-quality photo | Preprocess (deskew, crop, enhance contrast), and route to the stronger model |
+
+Many pipelines use **both**: OCR text plus the page image to a vision-capable model, which improves accuracy on tables and small print. See [document processing](/learn/rag/document-processing/).
+
+### Deep dive 2: Schema-constrained extraction
+
+```json
+{
+  "vendor_name": "string",
+  "vendor_tax_id": "string | null",
+  "invoice_number": "string",
+  "invoice_date": "YYYY-MM-DD",
+  "due_date": "YYYY-MM-DD | null",
+  "currency": "ISO 4217 code",
+  "line_items": [{ "description": "string", "quantity": "number", "unit_price": "number", "amount": "number" }],
+  "subtotal": "number",
+  "tax": "number | null",
+  "total": "number",
+  "po_number": "string | null"
+}
+```
+
+- **Constrained decoding** guarantees valid JSON in the schema.
+- **Nullable fields** for values that may be absent. Otherwise models invent them.
+- **Field descriptions** and formats (dates, currencies, which total is the "amount due").
+- **Context:** for known vendors, include **vendor-specific hints** or a past example of their invoice layout (retrieved by vendor ID). That's a big accuracy boost.
+- **Source grounding:** ask for the page and location of each value, so reviewers can verify quickly.
+
+### Deep dive 3: Validation rules
+
+Deterministic checks catch most extraction errors:
+- **Arithmetic:** line item amounts = quantity × unit price; sum of line items = subtotal; subtotal + tax = total (within rounding).
+- **Formats:** valid dates (invoice date not in the future, due date after invoice date), currency codes, tax ID checksums.
+- **Cross-references:** vendor matches the customer's vendor master; the PO number exists and amounts are consistent with the PO; the invoice number isn't a **duplicate** of a previously processed invoice (duplicate-payment prevention).
+- **Plausibility:** the total is within the vendor's historical range.
+
+On failure: retry with a stronger model and the specific error ("line items sum to 1,240 but subtotal is 1,420"), then route to review if still failing. See [reliability & guardrails](/learn/agents/agent-reliability/).
+
+### Deep dive 4: Confidence and human review
+
+- **Confidence signals:** validation results, model log-probabilities for key fields, agreement between two extraction passes or models, OCR quality, and whether the vendor is known.
+- **Routing policy:** auto-approve only when critical fields are high-confidence **and** validations pass; otherwise review. Tune thresholds per customer and amount (large invoices always reviewed, say).
+- **Review UI:** the document image with highlighted source regions, pre-filled fields, and errors flagged. Reviewers correct fields quickly.
+- **Prioritise** the queue by due date and amount.
+- **Corrections are gold:** they feed the eval set and fine-tuning data, and improve vendor-specific hints. See [human in the loop](/learn/agents/human-in-the-loop/).
+
+### Deep dive 5: Throughput, cost and reliability
+
+- **Queues** decouple stages. Workers autoscale on queue depth, absorbing month-end bursts. See [job scheduler](/learn/hld/job-scheduler/).
+- **Model cascade:** a small, cheap model (or a fine-tuned one) extracts first. Escalate to a stronger model only on validation failure or low confidence. If most documents pass the cheap path, cost falls dramatically.
+- **Batch APIs** for non-urgent documents (cheaper pricing, higher throughput). The real-time path is reserved for urgent ones.
+- **Deduplication** by content hash: the same invoice uploaded twice is processed once (and flagged as a possible duplicate).
+- **Idempotency:** results keyed by document ID and pipeline version; retries don't duplicate postings to accounting systems.
+- **Reprocessing:** when a better model or prompt ships, re-run the evaluation set first, then optionally reprocess open documents.
+
+### Deep dive 6: Evaluation and compliance
+
+- **Labelled set:** thousands of documents across vendors, layouts, languages and quality levels, with field-level ground truth (from reviewed corrections).
+- **Metrics:** field-level exact-match accuracy (after normalisation), especially for critical fields; **document-level straight-through accuracy** (all critical fields correct); line-item F1; and the **auto-approval rate at a target error rate**, the key business metric.
+- **Error analysis** by vendor, layout and field, to target improvements.
+- **Compliance:** encryption at rest and in transit, tenant isolation, retention and deletion policies, audit logs of who changed which field, and model providers with zero data retention.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | OCR or vision model plus an LLM extracting JSON; store the results |
+| Senior | Schema-constrained output with nullable fields, validation rules (arithmetic, duplicates, vendor matching), confidence-based human review, queues and retries |
+| Staff | Model cascades and batch pricing for cost, the auto-approval rate at a fixed error rate as the business metric, corrections as a training flywheel, vendor-specific context retrieval, idempotent postings and duplicate-payment prevention |
+
+## Common mistakes
+
+- Trusting model output without validation.
+- Required fields with no nulls, so missing values get invented.
+- Sending every document to the most expensive model.
+- No duplicate-invoice detection.
+- Evaluating by overall accuracy instead of critical-field and straight-through accuracy.
+
+<Quiz questions={[
+  { q: "Which check most cheaply catches many extraction errors on invoices?", options: ["Asking the model if it's sure", "Arithmetic validation: line items sum to the subtotal, and subtotal plus tax equals the total", "Higher temperature", "Longer prompts"], answer: 1, explanation: "Deterministic consistency checks expose misread numbers." },
+  { q: "What's a model cascade here?", options: ["Several models voting on every document", "A cheap model first, escalating to a stronger model only on validation failure or low confidence", "Training a model from scratch", "Using only OCR"], answer: 1, explanation: "Most documents take the cheap path; hard ones get more capability." },
+  { q: "What's the key business metric?", options: ["Tokens per document", "The auto-approval (straight-through) rate at a target error rate", "Number of models", "Upload speed"], answer: 1, explanation: "It drives review cost while protecting accuracy." },
+  { q: "Why are reviewer corrections valuable?", options: ["They aren't", "They provide labelled data for evaluation, fine-tuning and vendor-specific hints", "They reduce storage", "They speed up OCR"], answer: 1, explanation: "Human review creates a continuous improvement loop." }
+]} />
+
+## Related
+
+- [Structured outputs](/learn/genai/structured-outputs/) · [Document processing](/learn/rag/document-processing/) · [Multimodal models](/learn/genai/multimodal/) · [Human in the loop](/learn/agents/human-in-the-loop/) · [Payment system](/learn/hld/payment-system/)

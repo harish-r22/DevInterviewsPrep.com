@@ -1,0 +1,149 @@
+---
+title: Design a Text-to-SQL Analytics Assistant
+description: A GenAI system design for an assistant that answers business questions by generating and running SQL, covering schema understanding and the semantic layer, retrieving relevant tables, metric definitions and example queries, SQL generation with validation, read-only execution with row-level security, cost and timeout guards, self-correction from errors, ambiguity and clarifying questions, explaining results and charts, evaluation by execution accuracy, and trust and governance.
+track: genai-design
+type: problem
+difficulty: hard
+tags: [text-to-sql, analytics, semantic-layer, validation, security, evaluation]
+order: 104
+prompt: |
+  Design an assistant that lets business users ask questions like "What was revenue by region last quarter, compared with the same quarter last year?" and get correct answers from the company's data warehouse, which has 2,000 tables. The assistant should generate SQL, run it safely, and show results with a short explanation and a chart. About 5,000 employees will use it, and wrong numbers are worse than no answer.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The hard problem is **correctness**, not fluency: the right tables, joins, filters and **metric definitions**. "Revenue" must mean what finance means by revenue.
+- Ground generation in a **semantic layer**: curated **metric definitions**, approved **views**, table and column descriptions, join paths and **verified example queries**. Retrieve only the **relevant** schema for each question from the 2,000 tables.
+- **Validate before executing:** parse the SQL, check it's **read-only**, references allowed objects, has sane limits and estimated cost; then execute with **the user's permissions** (row- and column-level security) and timeouts.
+- **Self-correct** from database errors (a bounded retry loop). **Ask clarifying questions** when the question is ambiguous ("which revenue: gross or net?"), and **show the SQL and assumptions** so users can trust and verify.
+- **Evaluate** by **execution accuracy** (do results match a gold query's results?) on a curated question set, and track user corrections in production.
+</TLDR>
+
+## 1. Functional requirements
+
+- Natural-language questions → SQL → results → explanation and a chart.
+- Multi-turn follow-ups ("now break that down by product").
+- Show the generated SQL, the metrics and filters used, and assumptions.
+- Users can give feedback, and analysts can **verify** queries to add them to the examples library.
+
+## 2. Non-functional requirements
+
+- **Correctness over coverage:** abstain or ask rather than return wrong numbers.
+- **Security:** users only see data they're entitled to; no writes; no runaway queries.
+- **Latency:** a few seconds for generation; query time depends on the warehouse (stream progress).
+- **Scale:** 5,000 users, perhaps 20k questions a day; a 2,000-table warehouse.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Questions | 5,000 users × ~4/day | **~20k/day** |
+| Full schema size | 2,000 tables × ~30 columns × descriptions | Millions of tokens: far too big for one prompt |
+| Relevant schema per question | 3–10 tables with descriptions, metrics and examples | **~5–15k tokens** |
+| Warehouse cost | Unbounded queries can scan terabytes | Cost guards are mandatory |
+
+## 4. Approach
+
+Prompting with the full schema is impossible, and accuracy needs business context, so: **retrieval over a semantic layer** (RAG for schema and metrics) + **SQL generation** with a strong model + **validation and execution tools** in a bounded agent loop.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[Business user] --> API[Assistant API<br/>SSO identity]
+  API --> UND[Understand question<br/>rewrite, detect ambiguity]
+  UND --> RET[Retrieve context<br/>metrics, views, tables,<br/>columns, example queries]
+  SL[(Semantic layer<br/>metric definitions, views,<br/>descriptions, join paths)] --> RET
+  EX[(Verified query library)] --> RET
+  RET --> GEN[Generate SQL<br/>strong model]
+  GEN --> VAL[Validate<br/>parse, read-only, allowed objects,<br/>limits, cost estimate]
+  VAL -- errors --> GEN
+  VAL --> EXE[Execute as the user<br/>row and column security, timeout]
+  EXE -- DB error --> GEN
+  EXE --> RES[Results]
+  RES --> EXP[Explain + chart<br/>show SQL and assumptions]
+  EXP --> U
+  U -- feedback, corrections --> FB[(Feedback + eval set)]
+```
+
+## 6. Deep dives
+
+### Deep dive 1: The semantic layer
+
+Raw warehouse schemas are full of cryptic names (`fct_ord_ln_v3`), deprecated tables and subtle definitions. Ground the model in curated knowledge:
+- **Metric definitions:** "net revenue = sum of order line amounts minus refunds and discounts, excluding test accounts, by order date". Ideally these are **executable** definitions in a metrics layer the model references, instead of re-deriving the logic every time.
+- **Approved views and tables** for common subject areas, with descriptions of grain ("one row per order line").
+- **Column descriptions**, allowed values (enumerations), units and time zones.
+- **Join paths:** how tables connect (keys), avoiding fan-out joins that double-count.
+- **Verified example queries:** question–SQL pairs approved by analysts. These are the most effective few-shot examples.
+
+The semantic layer is the main lever on accuracy. Invest in it, and let analysts maintain it.
+
+### Deep dive 2: Retrieving the right schema
+
+- Index metrics, tables, columns and example queries (descriptions plus names) for **hybrid search**. See [hybrid search](/learn/rag/hybrid-search/).
+- For a question, retrieve the top metrics and tables, **expand** with join-connected tables, and include the most similar **verified examples**.
+- Keep the context focused: 5–15k tokens of the most relevant schema beats 200k tokens of everything.
+- **Routing:** detect when a question matches a **predefined metric** exactly, and use its definition directly instead of free-form SQL.
+
+### Deep dive 3: Validation and safe execution
+
+Before running anything:
+- **Parse** the SQL (a real SQL parser for the warehouse dialect).
+- **Read-only:** reject anything other than SELECT (no INSERT, UPDATE, DELETE, DDL, multiple statements).
+- **Allowed objects only:** tables and views in the approved set; no system tables.
+- **Limits:** add or enforce `LIMIT` on raw row outputs; require date filters on huge fact tables.
+- **Cost estimate:** use the warehouse's dry-run or estimate API; reject or ask for confirmation above a bytes-scanned threshold.
+
+Execute:
+- **As the user** (or with the user's entitlements), so **row-level and column-level security** apply: a regional manager sees only their region; salary columns are masked. The LLM is never the access-control layer. See [access control](/learn/rag/access-control/).
+- **Timeouts** and concurrency limits per user.
+- A **read-only** connection role as defence in depth.
+
+### Deep dive 4: Self-correction and ambiguity
+
+- **Error loop:** if parsing, validation or execution fails ("column region_name not found"), feed the error back to the model with relevant schema, and retry up to ~3 times. Errors are informative observations. See [the agent loop](/learn/agents/agent-loop/).
+- **Sanity checks on results:** empty results for a question that should have data, totals that don't match a known metric, implausible values (negative revenue). Flag them or re-check.
+- **Ambiguity detection:** if the question admits several interpretations (gross vs. net revenue, fiscal vs. calendar quarter, which "region" hierarchy), **ask** a clarifying question with options, or state the assumption prominently. Wrong numbers are worse than a question.
+
+### Deep dive 5: Presenting results and building trust
+
+- Show **the answer**, a **chart** chosen for the data shape (time series as a line, categories as bars), and a short explanation.
+- **Show the SQL** (collapsible) and a plain-language summary of **what was computed**: metric definition, filters, time range, assumptions.
+- **Label confidence:** results from a verified metric or query vs. novel free-form SQL.
+- **Analyst verification workflow:** analysts can review and **verify** popular queries, which become examples and raise future accuracy.
+
+### Deep dive 6: Evaluation
+
+- **Execution accuracy:** for each test question, compare the **results** of the generated SQL with those of a gold query (result-set equality, tolerant of ordering and formatting), which is better than comparing SQL text.
+- **Test set:** hundreds of real questions from users and analysts, covering metrics, time comparisons, joins, edge cases and ambiguous questions (where the expected behaviour is to ask).
+- **Slices:** by subject area, question complexity, and whether a verified example exists.
+- **Online:** user corrections and thumbs-down, analyst review outcomes, abstention and clarification rates, the share of answers from verified metrics, and query cost.
+- **Regression:** rerun on every change to prompts, models or the semantic layer. See [LLMOps](/learn/genai-design/llmops/).
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Give the model the schema, generate SQL, run it, show results |
+| Senior | Schema retrieval for large warehouses, a semantic layer with metric definitions and examples, read-only validation, executing with user permissions, error-driven self-correction, execution-accuracy evaluation |
+| Staff | Correctness-first product design (abstain and clarify, show assumptions), cost guards with dry runs, executable metric layers, the analyst verification flywheel, row- and column-level security, sanity checks on results |
+
+## Common mistakes
+
+- Dumping the whole schema into the prompt.
+- Letting the model define business metrics ad hoc.
+- Executing generated SQL without parsing, read-only checks or cost limits.
+- Running queries with a service account that ignores the user's data permissions.
+- Comparing generated SQL text to gold SQL instead of comparing results.
+
+<Quiz questions={[
+  { q: "What most improves text-to-SQL accuracy on a large warehouse?", options: ["A higher temperature", "A curated semantic layer (metric definitions, described views, join paths, verified examples) retrieved per question", "Longer outputs", "Including all 2,000 tables in every prompt"], answer: 1, explanation: "Business context and focused schema drive correctness." },
+  { q: "How should data permissions be enforced?", options: ["Tell the model which rows the user can see", "Execute queries with the user's entitlements so row- and column-level security applies", "Filter the results in the prompt", "Trust the user"], answer: 1, explanation: "The database, not the model, enforces access." },
+  { q: "What's the best way to evaluate generated SQL?", options: ["String-match against gold SQL", "Execution accuracy: compare the result sets of generated and gold queries", "Count the joins", "Ask the model"], answer: 1, explanation: "Different SQL can be equally correct; results matter." },
+  { q: "The question 'revenue last quarter' is ambiguous between gross and net. What should happen?", options: ["Guess gross", "Ask a clarifying question, or use the default definition and state the assumption clearly", "Return both silently", "Refuse forever"], answer: 1, explanation: "Wrong numbers are worse than a short question." }
+]} />
+
+## Related
+
+- [Advanced RAG (text-to-SQL)](/learn/rag/advanced-rag/) · [Enterprise knowledge assistant](/learn/genai-design/enterprise-knowledge-assistant/) · [Structured outputs & tool calling](/learn/genai/structured-outputs/) · [The agent loop](/learn/agents/agent-loop/) · [Access control](/learn/rag/access-control/)

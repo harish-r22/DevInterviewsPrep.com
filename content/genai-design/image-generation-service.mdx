@@ -1,0 +1,157 @@
+---
+title: Design an Image Generation Service
+description: A GenAI system design for a text-to-image service, covering requirements, diffusion inference costs, the async job architecture with queues and GPU workers, batching and scheduling, latency reduction (fewer steps, distillation, compilation, smaller resolutions first), prompt enhancement, safety (prompt and image classifiers, protected content, likeness, watermarking and provenance), storage and CDN delivery, quotas and fairness, cost estimation, and evaluation.
+track: genai-design
+type: problem
+difficulty: medium
+tags: [image-generation, diffusion, gpu, queues, safety, watermarking]
+order: 106
+prompt: |
+  Design a text-to-image generation service like Midjourney or DALL·E. Users type a prompt and receive four candidate images within about 10 seconds; they can then upscale or vary an image. The service has 5 million daily users generating about 20 million images a day, with free and paid tiers. It must block harmful content and label generated images.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Generation is **GPU-bound and seconds-long**, so it's an **asynchronous job system**: the API enqueues a job, **GPU workers** run diffusion, results are stored in object storage and delivered via CDN, and the client gets progress updates.
+- **Capacity** is set by GPU-seconds per image: (images per second) × (seconds per image) = GPUs busy. Reduce it with **fewer denoising steps** (distilled models), **batching**, optimised kernels and quantization, and **generating previews at low resolution** first, upscaling only on request.
+- **Scheduling:** priority queues by tier (paid before free), per-user concurrency limits, fair queuing, and **preemptible** low-priority work at peaks.
+- **Safety** at several layers: **prompt filters** (with rewriting or refusal), **output image classifiers** (nudity, violence, minors, gore), protections for **real people's likenesses** and protected characters, abuse monitoring, and **provenance**: invisible watermarks plus content credentials metadata.
+- **Evaluation:** prompt adherence, aesthetic quality and safety rates from automated scorers plus human preference tests, and online signals such as upscale, download and regenerate rates.
+</TLDR>
+
+## 1. Functional requirements
+
+- Text prompt (plus options: aspect ratio, style, seed) → **4 candidate images**.
+- **Upscale** one image to higher resolution; **vary** an image; edit regions (inpainting) as a stretch goal.
+- Gallery of past generations; sharing.
+- Free and paid tiers with different quotas and speed.
+
+## 2. Non-functional requirements
+
+- **Latency:** ~10 s for a batch of 4 previews (paid), longer acceptable for free tier at peak.
+- **Scale:** 20M images/day; peaks of several times the average.
+- **Safety:** block disallowed content before and after generation; label AI-generated images.
+- **Cost:** GPU time is the dominant cost; must be efficient per image.
+- **Availability:** degrade gracefully under load (longer queues for free tier), not failures.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Images | 20M/day ÷ 86,400 | **~230 images/s** average, ~700/s at peak |
+| GPU time per image | e.g. ~1.5 GPU-seconds at preview resolution with an optimised, few-step model | |
+| GPUs busy at peak | 700 × 1.5 | **~1,050 GPUs**, plus headroom ≈ 1,300 |
+| Upscales | Say 10% of images, ~2 GPU-s each | ~+100 GPUs |
+| Storage | 20M × ~1.5 MB (previews and some upscales) | **~30 TB/day**, so lifecycle policies are needed |
+
+**Takeaways:** halving the GPU-seconds per image halves the fleet. Model optimisation and preview-first design directly drive cost.
+
+## 4. Approach
+
+- **Latent diffusion** (or a similar flow-based model) serves text-to-image. See [multimodal models](/learn/genai/multimodal/).
+- An **LLM** can rewrite short prompts into detailed ones (prompt enhancement), and power safety checks.
+- **Async jobs** with GPU worker pools, as in the [long-running tasks](/learn/hld/long-running-tasks/) pattern.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  U[User] --> API[API<br/>auth, quotas, tiers]
+  API --> PS[Prompt safety<br/>classifier + policy LLM]
+  PS --> PE[Prompt enhancement<br/>optional LLM rewrite]
+  PE --> Q[[Priority queues<br/>paid / free / batch]]
+  Q --> SCH[Scheduler<br/>fairness, batching]
+  SCH --> W[GPU workers<br/>diffusion model, batched]
+  W --> IS[Image safety classifiers]
+  IS --> WM[Watermark + provenance metadata]
+  WM --> OS[(Object storage)]
+  OS --> CDN[CDN]
+  CDN --> U
+  W -- progress events --> API
+  API --> DB[(Jobs, galleries,<br/>usage)]
+```
+
+1. The API checks quotas, then **prompt safety**. Disallowed prompts are refused with a reason.
+2. Optional **prompt enhancement** expands short prompts.
+3. The job enters a **priority queue** by tier.
+4. The **scheduler** batches compatible jobs (same model, resolution and step count) onto GPU workers.
+5. Workers generate 4 images (one batch), stream progress (intermediate previews optional), then run **image safety classifiers**.
+6. Safe images are **watermarked**, tagged with provenance metadata, stored, and served via CDN.
+
+## 6. Deep dives
+
+### Deep dive 1: GPU efficiency and latency
+
+- **Fewer steps:** distilled or consistency-style models produce good images in **a few** denoising steps instead of dozens, a several-fold reduction in GPU time.
+- **Batching:** generate the 4 candidates as one batch, and batch across users with the same settings. GPUs are much more efficient at higher batch sizes, within latency limits.
+- **Optimised inference:** compiled graphs, fused attention kernels, FP16/BF16 or FP8, and quantized weights. See [inference optimization](/learn/genai/inference-optimization/).
+- **Preview first:** generate at moderate resolution. **Upscale** (a separate, cheaper super-resolution model, or a short second diffusion pass) only for the image the user picks, saving the cost of high resolution for 3 of 4 images.
+- **Warm workers:** keep models loaded in GPU memory. Loading weights takes tens of seconds, so avoid cold starts by keeping a minimum pool per model.
+
+### Deep dive 2: Scheduling, tiers and fairness
+
+- **Priority queues:** paid (fast) > paid (relaxed) > free. Under peaks, free-tier latency grows while paid stays within its SLO.
+- **Per-user concurrency limits** (say 3 running jobs) stop single users from monopolising GPUs. Use fair queuing between users within a tier.
+- **Quotas** per tier (images per day or month); GPU-time-based credits for upscales and high resolution.
+- **Autoscaling** on queue depth and wait time, with GPU availability limits; burst capacity from other regions or spot instances for free-tier jobs (preemptible: if interrupted, requeue).
+- **Model pools:** different models or versions (fast, high quality, special styles) in separate worker pools sized by demand.
+
+### Deep dive 3: Safety layers
+
+| Layer | Checks |
+|---|---|
+| **Prompt** | Classifier plus policy LLM: sexual content involving minors (always blocked), non-consensual imagery, graphic violence, hate symbols, real-person likeness misuse, protected characters and brands per policy |
+| **Prompt rewriting** | Remove or soften risky elements where policy allows, rather than refusing outright |
+| **Output image** | Classifiers for nudity, violence, gore, minors, and similarity to known abusive material (hash matching) |
+| **Likeness** | Detect requests for real, identifiable people; restrict photorealistic depictions per policy |
+| **Abuse monitoring** | Accounts repeatedly probing filters get rate-limited or banned; adversarial prompt patterns are monitored |
+| **Provenance** | **Invisible watermarking** plus **content credentials** metadata stating the image is AI-generated and by which service |
+
+Run output checks **before** images reach users. Blocked outputs are never stored for display. Log decisions for audit and appeals. See [harmful content detection](/learn/ml/harmful-content-detection/).
+
+### Deep dive 4: Prompt enhancement
+
+Short prompts ("a cat") produce generic images. An LLM can expand them ("a fluffy orange tabby cat sitting on a sunlit windowsill, soft morning light, shallow depth of field…"), improving quality and adherence.
+- Make it **optional and transparent**: show the enhanced prompt, and let users turn it off.
+- Use a small, fast model (it adds latency to every request), and cache enhancements of identical prompts.
+- The enhancer also applies **policy-aware rewriting**.
+
+### Deep dive 5: Storage, delivery and galleries
+
+- Store images in **object storage** with keys per user and job; serve via **CDN** with signed URLs for private images. See [handling large blobs](/learn/hld/handling-large-blobs/).
+- **Lifecycle policies:** delete unselected free-tier candidates after N days, keep paid users' galleries longer, and move old images to cheaper storage tiers.
+- **Metadata DB:** jobs, prompts, seeds and settings (for reproducibility and variations), safety decisions, usage records for billing.
+
+### Deep dive 6: Evaluation
+
+- **Automated metrics:** prompt adherence (image–text similarity scores from a CLIP-style model; question-answering checks on the image for compositional prompts like "three red cubes left of a blue sphere"), aesthetic scores, and safety classifier rates.
+- **Human preference tests:** side-by-side comparisons between model versions on a fixed prompt set, covering diverse subjects, styles and difficult compositions, plus text rendering.
+- **Safety evaluation:** red-team prompt suites, with measured block rates for disallowed content and false-block rates for benign prompts.
+- **Online signals:** upscale and download rates (the user liked an image), regenerate rate (they didn't), time to first image, queue wait by tier, and cost per image.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Async queue + GPU workers running a diffusion model; store and serve images |
+| Senior | GPU capacity maths, batching and few-step models, preview-then-upscale, priority queues by tier with fairness, prompt and output safety, watermarking |
+| Staff | Cost per image as a design driver, warm pools and model-specific worker fleets, preemptible free-tier capacity, likeness and protected-content policy, provenance standards, evaluation for adherence and safety trade-offs |
+
+## Common mistakes
+
+- Synchronous HTTP requests held open for generation.
+- Generating 4 full-resolution images when users pick one.
+- No output-image safety checks (prompt filtering alone is bypassable).
+- No per-user limits, so a few users consume the fleet.
+- Ignoring GPU cold starts.
+
+<Quiz questions={[
+  { q: "About how many GPUs are busy at 700 images/s if each image takes 1.5 GPU-seconds?", options: ["~70", "~470", "~1,050", "~10,500"], answer: 2, explanation: "700 × 1.5 = 1,050 GPUs busy, before headroom." },
+  { q: "Why generate previews first and upscale only on request?", options: ["Users prefer blurry images", "It avoids spending high-resolution GPU time on candidates the user won't keep", "Upscaling is free", "It improves safety"], answer: 1, explanation: "Only the chosen image gets the expensive step." },
+  { q: "Why check output images even after filtering prompts?", options: ["It's not necessary", "Benign-looking prompts can still produce disallowed images, and filters can be evaded", "To compress images", "To watermark them"], answer: 1, explanation: "Defence in depth: check what's actually generated." },
+  { q: "What do content credentials and watermarks provide?", options: ["Faster generation", "Provenance: signals that an image is AI-generated and from which service", "Better quality", "Lower cost"], answer: 1, explanation: "They support transparency and misuse detection." }
+]} />
+
+## Related
+
+- [Multimodal models (diffusion)](/learn/genai/multimodal/) · [LLM inference platform](/learn/genai-design/llm-inference-platform/) · [Managing long-running tasks](/learn/hld/long-running-tasks/) · [Harmful content detection](/learn/ml/harmful-content-detection/) · [Handling large blobs](/learn/hld/handling-large-blobs/)
