@@ -1,0 +1,151 @@
+---
+title: Introduction & the GenAI Design Framework
+description: How GenAI system design interviews work and how they differ from classic and ML system design, a repeatable framework (requirements and success criteria, the LLM approach ladder, architecture, context and data, quality and evaluation, safety, cost and latency, operations), back-of-the-envelope maths for tokens, cost and GPUs, a reference architecture, common pitfalls, and how this track is organised.
+track: genai-design
+type: concept
+difficulty: easy
+tags: [genai-system-design, interviews, framework, llm, architecture]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- GenAI system design asks you to design a **product powered by LLMs**: a support chatbot, a coding assistant, a research agent, an inference platform. It combines **classic system design** (scale, storage, APIs) with **LLM-specific** concerns: context, quality, hallucination, safety, token cost and GPU capacity.
+- A framework: **1. requirements and success criteria → 2. choose the approach** (prompting → RAG → tools and agents → fine-tuning) **→ 3. architecture → 4. context and data → 5. quality and evaluation → 6. safety and security → 7. cost, latency and scale → 8. operations**.
+- Do the **token maths**: requests × tokens in and out = cost and GPU load. It often decides the architecture (routing, caching, smaller models).
+- **Evaluation is a first-class component**: how will you know it works, and keep working after a model or prompt change?
+- Interviewers reward **simplicity first** (the least complex approach that meets the bar), **grounding and guardrails**, and clear **trade-offs** between quality, latency and cost.
+</TLDR>
+
+## 1. How GenAI design differs
+
+| Classic system design | ML system design | GenAI system design |
+|---|---|---|
+| Deterministic correctness | Statistical quality from trained models | **Open-ended generation**: quality is fuzzy and multi-dimensional |
+| Scale on CPUs and storage | Training pipelines and feature stores | **Token budgets, context windows, GPU capacity** |
+| Testing with assertions | Offline metrics and A/B tests | **Eval sets, LLM judges, human review** |
+| Failures: outages | Failures: bad predictions, drift | Also **hallucinations, prompt injection, unsafe output, runaway cost** |
+| You build the logic | You train the model | You mostly **orchestrate** a pretrained model with context, tools and guardrails |
+
+You'll still discuss load balancers, databases and queues, but the differentiating discussion is about **context, quality, safety and cost**.
+
+## 2. The framework
+
+**1. Requirements and success criteria (≈5 min).**
+- Users, use cases, scale (requests per day, concurrent users), latency expectations (streaming? under 2 s to first token?).
+- **What does a good answer look like?** Accuracy, groundedness, tone, format, citations. What's unacceptable? Hallucinated policies, unsafe advice, data leaks.
+- Constraints: data privacy, on-premises requirements, regulated domains, languages, budget per request.
+
+**2. Choose the approach: the ladder (≈3 min).**
+
+| Rung | Use when |
+|---|---|
+| **Prompting** a capable model | The model already knows enough; the task is about format and instructions |
+| **RAG** | Answers need private, fresh or citable knowledge. See the [RAG track](/learn/rag/) |
+| **Tools and agents** | The system must take actions or query live systems, possibly over several steps. See the [Agentic AI track](/learn/agents/) |
+| **Fine-tuning / distillation** | Behaviour, style or cost needs can't be met by prompting. See [fine-tuning](/learn/genai/fine-tuning/) |
+| **Training your own model** | Rarely: unique data at huge scale, or strict control requirements |
+
+Climb only as far as needed, and say why.
+
+**3. Architecture (≈8 min).** The request path (client → API → orchestration → retrieval and tools → LLM gateway → model), plus async pipelines (ingestion, evaluation), storage (conversations, documents, vectors) and streaming.
+
+**4. Context and data (≈5 min).** What goes into the prompt: system instructions, retrieved documents, conversation memory, tool results. How it's kept fresh, permissioned and within budget. See [long context](/learn/genai/long-context/).
+
+**5. Quality and evaluation (≈5 min).** Eval sets, metrics (task success, groundedness, format), LLM judges calibrated with humans, regression testing, online feedback. See [LLMOps](/learn/genai-design/llmops/).
+
+**6. Safety and security (≈4 min).** Input and output guardrails, prompt injection defences, permissions, PII, abuse. See [LLM security](/learn/genai/llm-security/).
+
+**7. Cost, latency and scale (≈5 min).** Token maths, model routing, caching, batching, streaming, GPU capacity or provider rate limits. See [LLM gateway](/learn/genai-design/llm-gateway/) and [inference optimization](/learn/genai/inference-optimization/).
+
+**8. Operations (≈3 min).** Observability, versioning prompts and models, rollout and rollback, incident response.
+
+## 3. Back-of-the-envelope maths
+
+**Cost per request:**
+
+```text
+cost = input_tokens × price_in + output_tokens × price_out
+e.g. 3,000 input tokens (system prompt + RAG context + history) and 400 output tokens
+     at $3 per million input and $15 per million output
+     = 0.009 + 0.006 = $0.015 per request
+     × 2M requests/day ≈ $30,000/day   → routing, caching and context trimming matter
+```
+
+**Throughput and concurrency (self-hosted):**
+
+```text
+concurrent generations ≈ requests/s × generation time
+e.g. 200 requests/s × 8 s ≈ 1,600 concurrent sequences
+GPU memory per sequence ≈ KV cache per token × tokens in context
+```
+
+**Latency:**
+
+```text
+end-to-end ≈ retrieval (100–300 ms) + time to first token (0.3–2 s) + output tokens × time per token
+400 tokens at 40 tokens/s ≈ 10 s of streaming → stream, keep answers concise, route simple requests to faster models
+```
+
+Doing this maths quickly is one of the strongest signals in these interviews.
+
+## 4. A reference architecture
+
+```mermaid
+flowchart LR
+  U[Users] --> API[API + auth<br/>rate limits]
+  API --> ORCH[Orchestrator<br/>prompting, routing,<br/>agent loop]
+  ORCH --> GR1[Input guardrails]
+  ORCH --> RET[Retrieval<br/>hybrid search + rerank]
+  ORCH --> TOOLS[Tools / MCP servers]
+  ORCH --> GW[LLM gateway<br/>routing, caching,<br/>quotas, fallbacks]
+  GW --> M1[Hosted models]
+  GW --> M2[Self-hosted models]
+  ORCH --> GR2[Output guardrails<br/>grounding, safety, format]
+  GR2 --> U
+  ORCH --> MEM[(Conversations,<br/>memory)]
+  ORCH --> OBS[Tracing, evals,<br/>feedback]
+  ING[Ingestion pipeline] --> IDX[(Indexes)]
+  IDX --> RET
+```
+
+Most designs in this track are variations: which components matter most, and where the hard problems are.
+
+## 5. Common pitfalls
+
+- **Jumping to fine-tuning** or training before trying prompting and RAG.
+- **No evaluation plan:** "we'll test it" isn't an answer.
+- **Ignoring cost:** a design that costs $2 per request at millions of requests a day.
+- **Unbounded agents:** no step limits, budgets or approvals.
+- **Permissions as an afterthought:** RAG that leaks documents across users.
+- **Hand-waving hallucinations:** no grounding, citations or abstention.
+- **Forgetting streaming and latency** for interactive products.
+
+## 6. How this track is organised
+
+1. **Building blocks:** [LLM gateway](/learn/genai-design/llm-gateway/) and [LLMOps](/learn/genai-design/llmops/).
+2. **Design problems:**
+   - [Customer support chatbot](/learn/genai-design/customer-support-chatbot/): RAG + tools + escalation.
+   - [Enterprise knowledge assistant](/learn/genai-design/enterprise-knowledge-assistant/): RAG over company data with permissions.
+   - [AI coding assistant](/learn/genai-design/coding-assistant/): low-latency completion + agentic edits.
+   - [Deep research agent](/learn/genai-design/deep-research-agent/): long-running multi-agent research.
+   - [Text-to-SQL analytics assistant](/learn/genai-design/text-to-sql/): structured data and correctness.
+   - [Document extraction pipeline](/learn/genai-design/document-extraction/): batch, multimodal, structured output.
+   - [Image generation service](/learn/genai-design/image-generation-service/): diffusion serving and safety.
+   - [LLM inference platform](/learn/genai-design/llm-inference-platform/): multi-tenant GPU serving.
+
+The [chat assistant (ChatGPT)](/learn/hld/chatgpt/) design in the HLD track is also worth reading alongside these.
+
+<Callout type="interview">
+Open with the ladder: **"I'll start with the simplest approach that could meet the quality bar (prompting a strong model), add RAG because answers must come from our documents with citations, add tools only for actions, and consider fine-tuning or a smaller model later for cost. Then I'll cover the architecture, evaluation, safety, and the token maths for cost and latency."**
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the first rung of the GenAI approach ladder?", options: ["Train a model from scratch", "Prompt a capable existing model", "Fine-tune immediately", "Build a multi-agent system"], answer: 1, explanation: "Start simple; climb only when needed." },
+  { q: "3,000 input tokens at $3/M and 400 output tokens at $15/M cost about how much per request?", options: ["$0.0015", "$0.015", "$0.15", "$1.50"], answer: 1, explanation: "$0.009 + $0.006 = $0.015." },
+  { q: "Which component is considered first-class in GenAI design, unlike many classic designs?", options: ["DNS", "Evaluation: eval sets, judges and regression testing", "CDN", "Load balancer"], answer: 1, explanation: "Quality is fuzzy and can regress with model or prompt changes." }
+]} />
+
+## Related
+
+- [LLM gateway](/learn/genai-design/llm-gateway/) · [LLMOps](/learn/genai-design/llmops/) · [Chat assistant (ChatGPT)](/learn/hld/chatgpt/) · [RAG track](/learn/rag/) · [Agentic AI track](/learn/agents/) · [GenAI fundamentals](/learn/genai/)

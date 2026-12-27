@@ -1,0 +1,144 @@
+---
+title: LLM Gateway
+description: The platform component between applications and model providers, covering why organisations centralise LLM access, a unified API across providers, model routing by task and difficulty, fallbacks and retries, rate limits, quotas and budgets per team, exact and semantic caching, prompt caching, token metering and cost attribution, guardrails at the gateway, logging and privacy, streaming, and a reference design with scaling considerations.
+track: genai-design
+type: concept
+difficulty: medium
+tags: [llm-gateway, routing, caching, rate-limiting, cost, platform]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An **LLM gateway** is a shared service that all applications use to call models. It gives a **unified API** over many providers and self-hosted models, plus centralised **routing, fallbacks, quotas, caching, guardrails, logging and cost tracking**.
+- **Routing:** pick the model per request by task, difficulty, latency and cost (a small model for classification, a strong one for complex reasoning), with **fallbacks** to alternate providers on errors or rate limits.
+- **Control spend and capacity:** per-team and per-user **rate limits** (requests and tokens per minute), **budgets**, priority tiers, and backpressure when providers throttle.
+- **Caching:** exact-match response caching, **semantic caching** (similar prompts) with care, and making the most of providers' **prompt (prefix) caching** for stable system prompts.
+- **Observability and governance:** token metering per request with attribution to teams and features, redaction of sensitive data in logs, policy enforcement (approved models only, data residency), and central guardrails.
+</TLDR>
+
+## 1. Why a gateway?
+
+Without one, every team integrates directly with model providers:
+- Duplicated client code, retries and key management.
+- No central view of **spend**, usage or errors.
+- Inconsistent **safety and privacy** controls.
+- Hard to **switch models**, or use several.
+- Provider rate limits hit unpredictably, with no prioritisation between teams.
+
+The gateway is to LLM calls what an [API gateway](/learn/hld/api-gateway/) is to microservices: one place for cross-cutting concerns.
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+  A1[App: support bot] --> GW
+  A2[App: coding tool] --> GW
+  A3[App: batch jobs] --> GW
+  subgraph GW[LLM gateway]
+    AUTH[Auth + team identity]
+    POL[Policy: allowed models,<br/>data rules]
+    RL[Rate limits, quotas,<br/>budgets, priority]
+    CACHE[Response / semantic cache]
+    ROUTE[Router + fallbacks]
+    GRD[Guardrails<br/>PII redaction, safety]
+    METER[Metering + logging]
+  end
+  ROUTE --> P1[Provider A]
+  ROUTE --> P2[Provider B]
+  ROUTE --> SH[Self-hosted models<br/>inference platform]
+  METER --> OBS[(Usage, cost,<br/>traces)]
+```
+
+A request flows through authentication → policy checks → rate limiting and quota → cache lookup → guardrails → routing to a model → streaming response back → metering and logging.
+
+## 3. A unified API
+
+- One request format (messages, tools, structured output, streaming) translated to each provider's API.
+- **Model aliases:** apps request `chat-default` or `fast-classifier`, and the platform maps aliases to concrete models. Upgrading the model behind an alias doesn't require app changes, though it does require **evaluation** before switching. See [LLMOps](/learn/genai-design/llmops/).
+- Normalised responses, errors, token counts and streaming events.
+- **Feature gaps:** not every model supports every feature (tool calling, vision, JSON mode). The gateway exposes capabilities and rejects or adapts unsupported requests.
+
+## 4. Routing
+
+| Strategy | How | Example |
+|---|---|---|
+| **Static by task** | The app (or alias) specifies the model class | Classification → small model; drafting → large model |
+| **Difficulty-based** | A cheap classifier predicts whether a request needs a strong model | Simple FAQs to the small model, complex questions to the large one |
+| **Cascade** | Try the cheap model; escalate if confidence is low or validation fails | Extraction with schema validation; escalate on failure |
+| **Latency / load-based** | Choose by current latency, queue depth or region | Spill to a second provider during peaks |
+| **Cost-based** | Respect per-request or per-team budgets | Batch jobs on cheaper models or batch APIs |
+
+**Fallbacks:** on errors, timeouts or rate limits, retry with backoff, then **fall back** to an alternative model or provider whose prompts have been **tested** to produce acceptable results. Track fallback rates, since silent quality changes are a risk.
+
+## 5. Rate limits, quotas and priority
+
+- **Provider limits** are measured in requests and **tokens per minute**. The gateway pools and allocates them across teams.
+- **Per-team and per-user limits** (token buckets on requests and tokens); see [rate limiter](/learn/hld/rate-limiter/).
+- **Budgets:** monthly spend caps per team or feature, with alerts at thresholds and hard stops or downgrades when exceeded.
+- **Priority classes:** interactive user-facing traffic ahead of batch jobs. Batch traffic is queued and drained when capacity is free.
+- **Backpressure:** when providers throttle, queue briefly, shed low-priority traffic, and return clear "try again" errors rather than piling up.
+
+## 6. Caching
+
+| Cache | How | Good for | Risks |
+|---|---|---|---|
+| **Exact response cache** | Key = hash of model, parameters and the full prompt | Repeated identical requests (popular FAQs, retries) | Low hit rate for conversational traffic; stale answers if data changes |
+| **Semantic cache** | Embed the prompt; return a cached response if a previous prompt is very similar | Paraphrased FAQs | **Wrong answers** for subtly different questions; needs high thresholds, and scoping per user, tenant and data version |
+| **Provider prompt caching** | Providers cache processed prompt prefixes (system prompt, tools, documents) | Long stable prefixes | Requires stable prefix ordering: put stable content first |
+| **Embedding cache** | Cache embeddings by text hash | Ingestion and query embedding | Invalidate on model change |
+
+**Permissions in cache keys:** never return a response cached for one user's context to another user with different access. See [access control](/learn/rag/access-control/).
+
+## 7. Metering and cost attribution
+
+- Record **input and output tokens**, cached tokens, model, latency, team, application, feature and user, for every request.
+- Compute **cost** per request with current prices.
+- Dashboards: spend by team, feature and model; cost per successful task; cache hit rates; fallback rates.
+- Use the data to drive optimisation: the top 5 features by spend are where routing, caching and prompt trimming pay off.
+
+## 8. Guardrails at the gateway
+
+Central checks applied consistently:
+- **PII detection and redaction** before prompts leave the organisation (where required), and in logs.
+- **Policy enforcement:** only approved models for certain data classifications; data residency (route EU data to EU-hosted models).
+- **Input safety** classifiers (abuse, prompt-injection signals) and **output** moderation.
+- **Secrets scanning:** block prompts containing API keys or credentials.
+
+Application-specific guardrails (grounding checks, business rules) still live in the apps. The gateway handles the shared baseline. See [LLM security](/learn/genai/llm-security/).
+
+## 9. Logging and privacy
+
+- Log **metadata** for all requests, and **content** only where policy allows, with redaction, access controls and retention limits.
+- Respect provider data-use settings (no training on your data, zero-retention options) and contractual requirements.
+- Support **audit** queries: who sent what data to which model, when.
+
+## 10. Scaling and reliability
+
+- The gateway is on the critical path of every AI feature, so it must be **highly available**: stateless instances behind load balancers, multi-region, with no single provider dependency.
+- **Streaming pass-through** with minimal buffering; long-lived connections need appropriate timeouts.
+- **Low overhead:** a few milliseconds per request. Cache lookups and policy checks must be fast.
+- **Circuit breakers** per provider and model.
+
+<Callout type="interview">
+In any GenAI design, a gateway is a quick win to mention: **"All model calls go through an LLM gateway that handles routing and fallbacks across providers, per-team rate limits and budgets, response and prompt caching, PII redaction, and token metering, so we can switch models, control spend and see costs per feature."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Apps calling providers directly with keys scattered everywhere.
+- Fallback models that were never evaluated with the app's prompts.
+- Semantic caches with loose thresholds, or without permission scoping.
+- No token metering, so cost surprises arrive with the invoice.
+- Logging full prompts containing sensitive data without controls.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's a main benefit of model aliases in a gateway?", options: ["Shorter names", "Apps reference a stable alias while the platform can upgrade or switch the underlying model (after evaluation)", "They're faster", "They remove rate limits"], answer: 1, explanation: "Decouples apps from specific models." },
+  { q: "What's the main risk of semantic caching?", options: ["It's too slow", "Returning a cached answer to a subtly different question, or across permission boundaries", "It never hits", "It uses too little memory"], answer: 1, explanation: "Similarity isn't equivalence; use high thresholds and scoped keys." },
+  { q: "How should a gateway handle a provider's rate-limit errors during a traffic spike?", options: ["Fail all requests", "Retry with backoff, prioritise interactive traffic, queue or shed batch work, and fall back to tested alternatives", "Ignore them", "Switch every request to the most expensive model"], answer: 1, explanation: "Priority and fallbacks protect user-facing features." },
+  { q: "Why meter tokens per team and feature?", options: ["For fun", "To attribute costs, set budgets, and find where routing and caching optimisations pay off", "Providers require it", "To reduce latency"], answer: 1, explanation: "Visibility drives cost control." }
+]} />
+
+## Related
+
+- [LLMOps](/learn/genai-design/llmops/) · [LLM inference platform](/learn/genai-design/llm-inference-platform/) · [API gateway](/learn/hld/api-gateway/) · [Rate limiter](/learn/hld/rate-limiter/) · [Inference optimization](/learn/genai/inference-optimization/) · [LLM security](/learn/genai/llm-security/)

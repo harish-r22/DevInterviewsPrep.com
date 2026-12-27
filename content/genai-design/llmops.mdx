@@ -1,0 +1,145 @@
+---
+title: "LLMOps: Evaluation, Prompts & Monitoring"
+description: How to operate LLM applications reliably, covering the LLMOps lifecycle, prompts as versioned artifacts, evaluation datasets and graders, offline evaluation in CI, model upgrades and migrations, online monitoring (quality sampling, user feedback, drift in inputs and outputs), tracing, experimentation, incident response for LLM features, data flywheels from production, and organisational practices.
+track: genai-design
+type: concept
+difficulty: medium
+tags: [llmops, evaluation, prompts, monitoring, tracing, experimentation]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- LLM apps change behaviour when **prompts, models, retrieval, tools or data** change, often silently. **LLMOps** treats all of these as **versioned artifacts** with evaluation gates, staged rollout and monitoring.
+- **Evaluation datasets** (real and synthetic cases, edge cases, adversarial ones) with **graders** (code checks, calibrated LLM judges, human review) run in **CI** on every change, as a regression gate.
+- **Model upgrades** are migrations: run the eval suite, compare outputs, fix prompts, roll out gradually.
+- **Monitor in production:** traces of every request, sampled **quality judging**, user feedback, cost and latency, refusal and fallback rates, and **input drift** (new topics users ask about).
+- Build a **data flywheel**: production failures and feedback become new eval cases and training data. Assign owners and review cadences.
+</TLDR>
+
+## 1. What changes, and why it's risky
+
+| Change | Example | Risk |
+|---|---|---|
+| **Prompt** | Reworded instructions, a new example | Improves one case, breaks others |
+| **Model** | Provider upgrade, a new version behind an alias | Different style, tool use or refusal behaviour |
+| **Retrieval** | New chunking, embedding model, reranker | Different context reaches the model |
+| **Tools** | New tool, changed description or schema | Different tool selection and arguments |
+| **Data** | New documents, updated policies | Answers change, sometimes contradict |
+| **Parameters** | Temperature, max tokens | Variability, truncation |
+
+None of these show up as test failures in normal software CI. Without LLM-specific evaluation, regressions reach users.
+
+## 2. Prompts as versioned artifacts
+
+- Store prompts (and few-shot examples, tool descriptions, output schemas) in **version control** or a prompt registry, not as strings scattered through code.
+- Each version records: its text, the **model** it was tested with, parameters, **eval results**, author and change reason.
+- **Templating** with clear variables (retrieved context, user input), so prompt structure is reviewable.
+- **Code review** for prompt changes, like any code that affects behaviour.
+- **Deploy prompts** with the same staged rollout as code: canary, then full, with rollback.
+
+## 3. Evaluation datasets
+
+- **Sources:** real production samples (anonymised), expert-written cases, synthetic cases generated for coverage, **adversarial** cases (injection attempts, policy edge cases), and every **production failure** found.
+- **Coverage:** common requests, hard ones, out-of-scope requests (should refuse or redirect), multi-turn conversations, each supported language.
+- **Expected outcomes:** reference answers, required facts, rubrics, expected tool calls, or expected refusal.
+- **Slices** by category, so you see where changes help or hurt.
+- **Size:** start with 50–200 high-value cases, then grow continuously. Keep a **held-out** set you don't tune against.
+
+## 4. Graders
+
+| Grader | Use for | Notes |
+|---|---|---|
+| **Code checks** | Format (schema validity), exact answers, tool-call correctness, citation IDs exist, length limits | Cheap, deterministic: use wherever possible |
+| **Reference comparison** | Facts that must appear; similarity to a gold answer | Watch for over-penalising valid variations |
+| **LLM-as-judge** | Groundedness, helpfulness, tone, policy compliance | Specific rubrics; **calibrate against human labels**; control position and length bias. See [evaluating LLMs](/learn/genai/evaluation/) |
+| **Human review** | High-stakes domains, judge calibration, new product areas | Expensive; sample strategically |
+| **Task success in environments** | Agents and tools: did the action produce the right state? | See [evaluating agents](/learn/agents/agent-evaluation/) |
+
+## 5. Offline evaluation in CI
+
+```mermaid
+flowchart LR
+  PR[Change: prompt, model,<br/>retrieval, tools] --> RUN[Run eval suite<br/>several samples per case]
+  RUN --> GRADE[Graders<br/>code checks + judges]
+  GRADE --> CMP[Compare vs. production<br/>by slice, with intervals]
+  CMP --> GATE{Regressions beyond<br/>threshold?}
+  GATE -- no --> SHIP[Staged rollout]
+  GATE -- yes --> FIX[Investigate transcripts]
+```
+
+- Run on **every** change to prompts, models, retrieval config or tools.
+- Compare to the **current production** version on the same cases, with **paired** analysis and confidence intervals (outputs are noisy; run several samples).
+- **Gate** on key metrics (task success, groundedness, safety cases at 100% pass), and **cost and latency** budgets.
+- **Read diffs:** look at the cases that changed, not just the averages.
+
+## 6. Model upgrades and migrations
+
+When a provider releases a new model, or you want to switch:
+1. Run the **full eval suite** with current prompts.
+2. Inspect differences: style, verbosity, tool use, refusal behaviour, format adherence.
+3. **Adapt prompts** where needed. Prompts tuned for one model often need adjustment for another.
+4. Check **cost and latency** (different tokenizers and prices).
+5. **Shadow** or canary in production, then roll out gradually, keeping the old model available for rollback.
+6. **Pin model versions** in production. Don't let an alias change silently underneath you.
+
+## 7. Online monitoring
+
+| Signal | What it catches |
+|---|---|
+| **Traces** of every request (prompt version, model, retrieved IDs, tool calls, tokens, latency) | Debugging; reproducing failures |
+| **Sampled quality judging** (daily judge runs on a production sample) | Gradual quality drift |
+| **User feedback**: thumbs, edits, regenerations, copy events, escalations | Real user satisfaction |
+| **Refusal rate**, **fallback rate**, **"I don't know" rate** | Model or retrieval changes; over-refusal |
+| **Output length**, format failure rate, tool error rate | Behaviour changes |
+| **Cost per request**, tokens per request, cache hit rate | Spend regressions |
+| **Input drift**: clustering of new query topics | Users asking things the system wasn't designed or evaluated for |
+| **Safety signals**: guardrail triggers, injection detections, reports | Abuse and attacks |
+
+Alert on sudden changes, which often indicate a silent upstream change (a model version, a data source, a broken retrieval index).
+
+## 8. Experimentation
+
+- **A/B tests** for significant changes (a new model, retrieval or prompt strategy), with task success or business metrics as primary, and cost, latency and safety as guardrails. See [evaluation metrics](/learn/ml/evaluation-metrics/).
+- **Side-by-side human preference** tests for subjective quality.
+- **Long-running holdouts** for features where trust builds over time.
+
+## 9. Incident response
+
+- **Kill switches** for features, tools and models; fall back to a safer configuration (a previous prompt or model, or retrieval-only answers).
+- **Rollback** of prompt and model versions in one step.
+- **Runbooks:** provider outage, quality regression, prompt-injection exploitation, harmful output reported publicly.
+- **Post-incident:** add the failing cases to the eval suite and the red-team suite.
+
+## 10. The data flywheel
+
+```text
+production traffic → traces + feedback → failure mining (low ratings, escalations, judge flags)
+→ labelled cases → eval suite (regression protection) + training data (fine-tuning, routing classifiers)
+→ better prompts / models → production
+```
+
+Assign **owners** for each LLM feature's eval suite and metrics, and review failures on a regular cadence. The teams that improve fastest are the ones that look at real transcripts every week.
+
+<Callout type="interview">
+A strong LLMOps answer: **"Prompts, models, retrieval and tools are versioned artifacts. Every change runs an eval suite of real, synthetic and adversarial cases graded by code checks and calibrated judges, compared with production by slice. Model upgrades are migrations with shadow and canary rollout. In production we trace everything, judge a daily sample, track feedback, cost and refusals, and feed failures back into the suite."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Prompts edited directly in production with no versioning or evaluation.
+- Upgrading the model behind an alias without re-running evals.
+- Only tracking latency and errors, not quality.
+- Eval suites that never grow from production failures.
+- Trusting LLM judges without calibration.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why treat prompts as versioned artifacts?", options: ["To make them longer", "Prompt changes alter behaviour like code changes, so they need review, evaluation, staged rollout and rollback", "Providers require it", "To save tokens"], answer: 1, explanation: "Unversioned prompt edits cause untraceable regressions." },
+  { q: "What should happen before switching to a new model version?", options: ["Switch immediately", "Run the full eval suite, adapt prompts, check cost and latency, and roll out gradually with rollback", "Only check the price", "Ask the provider"], answer: 1, explanation: "Model changes are migrations." },
+  { q: "What does monitoring input drift reveal?", options: ["GPU temperature", "New kinds of user requests the system wasn't designed or evaluated for", "Tokenizer bugs", "Billing errors"], answer: 1, explanation: "Clustering incoming topics surfaces gaps in coverage and evaluation." },
+  { q: "What's the data flywheel in LLMOps?", options: ["A GPU cooling system", "Turning production failures and feedback into eval cases and training data that improve the next version", "A caching layer", "A rate limiter"], answer: 1, explanation: "Continuous learning from real usage." }
+]} />
+
+## Related
+
+- [Evaluating LLMs](/learn/genai/evaluation/) · [LLM gateway](/learn/genai-design/llm-gateway/) · [Prompt engineering](/learn/genai/prompt-engineering/) · [Evaluating agents](/learn/agents/agent-evaluation/) · [Monitoring & MLOps](/learn/ml/monitoring-and-mlops/)
