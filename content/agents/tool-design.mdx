@@ -1,0 +1,146 @@
+---
+title: Tool Design for Agents
+description: How to design tools that agents use reliably, covering tools as the agent's interface to the world, naming and descriptions, argument schemas, granularity (workflow-shaped vs. API-shaped tools), response design and token efficiency, pagination and truncation, error messages, idempotency and side effects, read vs. write separation, how many tools to expose, dynamic tool loading, and testing tools with evaluations.
+track: agents
+type: concept
+difficulty: medium
+tags: [tools, tool-design, function-calling, agents, schemas, mcp]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Tools are the agent's **hands and eyes**. Most agent failures that look like "the model is dumb" are really **tool design** failures: unclear descriptions, confusing arguments, noisy results or useless errors.
+- Write tool **names and descriptions for a new colleague**: what it does, **when** to use it (and when not), what it returns, and examples of arguments. Use **typed, constrained schemas** (enums, formats, required fields).
+- Prefer **task-shaped tools** over raw API mirrors: `schedule_meeting(attendees, duration, window)` beats making the agent chain `list_calendars`, `get_events` and `create_event` itself.
+- Return **concise, relevant, high-signal** results: the fields the agent needs, human-readable identifiers, **pagination** and **truncation** with guidance, and **actionable errors**.
+- Separate **read** from **write** tools, make writes **idempotent** where possible, mark destructive ones for **confirmation**, and keep the toolset **small** (load more tools on demand). **Evaluate** tools with realistic tasks and iterate.
+</TLDR>
+
+## 1. Why tool design matters so much
+
+The model can only act through tools, and it knows only what their names, descriptions and results tell it. A tool designed for a programmer (who reads documentation, writes glue code and inspects raw JSON) is often a poor tool for a model.
+
+Signs of poor tools:
+- The agent calls the wrong tool, or the right tool with wrong arguments.
+- It makes many calls to accomplish something simple.
+- It runs out of context because results are huge.
+- It gets stuck after an error.
+
+## 2. Names and descriptions
+
+The description is a **prompt**. Make it complete:
+
+```json
+{
+  "name": "search_orders",
+  "description": "Find a customer's orders. Use this when the user mentions an order but you don't have its ID, or wants to see recent orders. Search by customer email OR order number (not both). Returns up to 10 orders, newest first, with id, date, status and total. For full details of one order, use get_order.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "email": { "type": "string", "description": "Customer's email address, e.g. jane@example.com" },
+      "order_number": { "type": "string", "description": "8-digit order number, e.g. 00012345" },
+      "status": { "type": "string", "enum": ["any", "processing", "shipped", "delivered", "cancelled"], "default": "any" }
+    }
+  }
+}
+```
+
+Guidelines:
+- **Unambiguous names:** `search_orders` and `get_order`, not `orders` and `order2`. Use consistent verbs (`search_`, `get_`, `create_`, `update_`).
+- **When to use it, and when not**, especially when tools overlap.
+- **What it returns**, so the model can plan the next step.
+- **Argument descriptions with formats and examples.** Models follow examples closely.
+- **Namespacing** when there are many tools (`github_create_issue`, `jira_create_issue`).
+
+## 3. Argument schemas
+
+- **Enums** for known choices: invalid values become impossible.
+- **Formats** (dates, IDs, units) stated explicitly.
+- **Few required arguments**, with sensible defaults for the rest.
+- **Avoid argument combinations** that are confusing (mutually exclusive fields without explanation).
+- **Use human-meaningful inputs:** accept a customer email or name and resolve it to an internal UUID inside the tool, rather than requiring the model to know opaque IDs.
+- **Validate** in code, and return helpful errors. See [structured outputs](/learn/genai/structured-outputs/).
+
+## 4. Granularity: task-shaped vs. API-shaped
+
+| API-shaped (thin wrappers) | Task-shaped (consolidated) |
+|---|---|
+| `list_users`, `list_events`, `create_event` | `schedule_meeting(attendees, duration, time_window)` |
+| `get_logs(service, start, end)` returning everything | `search_logs(service, query, time_range)` returning matching lines with context |
+| `read_file`, then `write_file` with the whole content | `edit_file(path, old_text, new_text)` |
+| Agent chains many calls; more steps, more errors | One call; fewer steps; logic lives in reliable code |
+
+Prefer **task-shaped** tools where the workflow is common and well understood. They reduce step count (and so compounding errors), save tokens, and move deterministic logic into code. Keep some **general tools** for flexibility (a search tool, a code execution tool), because agents shine on the unexpected.
+
+## 5. Designing responses
+
+Tool results go straight into the context window, so every token matters.
+- **Return what's needed:** relevant fields, not the whole database record with 80 fields.
+- **Human-readable identifiers and names** alongside IDs ("Jane Smith (user_8812)"), so the model can reason about them.
+- **Response format options:** a `detail: "summary" | "full"` argument lets the agent choose.
+- **Pagination:** return a page with a `next_cursor` and a total count, and say how to get more.
+- **Truncation with guidance:** "Showing the first 50 of 1,240 matching lines. Narrow the query with a time range or a more specific search term."
+- **Structured where useful:** consistent JSON fields are easy for the model to use; plain text works well for documents and logs.
+- **Don't include instructions in data** coming from untrusted sources without marking it as data. Tool output is a prompt injection channel. See [agent security](/learn/agents/agent-security/).
+
+## 6. Error messages
+
+Errors should help the model **fix its next call**:
+
+| Situation | Unhelpful | Helpful |
+|---|---|---|
+| Bad argument | `ValidationError` | "date must be YYYY-MM-DD; got '12/26'. Example: 2026-12-26" |
+| Not found | `404` | "No user named 'Jon Smith'. Closest matches: 'John Smith' (u_12), 'Jon Smyth' (u_98)" |
+| Too many results | Timeout | "Query matched 2.3M rows; add a date filter or a more specific term" |
+| Permission | `403` | "You don't have access to repository 'payments'. Available: 'web', 'api'" |
+| Transient | Raw stack trace | Retried 3 times automatically; "Service temporarily unavailable; try again later or use cached_status" |
+
+## 7. Side effects, safety and idempotency
+
+- **Separate read tools from write tools.** Read tools can be called freely; write tools need more care.
+- **Mark destructive or consequential tools** (delete, pay, send, deploy) so the harness requires **human confirmation**, or restricts them to certain contexts. See [human in the loop](/learn/agents/human-in-the-loop/). MCP has tool annotations for hints like this (see [MCP tools](/learn/mcp/tools/)).
+- **Idempotency:** accept an idempotency key, or design operations so retries don't duplicate effects (`create_ticket` with a client-generated key; `set_status` rather than `toggle_status`).
+- **Dry-run modes:** `deploy(dry_run=true)` lets the agent see what would happen before doing it.
+- **Least privilege:** each tool should have only the permissions it needs, scoped to the current user.
+
+## 8. How many tools?
+
+- Every tool definition costs **context tokens**, and many similar tools **confuse selection**. Accuracy tends to drop as the toolset grows large.
+- Keep the default set **small and distinct** (often 5–20).
+- For large ecosystems, use **dynamic tool loading**: a `search_tools` capability, or routing by task type, that loads only relevant tools. Or split work across specialised sub-agents, each with a focused toolset. See [multi-agent systems](/learn/agents/multi-agent/).
+- **Code execution as a meta-tool:** for some agents, giving a sandboxed code environment (with libraries or API clients) replaces dozens of narrow tools, and lets the agent filter and transform large data **outside** its context.
+
+## 9. Testing and improving tools
+
+1. Write **realistic tasks** that need the tools (not toy one-call examples).
+2. Run the agent, and **read the traces**: where did it pick the wrong tool, pass bad arguments, get confused by results, or waste steps?
+3. Improve names, descriptions, schemas, responses and errors. Then rerun.
+4. Track metrics: task success, steps per task, tool error rate, tokens per task.
+5. Let a model help: give it failing traces and ask it to suggest better tool descriptions. Then verify with evals.
+
+See [evaluating agents](/learn/agents/agent-evaluation/).
+
+<Callout type="interview">
+A strong answer treats tools as a **product for the model**: "Clear names and descriptions that say when to use each tool, constrained schemas, task-shaped tools for common workflows, concise paginated results, errors that tell the model how to fix the call, read/write separation with confirmation on destructive tools, and an eval loop to iterate on them."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Exposing every REST endpoint as a separate tool.
+- One-line descriptions with no guidance on when to use the tool.
+- Returning entire records or logs, flooding the context.
+- Requiring opaque internal IDs the model can't know.
+- Mixing destructive actions into general tools without confirmation.
+- Never testing tools against realistic tasks.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why prefer a task-shaped tool like schedule_meeting over separate list/get/create calls?", options: ["It looks nicer", "Fewer steps means fewer compounding errors and tokens, with deterministic logic moved into code", "Models can't call multiple tools", "It avoids validation"], answer: 1, explanation: "Consolidation reduces the chances for the agent to go wrong." },
+  { q: "What's a good response when a search matches 1,240 log lines?", options: ["Return all of them", "Return the first page with a total count and guidance on narrowing the query", "Return an error code only", "Return nothing"], answer: 1, explanation: "Concise results with guidance keep context lean and help the next step." },
+  { q: "Why accept a customer email instead of an internal UUID as a tool argument?", options: ["UUIDs are insecure", "The model usually knows human-meaningful identifiers, and the tool can resolve them reliably", "Emails are shorter", "Schemas require it"], answer: 1, explanation: "Don't make the model guess opaque IDs." },
+  { q: "What's the risk of exposing hundreds of tools at once?", options: ["None", "Context cost and confused tool selection, lowering accuracy", "Tools stop working", "Faster responses"], answer: 1, explanation: "Load tools dynamically or split across focused agents." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Structured outputs & tool calling](/learn/genai/structured-outputs/) · [MCP tools](/learn/mcp/tools/) · [Agent security](/learn/agents/agent-security/) · [Human in the loop](/learn/agents/human-in-the-loop/)

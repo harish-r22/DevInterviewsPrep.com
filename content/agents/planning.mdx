@@ -1,0 +1,146 @@
+---
+title: Planning & Reflection
+description: How agents plan and self-correct, covering implicit vs. explicit planning, plan-and-execute, task decomposition and to-do lists, replanning when things change, reflection and self-critique, verification with external feedback, Reflexion-style learning from failures, tree and search-based planning, and how reasoning models change planning.
+track: agents
+type: concept
+difficulty: medium
+tags: [planning, reflection, self-correction, verification, decomposition]
+order: 30
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Implicit planning** (just ReAct) decides one step at a time. It's flexible, but it can wander on long tasks. **Explicit planning** writes down a plan first, then executes and updates it, giving structure, visibility and progress tracking.
+- **Plan-and-execute:** a planner breaks the task into steps; an executor carries them out; the planner **replans** when results change the picture. A visible **to-do list** in the context is a lightweight, very effective version.
+- **Reflection:** the agent critiques its own output or progress ("does this actually meet the requirements?") and revises. It works much better with **external feedback** (tests, compilers, validators, search results) than with self-assessment alone.
+- **Verification before finishing** is the single most useful reflection habit: re-run the tests, re-check the constraints, confirm the action took effect.
+- Search over plans (trees of options) helps for hard problems, but is expensive. **Reasoning models** do much of this planning internally, so give them goals and constraints rather than rigid step lists.
+</TLDR>
+
+## 1. Implicit vs. explicit planning
+
+| | Implicit (step by step) | Explicit (plan first) |
+|---|---|---|
+| How | Each turn, decide the next action from the current state | Write a plan, execute steps, update the plan |
+| Strength | Adapts instantly to surprises | Keeps long tasks on track; progress is visible; easy to review |
+| Weakness | Can wander, repeat or forget sub-goals | Plans go stale; over-planning wastes tokens |
+| Best for | Short tasks, exploratory work | Long, multi-part tasks; user-visible progress |
+
+Most strong agents combine them: a **lightweight explicit plan** (a to-do list) with **step-by-step adaptation** inside each item.
+
+## 2. Plan-and-execute
+
+```mermaid
+flowchart LR
+  T[Task] --> P[Planner<br/>break into steps]
+  P --> PL[Plan<br/>1. … 2. … 3. …]
+  PL --> E[Executor<br/>ReAct loop per step]
+  E --> R[Results]
+  R --> RP{Plan still valid?}
+  RP -- yes, next step --> E
+  RP -- no --> P
+  RP -- all done --> V[Verify + final answer]
+```
+
+- The **planner** (often a stronger model) decomposes the task into concrete steps with success criteria.
+- The **executor** (possibly a cheaper model) works on one step at a time, with the tools that step needs.
+- After each step, check whether the plan still makes sense, and **replan** if the results reveal something new ("the bug isn't in the parser, it's in the config loader").
+
+**Benefits:** the plan is a reviewable artifact (users can approve or edit it before execution), cheaper models can execute well-specified steps, and progress is measurable.
+
+**Costs:** extra LLM calls, and rigid plans can lock the agent into a wrong approach if replanning isn't triggered.
+
+## 3. To-do lists: the lightweight version
+
+A simple and highly effective technique: give the agent a tool (or a convention) to **maintain a to-do list** in its context:
+
+```text
+[x] Reproduce the failing test
+[x] Find where the error is raised (config/loader.py line 88)
+[ ] Fix the missing default for 'timeout'
+[ ] Re-run the full test suite
+[ ] Summarise the change
+```
+
+- It keeps the **goal and remaining work** visible as the context fills with tool output.
+- It gives users a progress indicator.
+- It reduces premature stopping: unchecked items are an obvious "not done yet".
+
+## 4. Decomposition
+
+Break big goals into sub-goals that are:
+- **Concrete and checkable:** "the test `test_timeout` passes", not "improve the code".
+- **Ordered by dependency:** gather information before acting on it.
+- **Independent where possible**, so they can run in **parallel** (searching several sources at once), or be delegated to sub-agents. See [multi-agent systems](/learn/agents/multi-agent/).
+
+Over-decomposition (30 micro-steps for a simple task) wastes tokens and can make the agent rigid. Match plan granularity to task complexity.
+
+## 5. Reflection and self-critique
+
+**Reflection** means the agent evaluates its own work and revises:
+- **Output critique:** "Review your draft against the requirements: does it address every point? Is anything unsupported?"
+- **Progress critique:** "You've tried three approaches. What have you learned? Is there a better strategy?"
+- **Evaluator-optimizer loop:** one call generates, another critiques against criteria, and the generator revises, repeating until the critique passes or a limit is hit. See [workflow patterns](/learn/agents/workflow-patterns/).
+
+**The catch:** models critiquing their own work without new information often just **rubber-stamp** it, or "fix" things that weren't broken. Self-critique works best when:
+- The critic has **specific criteria** or a checklist.
+- The critic is a **different prompt** (or model) from the generator.
+- There's **external feedback** to reflect on.
+
+## 6. Verification with external feedback
+
+External signals are far more reliable than self-assessment:
+
+| Domain | Feedback signal |
+|---|---|
+| Coding | Compiler errors, test results, linters, type checkers |
+| Data analysis | Query results, sanity checks (do totals add up?), schema validation |
+| Web tasks | Page state after an action (did the form submit? what does the confirmation say?) |
+| Research | Source documents (is each claim supported by a citation?) |
+| Operations | System status after a change (is the service healthy?) |
+
+**Verify before finishing:** instruct the agent, and give it tools, to confirm the outcome: re-run tests after a fix, re-read a file after editing it, check an order's status after updating it. That's the cheapest, highest-value defence against premature "done".
+
+## 7. Learning from failures across attempts
+
+**Reflexion**-style approaches: after a failed attempt, the agent writes a short **lesson** ("the API needs dates in UTC; my first attempt used local time"), which is added to the context for the next attempt. Over retries, it avoids repeating mistakes.
+
+In production, similar lessons can be stored as **long-term memory** (see [memory](/learn/agents/memory/)), but they need curation, or bad lessons accumulate.
+
+## 8. Search over plans
+
+For hard problems, explore **multiple options** instead of committing to one:
+- **Tree of thoughts / search:** generate several candidate next steps, evaluate them (with a scorer or the model), and expand the most promising, with backtracking.
+- **Best-of-N trajectories:** run several independent attempts and choose the best by verification (for example, the patch that passes the most tests).
+
+They're powerful when there's a good **evaluator** (tests, scores), and very expensive otherwise. Most production agents use cheap forms: parallel attempts with test-based selection for coding, or multiple search queries for research.
+
+## 9. Planning with reasoning models
+
+[Reasoning models](/learn/genai/reasoning-models/) plan, reflect and backtrack inside their own thinking. That changes the design:
+- **Less scaffolding needed:** you don't need to force a separate plan step for every task. Give the goal, constraints, success criteria and tools.
+- **Still useful externally:** explicit to-do lists for long tasks (thinking isn't persistent across many tool calls and context resets), verification tools, and checkpoints for human review.
+- **Cost:** thinking tokens add up over many loop iterations. Use effort settings, and cheaper models for routine sub-steps.
+
+<Callout type="interview">
+A good summary: **"For long tasks I keep an explicit, updatable plan or to-do list in context, execute step by step with replanning, and require verification against external signals (tests, validators, page state) before the agent declares success. Self-critique helps most with specific criteria and real feedback."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Rigid plans that are never revised when results contradict them.
+- Relying on "are you sure?" self-critique with no new information.
+- No verification step before finishing.
+- Over-planning simple tasks.
+- Forcing step-by-step plans on reasoning models that plan better on their own.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the main benefit of keeping a to-do list in the agent's context?", options: ["It reduces model size", "It keeps goals and remaining work visible as context fills, and reduces premature stopping", "It removes the need for tools", "It's required by APIs"], answer: 1, explanation: "Visible remaining work keeps long tasks on track." },
+  { q: "Why does self-critique often fail without external feedback?", options: ["Models can't read", "Without new information, models tend to approve their own work or make unnecessary changes", "It's too cheap", "It always finds bugs"], answer: 1, explanation: "Tests, validators and sources make reflection meaningful." },
+  { q: "A coding agent says the bug is fixed. What should happen before it finishes?", options: ["Nothing", "Re-run the relevant tests (and ideally the full suite) to verify", "Ask the user to check", "Write more code"], answer: 1, explanation: "Verification against external signals is the most valuable reflection step." },
+  { q: "When does replanning matter in plan-and-execute?", options: ["Never", "When step results reveal the original plan was based on wrong assumptions", "Only at the start", "Only for short tasks"], answer: 1, explanation: "Plans must adapt to what's discovered." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Workflow patterns](/learn/agents/workflow-patterns/) · [Memory & context](/learn/agents/memory/) · [Reasoning models](/learn/genai/reasoning-models/) · [Coding & computer-use agents](/learn/agents/computer-use/)

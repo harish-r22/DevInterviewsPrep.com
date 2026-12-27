@@ -1,0 +1,160 @@
+---
+title: The Agent Loop (ReAct)
+description: How the core agent loop works, covering the observe-think-act cycle, the ReAct pattern, implementing the loop with native tool calling, what goes into each turn, stopping conditions and budgets, handling tool errors, parallel tool calls, streaming progress, worked traces, and the common ways loops go wrong.
+track: agents
+type: concept
+difficulty: medium
+tags: [agent-loop, react, tool-calling, stopping-conditions, budgets]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Every agent runs the same loop: **think → act (call a tool) → observe (read the result) → repeat**, until the model decides it's done or a limit is hit.
+- **ReAct** (reason + act) interleaves short reasoning with actions, so each action is informed by what was just observed. Modern APIs implement it with **native tool calling**: the model returns structured tool calls, and your code runs them and appends the results.
+- The loop needs explicit **stopping conditions**: the model's final answer, a **max step count**, a **token/cost budget**, a **wall-clock timeout**, and detection of **repeated failing actions**.
+- **Tool errors are observations**, not crashes: return clear, actionable error messages so the model can recover.
+- Make the loop observable (log every step), stream progress to users, and run independent tool calls in parallel to cut latency.
+</TLDR>
+
+## 1. The loop
+
+```mermaid
+flowchart LR
+  START[Task] --> THINK[Model reasons<br/>about next step]
+  THINK -->|tool call| ACT[Your code runs<br/>the tool]
+  ACT --> OBS[Result appended<br/>to context]
+  OBS --> THINK
+  THINK -->|final answer| DONE[Return result]
+  ACT -.->|limits hit| STOP[Stop: budget,<br/>steps, timeout]
+```
+
+Pseudo-code for a minimal agent:
+
+```python
+messages = [system_prompt, user_task]
+for step in range(MAX_STEPS):
+    response = llm(messages, tools=TOOLS)
+    messages.append(response)
+    if not response.tool_calls:          # the model produced a final answer
+        return response.text
+    for call in response.tool_calls:     # possibly several, run in parallel
+        result = run_tool_safely(call)   # validate, authorise, execute, catch errors
+        messages.append(tool_result(call.id, result))
+    if over_budget(messages) or repeating(messages):
+        return wrap_up(messages)         # ask for a best-effort summary and stop
+raise StepLimitReached
+```
+
+That's the whole core. Everything else in agent engineering is about making each part of this loop better.
+
+## 2. ReAct: reasoning and acting together
+
+Before ReAct, systems either **reasoned** (chain-of-thought with no actions, so facts could be hallucinated) or **acted** (tool calls with no reasoning, so actions were poorly chosen). **ReAct** interleaves them:
+
+```text
+Thought: The user's order 1234 hasn't arrived. I should check its status.
+Action: get_order(order_id="1234")
+Observation: { status: "shipped", carrier: "UPS", tracking: "1Z999", shipped: "Dec 18" }
+Thought: It shipped 8 days ago. Let me check the tracking for delays.
+Action: track_package(carrier="UPS", tracking="1Z999")
+Observation: { status: "exception", detail: "Address not found" }
+Thought: There's an address problem. I should check the address on file and tell the user.
+Action: get_customer_address(customer_id="c_88")
+Observation: { line1: "12 Elm St", city: "Springfield", zip: "00000" }
+Thought: The zip code is invalid. I'll explain and ask the user to confirm their address.
+Final answer: Your order is delayed because the carrier couldn't find the address...
+```
+
+Each thought uses the latest observation, and each action is targeted. Today, models emit tool calls as **structured objects** rather than "Action:" text, and **reasoning models** do much of the thinking internally. The pattern is the same.
+
+## 3. What goes into each turn
+
+On every iteration, the model sees:
+- **System prompt:** role, goal, policies, tool usage guidance, stopping guidance ("When you've verified the fix, reply with a summary").
+- **Tool definitions:** names, descriptions and schemas. See [tool design](/learn/agents/tool-design/).
+- **Conversation so far:** the task, previous thoughts, tool calls and results.
+- **Optional state:** a plan, a scratchpad or a to-do list the agent maintains. See [planning](/learn/agents/planning/).
+
+That context **grows with every step**. Long tasks hit context limits and slow down, and quality drops as relevant information is buried. Managing it is covered in [memory & context engineering](/learn/agents/memory/).
+
+## 4. Stopping conditions
+
+An agent without stopping rules will eventually loop forever or burn money. Use several:
+
+| Condition | Why |
+|---|---|
+| **Final answer** (no tool calls) | The normal, model-decided exit |
+| **Max steps** (e.g. 20–50) | Bounds the worst case |
+| **Token / cost budget** | Bounds spend per task |
+| **Wall-clock timeout** | Bounds latency for users |
+| **Repetition detection** | The same tool with the same arguments failing several times means it's stuck |
+| **Explicit "give up" tool** | Lets the model say it can't complete the task, with a reason, instead of guessing |
+| **Human checkpoint** | Pause for approval before risky actions. See [human in the loop](/learn/agents/human-in-the-loop/) |
+
+**Graceful exits:** when a limit is hit, don't just crash. Ask the model for a **best-effort summary** of what it found and what remains, so the user (or a supervisor) can continue.
+
+**Premature stopping** is the opposite failure: the agent declares success without checking. Counter it with instructions to **verify** ("run the tests again before finishing") and with **verification tools** or a separate checker. See [planning & reflection](/learn/agents/planning/).
+
+## 5. Tool errors are observations
+
+When a tool fails, return the failure to the model as a **tool result**, with enough information to recover:
+
+```text
+Bad:  "Error 500"
+Good: "No order found with id '1234'. Order IDs are 8 digits, like '00001234'.
+       Use search_orders(email=...) if you only have the customer's email."
+```
+
+- **Validation errors** (bad arguments): say what was wrong and what's valid.
+- **Not found:** suggest how to find the right thing.
+- **Permission denied:** say so clearly, so the model doesn't keep trying.
+- **Transient failures** (timeouts, rate limits): retry in your code with backoff first. Only surface them to the model if retries fail.
+- Never let an exception crash the loop silently: catch it, convert it into an observation, and log it.
+
+## 6. Parallel tool calls
+
+Models can request several independent tool calls in one turn (look up three orders, search two sources). Run them **concurrently** and return all results together. This cuts latency significantly in research-style tasks. Make sure tools are safe to run in parallel (no conflicting writes).
+
+## 7. Streaming and visibility
+
+Agents take seconds to minutes, so users need to see progress:
+- Stream **status updates** ("Searching orders…", "Running tests…") as steps happen.
+- Show **intermediate results** where useful, and the final answer with evidence.
+- Let users **interrupt** or redirect a running agent.
+
+For developers, **log every step**: the model input (or a reference to it), the output, tool calls with arguments, results, latency and tokens. That's the trace used for [debugging and evaluation](/learn/agents/agent-evaluation/).
+
+## 8. Common loop failures and fixes
+
+| Failure | Symptom | Fix |
+|---|---|---|
+| Infinite retry | Same failing call repeated | Repetition detection; better error messages; step limits |
+| Tool thrashing | Switching between tools without progress | Clearer tool descriptions; a planning step; fewer overlapping tools |
+| Context bloat | Huge tool outputs fill the context | Truncate or summarise results; return only relevant fields |
+| Lost goal | Late steps ignore original constraints | Restate the goal in the system prompt; keep a plan or to-do list in context |
+| Premature success | "Done!" without verifying | Verification instructions and tools; a checker step |
+| Hallucinated results | Claims an action happened that didn't | Ground the final answer in actual tool results; check claims in code |
+
+<Callout type="interview">
+Describe the loop concretely: **"The model gets the task, tools and history; it returns either a final answer or tool calls; my code validates and runs the tools and appends results, including errors as observations; and the loop stops on a final answer, a step or cost budget, a timeout, or detected repetition, with a graceful summary on forced stops."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- No step or cost limits.
+- Crashing on tool errors instead of returning them to the model.
+- Cryptic error messages the model can't act on.
+- Dumping huge raw tool outputs into the context.
+- No logging of intermediate steps.
+</Callout>
+
+<Quiz questions={[
+  { q: "What does ReAct add over pure chain-of-thought?", options: ["Bigger models", "Actions interleaved with reasoning, so each step is informed by real observations", "No tool use", "Faster tokenization"], answer: 1, explanation: "Grounding reasoning in tool results reduces hallucinated facts." },
+  { q: "How should a tool failure be handled in the loop?", options: ["Crash the agent", "Return a clear, actionable error as the tool result so the model can recover", "Hide it and return empty output", "Restart the task"], answer: 1, explanation: "Errors are information the model can use." },
+  { q: "Which is NOT a sensible stopping condition?", options: ["Max steps", "A cost budget", "Repetition detection", "Never stop until the model is fully confident"], answer: 3, explanation: "Agents need hard limits; confidence alone isn't a stopping rule." },
+  { q: "What should happen when an agent hits its step limit?", options: ["Return nothing", "Ask for a best-effort summary of progress and remaining work", "Delete the history", "Retry from scratch forever"], answer: 1, explanation: "Graceful exits preserve useful progress." }
+]} />
+
+## Related
+
+- [Tool design](/learn/agents/tool-design/) · [Planning & reflection](/learn/agents/planning/) · [Memory & context](/learn/agents/memory/) · [Reliability & guardrails](/learn/agents/agent-reliability/) · [Structured outputs & tool calling](/learn/genai/structured-outputs/)

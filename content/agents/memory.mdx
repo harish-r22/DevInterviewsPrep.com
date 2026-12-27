@@ -1,0 +1,126 @@
+---
+title: Memory & Context Engineering
+description: How agents remember and what they see at each step, covering the context window as working memory, why context degrades in long tasks, short-term memory strategies (trimming, summarisation, compaction, tool-result clearing), external scratchpads and notes, long-term memory types (semantic, episodic, procedural), writing and retrieving memories, memory hygiene and privacy, and context isolation with sub-agents.
+track: agents
+type: concept
+difficulty: medium
+tags: [memory, context-engineering, summarisation, long-term-memory, rag]
+order: 40
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The **context window is the agent's working memory**: everything it "knows" at a step is what's in the prompt. **Context engineering** decides what goes in, in what form, and what gets dropped.
+- Long tasks fill the context with tool output. Quality, cost and latency all suffer **before** the hard limit, because relevant details get buried. Treat context as a **scarce budget**.
+- **Short-term strategies:** trim old turns, **summarise or compact** history, **clear stale tool results**, return lean tool outputs, and keep goals and plans pinned.
+- **External memory:** let the agent write **notes or files** (a scratchpad, a to-do list, a progress file) that survive compaction and can be re-read later.
+- **Long-term memory** across sessions stores **facts and preferences** (semantic), **past experiences** (episodic) and **learned procedures** (procedural), retrieved when relevant, like RAG over the agent's own history. It needs curation, user control and privacy safeguards.
+</TLDR>
+
+## 1. Context is working memory
+
+An LLM has no memory between calls. Each step of an agent, it sees only:
+
+```text
+[system prompt + policies] [tool definitions] [task] [history: thoughts, tool calls, results ...]
+[pinned state: plan, notes] [retrieved memories]
+```
+
+Anything not in that window doesn't exist for the model at that step. So "memory" in agents is really **context management**: getting the **right information** into the window at the **right time**, in a **compact form**.
+
+## 2. Why context degrades
+
+- **Size limits:** a long task with large tool outputs (file contents, search results, logs) can exceed even a large window.
+- **Quality degrades before the limit:** with long, cluttered contexts, models attend less reliably to earlier instructions and buried facts (see [long context](/learn/genai/long-context/)). Critical constraints from step 1 get forgotten by step 40.
+- **Cost and latency:** every step re-processes the growing context. Prefix caching helps for the stable prefix, but new content still accumulates.
+- **Distraction and confusion:** irrelevant or outdated tool results mislead later steps ("the test failed", from before the fix).
+
+## 3. Short-term memory strategies
+
+| Strategy | How | Trade-off |
+|---|---|---|
+| **Lean tool outputs** | Tools return only relevant fields, paginated and truncated | Requires good [tool design](/learn/agents/tool-design/); the best first line of defence |
+| **Sliding window** | Keep the last N turns verbatim | Simple; loses early context (often the goal) |
+| **Pinning** | Always keep the system prompt, task, constraints and current plan | Small fixed cost; prevents goal loss |
+| **Tool-result clearing** | Replace old, already-used tool results with a short stub ("[file contents read at step 4, see notes]") | Big savings; the agent can re-run the tool if needed |
+| **Summarisation / compaction** | When context passes a threshold, summarise older history into a compact state (decisions, findings, open questions) and continue | Keeps long tasks going; summaries can drop details, so preserve key facts explicitly |
+| **Structured state** | Keep a structured "state" object (found facts, completed steps, open items) updated each step | Precise and compact; more engineering |
+
+**Compaction done well** keeps: the original goal and constraints, decisions and why, key facts discovered (with identifiers like file paths and IDs), what's done, and what's next. It drops: raw outputs that have been processed, failed attempts' details (keeping the lesson), and chit-chat.
+
+## 4. External scratchpads and notes
+
+Give the agent a place to **write things down** outside the context:
+- A **notes file** or memory tool: "Found that the config loader ignores env vars; root cause in loader.py:88."
+- A **progress file** and **to-do list** for long tasks (see [planning](/learn/agents/planning/)). After a context reset or a new session, the agent reads them and continues.
+- **Artifacts:** large intermediate results (a dataset, a draft report) stored as files and referenced by path, not pasted into context.
+
+This is how agents handle tasks longer than any context window: **working memory in the window, durable memory in files or stores**, with the agent deciding what to save and what to load.
+
+## 5. Long-term memory across sessions
+
+For assistants that work with the same user or organisation over time:
+
+| Type | What it stores | Example | Retrieval |
+|---|---|---|---|
+| **Semantic** | Facts and preferences | "User prefers metric units"; "The team uses PostgreSQL 16" | By relevance to the current task |
+| **Episodic** | Past interactions and their outcomes | "On Nov 3 we migrated the billing DB; rollback needed due to a lock issue" | By similarity or time |
+| **Procedural** | How to do things; learned rules | "Always run lint before committing in this repo" | Loaded as instructions for matching tasks |
+
+**Writing memories:**
+- **Explicit:** the agent calls a `save_memory` tool when it learns something worth keeping (or the user says "remember that…").
+- **Background extraction:** after a session, a process extracts durable facts and preferences from the transcript.
+- Decide **what's worth remembering**: stable preferences and facts, yes; transient details, no.
+
+**Retrieving memories:** embed and index memories, and retrieve the relevant ones for each task (RAG over memory; see the [RAG track](/learn/rag/)). Or load a small, curated "profile" every time. Keep retrieved memories **short and clearly labelled** in the context.
+
+## 6. Memory hygiene
+
+Memory makes agents better, and also creates new problems:
+- **Staleness and contradictions:** "uses PostgreSQL 14" from last year contradicts today's "16". Store timestamps, prefer recent facts, and update or delete rather than append forever.
+- **Wrong memories:** a mistaken inference saved as fact keeps misleading the agent. Allow correction, and keep provenance (where and when it was learned).
+- **Memory poisoning:** malicious content (a web page, an email) tricks the agent into saving false or harmful "memories" that affect future sessions. Restrict what untrusted content can write to memory. See [agent security](/learn/agents/agent-security/).
+- **Privacy and control:** users should be able to **see, edit and delete** what's remembered. Respect data retention rules, and never share memories across users or tenants.
+- **Scope:** per user, per project, per organisation. Make scopes explicit.
+
+## 7. Context isolation with sub-agents
+
+Another powerful context strategy: **don't put everything in one context**.
+- A main agent delegates a sub-task ("search the codebase for all uses of the old API") to a **sub-agent** with its own fresh context and focused tools.
+- The sub-agent does the messy work (reading many files, running many searches) and returns a **concise summary**.
+- The main agent's context stays clean, holding conclusions, not raw exploration.
+
+That's one of the strongest practical reasons for [multi-agent](/learn/agents/multi-agent/) designs: **context management**, not role-play.
+
+## 8. Putting it together
+
+A practical memory design for a long-running agent:
+1. **Pinned:** system prompt, task, constraints, current to-do list.
+2. **Recent:** the last several turns verbatim.
+3. **Compacted:** a summary of older history, regenerated when context passes ~70–80% of the budget.
+4. **Cleared:** old tool results replaced with stubs once processed.
+5. **External:** notes and artifacts in files, read on demand.
+6. **Long-term:** relevant memories retrieved at task start, with save and update tools governed by policy.
+
+<Callout type="interview">
+Frame memory as **context engineering**: "The window is working memory, so I keep tool outputs lean, pin the goal and plan, clear or compact old results, let the agent keep notes outside the context, isolate messy sub-tasks in sub-agents, and use long-term memory with retrieval, provenance and user control."
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Letting raw tool outputs accumulate until the context overflows.
+- Summaries that drop the original goal, constraints or key identifiers.
+- Long-term memory that only grows, never updates or forgets.
+- Letting untrusted content write to memory.
+- No way for users to view or delete what the agent remembers.
+</Callout>
+
+<Quiz questions={[
+  { q: "Why does agent quality often drop before the context limit is reached?", options: ["Tokens get corrupted", "Long, cluttered contexts bury instructions and facts, so the model attends to them less reliably", "The model gets tired", "Tools stop working"], answer: 1, explanation: "Relevance, not just size, matters." },
+  { q: "What should a good compaction summary preserve?", options: ["Every raw tool output", "The goal and constraints, decisions, key facts with identifiers, completed and remaining work", "Only the last message", "Nothing"], answer: 1, explanation: "Keep what future steps need; drop processed raw data." },
+  { q: "What's a key benefit of delegating exploration to a sub-agent?", options: ["It's always cheaper", "The main agent's context stays clean, receiving a concise summary instead of raw exploration", "It removes the need for tools", "Sub-agents never fail"], answer: 1, explanation: "Context isolation is a major practical reason for multi-agent designs." },
+  { q: "What's memory poisoning?", options: ["Deleting memories", "Untrusted content tricking an agent into storing false or harmful memories that affect future sessions", "Compressing memory", "A tokenization bug"], answer: 1, explanation: "Restrict what untrusted inputs can write to long-term memory." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Planning & reflection](/learn/agents/planning/) · [Multi-agent systems](/learn/agents/multi-agent/) · [Long context](/learn/genai/long-context/) · [RAG track](/learn/rag/) · [Agent security](/learn/agents/agent-security/)

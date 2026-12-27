@@ -1,0 +1,123 @@
+---
+title: "Introduction: Workflows vs. Agents"
+description: What an AI agent is, the spectrum from single LLM calls to workflows to autonomous agents, when an agent is (and isn't) the right choice, the components of every agent, why agents fail, what interviewers expect, and how this track is organised.
+track: agents
+type: concept
+difficulty: easy
+tags: [agents, workflows, fundamentals, interviews]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- An **agent** is an LLM that **decides its own next step** in a loop: it chooses tools, reads the results, and keeps going until the goal is met. A **workflow** runs LLM calls along **paths you define in code**.
+- Think of a spectrum: **single call → workflow (chains, routing, parallel steps) → agent**. Each step right buys flexibility and costs **predictability, latency and money**.
+- Use an agent when the steps **can't be known in advance** (open-ended research, debugging, multi-step tasks in changing environments) and the value justifies the cost. Use a workflow when the steps are known.
+- Every agent has the same parts: a **model**, **instructions**, **tools**, **memory/context**, a **loop with stopping rules**, and **guardrails**.
+- Agents fail through **compounding errors**: a 95%-reliable step repeated 20 times succeeds only ~36% of the time end to end. Most of agent engineering is managing that: better tools, verification, recovery, evaluation and human checkpoints.
+</TLDR>
+
+## 1. What is an agent?
+
+Definitions vary, but a practical one:
+
+> An **agent** is a system where an LLM **dynamically directs its own process and tool use**, observing the results of its actions and deciding what to do next, until it completes a task or decides to stop.
+
+The key word is **dynamically**. If your code says "classify the email, then extract fields, then draft a reply", that's a **workflow**, even if every step uses an LLM. If the model decides "I should search the knowledge base… that didn't help, let me check the order system… now I'll draft a reply", that's an **agent**.
+
+## 2. The spectrum
+
+| Level | Who decides the steps? | Example | Predictability | Cost and latency |
+|---|---|---|---|---|
+| **Single LLM call** | Nobody, there's one step | Summarise this document | Highest | Lowest |
+| **Augmented LLM** | The model may call a tool or retrieve once | RAG answer; one tool call | High | Low |
+| **Workflow** | **Your code** defines the path; LLMs fill in steps | Classify → route → specialised prompt → check | High | Moderate |
+| **Agent** | **The model** decides steps in a loop | "Fix this failing test", "research this market" | Lower | Higher, and variable |
+| **Multi-agent system** | Several models coordinate | A planner agent delegating to researcher and coder agents | Lowest | Highest |
+
+**Start as far left as possible.** Many "agent" projects work better as well-designed workflows. Move right only when evaluation shows the simpler approach can't handle the task. See [workflow patterns](/learn/agents/workflow-patterns/).
+
+## 3. When an agent is the right choice
+
+Good fit:
+- **Open-ended tasks** where the number and order of steps depend on what's discovered: debugging, research, data investigation, complex customer issues.
+- **Environments with feedback** the agent can use: tests that pass or fail, search results, error messages, a web page's state.
+- **High value per task**, so seconds-to-minutes of latency and dollars of compute are acceptable.
+- Tasks where **mistakes are recoverable or reviewable** before they cause harm.
+
+Poor fit:
+- **Known, fixed procedures**: a workflow is cheaper, faster and easier to test.
+- **High-volume, low-value tasks** (classifying millions of tickets).
+- **Strict latency** requirements (autocomplete, voice turn-taking).
+- **Irreversible, high-stakes actions** without human review.
+
+## 4. Anatomy of an agent
+
+```mermaid
+flowchart LR
+  G[Goal from user] --> M[Model<br/>reasoning + decisions]
+  I[Instructions<br/>system prompt, policies] --> M
+  MEM[Memory / context<br/>history, notes, retrieved facts] --> M
+  M -->|tool call| T[Tools<br/>search, code, APIs, browser]
+  T -->|observation| M
+  M -->|done| OUT[Result]
+  GR[Guardrails<br/>permissions, budgets, checks] -.- M
+  GR -.-> T
+```
+
+| Component | Role | Deep dive |
+|---|---|---|
+| **Model** | Reasons, plans and chooses actions | [Reasoning models](/learn/genai/reasoning-models/) |
+| **Instructions** | Goal, constraints, policies, style | [Prompt engineering](/learn/genai/prompt-engineering/) |
+| **Tools** | How the agent acts and observes | [Tool design](/learn/agents/tool-design/) |
+| **Memory and context** | What the agent knows at each step | [Memory](/learn/agents/memory/) |
+| **Loop and stopping rules** | When to continue, when to stop | [Agent loop](/learn/agents/agent-loop/) |
+| **Guardrails** | Permissions, budgets, validation, human approval | [Reliability](/learn/agents/agent-reliability/), [Security](/learn/agents/agent-security/) |
+
+## 5. Why agents fail
+
+**Compounding errors.** If each step succeeds 95% of the time and a task takes 20 steps, end-to-end success is 0.95²⁰ ≈ **36%**. At 99% per step it's ~82%. Long-horizon reliability is the central challenge.
+
+Common failure modes:
+- **Wrong tool or bad arguments:** usually caused by unclear tool descriptions.
+- **Loops:** repeating the same failing action.
+- **Premature stopping:** declaring success without verifying it.
+- **Losing the plot:** the context fills with tool output, and the original goal or constraints get lost.
+- **Hallucinated observations:** claiming a tool returned something it didn't, or that an action happened when it didn't.
+- **Prompt injection:** content the agent reads (web pages, emails, files) hijacks it. See [agent security](/learn/agents/agent-security/).
+- **Runaway cost:** unbounded loops and huge contexts.
+
+Each failure has engineering responses: verification steps, step and cost budgets, better tool feedback, context management, human checkpoints and evaluation. Those are the subject of this track.
+
+## 6. What interviewers expect
+
+| Level | Expectations |
+|---|---|
+| Mid-level | Explains the agent loop and tool calling; knows when a workflow is better; mentions iteration limits |
+| Senior | Designs tools and instructions well; plans memory and context; adds guardrails, human approval and evaluation; handles errors and retries |
+| Staff | Chooses the simplest architecture that works; reasons about reliability maths, cost and latency; designs evaluation of trajectories; durable execution; security model for tools and untrusted content; multi-agent trade-offs |
+
+Typical prompts: "Design a customer-support agent", "Design a coding agent", "How would you make this agent reliable?", "When would you use multiple agents?", "How do you evaluate an agent?"
+
+## 7. How this track is organised
+
+1. **Foundations:** [the agent loop](/learn/agents/agent-loop/), [tool design](/learn/agents/tool-design/), [planning](/learn/agents/planning/), [memory](/learn/agents/memory/).
+2. **Patterns:** [workflow patterns](/learn/agents/workflow-patterns/), [multi-agent systems](/learn/agents/multi-agent/), [human in the loop](/learn/agents/human-in-the-loop/), [coding and computer-use agents](/learn/agents/computer-use/).
+3. **Reliability and safety:** [evaluation](/learn/agents/agent-evaluation/), [reliability and guardrails](/learn/agents/agent-reliability/), [security](/learn/agents/agent-security/).
+4. **Production:** [frameworks and durable execution](/learn/agents/agent-frameworks/), [agents in production](/learn/agents/agents-in-production/).
+
+Related tracks: [MCP](/learn/mcp/) for connecting agents to tools, [RAG](/learn/rag/) for knowledge retrieval, and [structured outputs & tool calling](/learn/genai/structured-outputs/) for the mechanics.
+
+<Callout type="interview">
+Open strong: **"I'd first ask whether this needs an agent at all. If the steps are known, a workflow is cheaper and more reliable. If the path depends on what's discovered, I'd build an agent with well-designed tools, clear stopping rules, budgets, verification and human approval for risky actions, and I'd evaluate whole trajectories."**
+</Callout>
+
+<Quiz questions={[
+  { q: "What distinguishes an agent from a workflow?", options: ["Agents use bigger models", "In an agent, the model decides its next steps dynamically; in a workflow, code defines the path", "Workflows can't use tools", "Agents never use code"], answer: 1, explanation: "Who controls the control flow is the defining difference." },
+  { q: "A task needs 20 steps, each 95% reliable. Roughly what's the end-to-end success rate?", options: ["95%", "~36%", "~80%", "~5%"], answer: 1, explanation: "0.95^20 ≈ 0.36: errors compound over long horizons." },
+  { q: "Which task is the best fit for an agent?", options: ["Classifying 5 million tickets into 4 labels", "Debugging a failing test suite where the cause is unknown", "Translating a fixed paragraph", "Autocomplete in a text editor"], answer: 1, explanation: "The steps depend on what's discovered, and tests give feedback." }
+]} />
+
+## Related
+
+- [The agent loop](/learn/agents/agent-loop/) · [Workflow patterns](/learn/agents/workflow-patterns/) · [Structured outputs & tool calling](/learn/genai/structured-outputs/) · [MCP track](/learn/mcp/) · [Reasoning models](/learn/genai/reasoning-models/)

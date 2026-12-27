@@ -235,6 +235,94 @@ export const curriculum: Partial<Record<TrackSlug, CurriculumSection[]>> = {
       ],
     },
   ],
+  agents: [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "What agents are, and when you actually need one.",
+      items: [{ slug: "introduction", title: "Introduction: workflows vs. agents" }],
+    },
+    {
+      id: "foundations",
+      title: "Foundations",
+      description: "The building blocks every agent is made of.",
+      items: [
+        { slug: "agent-loop", title: "The agent loop (ReAct)" },
+        { slug: "tool-design", title: "Tool design for agents" },
+        { slug: "planning", title: "Planning & reflection" },
+        { slug: "memory", title: "Memory & context engineering" },
+      ],
+    },
+    {
+      id: "patterns",
+      title: "Patterns",
+      description: "Proven architectures, from simple workflows to multi-agent systems.",
+      items: [
+        { slug: "workflow-patterns", title: "Workflow patterns" },
+        { slug: "multi-agent", title: "Multi-agent systems" },
+        { slug: "human-in-the-loop", title: "Human in the loop" },
+        { slug: "computer-use", title: "Coding & computer-use agents" },
+      ],
+    },
+    {
+      id: "reliability",
+      title: "Reliability & safety",
+      description: "Making agents dependable, measurable and safe.",
+      items: [
+        { slug: "agent-evaluation", title: "Evaluating agents" },
+        { slug: "agent-reliability", title: "Reliability & guardrails" },
+        { slug: "agent-security", title: "Agent security" },
+      ],
+    },
+    {
+      id: "production",
+      title: "Production",
+      description: "Frameworks, durable execution and operations.",
+      items: [
+        { slug: "agent-frameworks", title: "Frameworks & durable execution" },
+        { slug: "agents-in-production", title: "Agents in production" },
+      ],
+    },
+  ],
+  mcp: [
+    {
+      id: "getting-started",
+      title: "Getting started",
+      description: "What MCP is, and the problem it solves.",
+      items: [
+        { slug: "introduction", title: "Introduction: why MCP" },
+        { slug: "architecture", title: "Architecture: hosts, clients & servers" },
+      ],
+    },
+    {
+      id: "protocol",
+      title: "The protocol",
+      description: "Messages, transports and the primitives servers and clients expose.",
+      items: [
+        { slug: "protocol-basics", title: "Protocol basics: messages, versions & discovery" },
+        { slug: "transports", title: "Transports: stdio & Streamable HTTP" },
+        { slug: "tools", title: "Tools" },
+        { slug: "resources-and-prompts", title: "Resources & prompts" },
+        { slug: "client-features", title: "Client features & multi round-trip requests" },
+      ],
+    },
+    {
+      id: "build-and-secure",
+      title: "Build & secure",
+      description: "Writing servers, authorizing access and defending against attacks.",
+      items: [
+        { slug: "building-servers", title: "Building MCP servers" },
+        { slug: "authorization", title: "Authorization (OAuth 2.1)" },
+        { slug: "mcp-security", title: "MCP security" },
+      ],
+    },
+    {
+      id: "production",
+      title: "Production & ecosystem",
+      description: "Running MCP at scale and how it compares with alternatives.",
+      items: [{ slug: "mcp-in-production", title: "MCP in production & the ecosystem" }],
+    },
+  ],
 };
 
 export const getCurriculum = (track: string) => curriculum[track as TrackSlug];
