@@ -1,0 +1,170 @@
+---
+title: Design an AI Coding Assistant
+description: A GenAI system design for an IDE coding assistant with inline completions, chat and agentic multi-file edits, covering the very different latency and cost profiles of each mode, completion triggering, debouncing, cancellation and fill-in-the-middle prompts, context retrieval from the open files and repository index, small fast completion models, speculative decoding and caching, the agent loop with tools and sandboxes, privacy and enterprise controls, evaluation with acceptance rates and test-based benchmarks, and scaling.
+track: genai-design
+type: problem
+difficulty: hard
+tags: [coding-assistant, code-completion, fim, latency, agents, repository-context]
+order: 102
+prompt: |
+  Design an AI coding assistant like GitHub Copilot for 5 million developers. It provides inline code completions as developers type, a chat panel for questions about the codebase, and an agent mode that can make multi-file changes and run tests. Completions must feel instant, and enterprise customers require that their code is not retained or used for training.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- Three products with very different profiles: **inline completion** (very high volume, **~100–300 ms** budget, short outputs, small fast models), **chat** (moderate volume, streaming, larger models, repository context), and **agent mode** (low volume, minutes per task, tools and sandboxes, the most expensive per task).
+- **Completions:** trigger on typing pauses with **debouncing**, **cancel** stale requests, build a **fill-in-the-middle** (FIM) prompt from code before and after the cursor plus snippets from related files, serve a **small, code-specialised model** close to users, and cache aggressively. Measure **acceptance rate** and retained code.
+- **Context is everything:** the open file, neighbouring tabs, imports, symbol definitions and a **repository index** (embeddings plus symbol and lexical search) supply relevant code within tight token budgets.
+- **Agent mode:** a tool-using loop (search, read, edit, run tests) in a **sandbox**, producing diffs or PRs for review. See [coding & computer-use agents](/learn/agents/computer-use/).
+- **Enterprise:** zero retention, no training on customer code, regional processing, policy controls, filtering of suggestions matching public code, and secret detection.
+</TLDR>
+
+## 1. Functional requirements
+
+- **Inline completions:** single-line and multi-line suggestions as the developer types; accept, reject or partially accept.
+- **Chat:** explain code, answer questions about the repository, generate tests, with references to files.
+- **Agent mode:** implement a change across files, run tests and linters, iterate, and present a diff or PR.
+- Multiple IDEs and languages; enterprise admin controls.
+
+## 2. Non-functional requirements
+
+- **Completion latency:** p50 ~150 ms, p95 under ~400 ms from trigger to rendered suggestion, or developers stop waiting for it.
+- **Scale:** 5M developers. Peak completion requests are very high (section 3).
+- **Privacy:** no retention or training on enterprise code; encryption; regional data handling.
+- **Quality:** suggestions that compile and match the codebase's style and APIs; avoid insecure patterns and leaked secrets.
+- **Cost:** completions are the bulk of requests, so per-request cost must be tiny.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Active developers at peak | ~30% of 5M | ~1.5M |
+| Completion requests | ~1 request every 5–10 s of active typing (after debouncing) | **~150k–300k requests/s at peak** |
+| Tokens per completion | ~1,500–2,000 prompt tokens, ~20–60 output tokens | Prefill-heavy, short decode |
+| Chat requests | ~20 per developer per day | ~100M/day, ~1–2k/s average |
+| Agent tasks | A few per developer per day, many steps each | Fewer requests, far more tokens per task |
+
+**Takeaways:** completions demand a **small, fast model**, heavy **batching** and **prefix caching**, and serving in many regions. Chat and agents use larger models with streaming.
+
+## 4. Approach by mode
+
+| Mode | Model | Context | Latency |
+|---|---|---|---|
+| Completion | Small code model (a few billion parameters), FIM-trained, possibly distilled | ~2k tokens: prefix, suffix, related snippets | ~150 ms |
+| Chat | Large general or code model | Repo retrieval, open files, conversation | First token ~1 s, streamed |
+| Agent | Strong reasoning model with tools | Tools fetch context on demand | Minutes per task |
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  IDE[IDE extension<br/>debounce, cancel, local context,<br/>client cache] --> EDGE[Regional edge API<br/>auth, policy]
+  EDGE --> CMP[Completion service<br/>prompt builder, FIM]
+  CMP --> CM[Small code model fleet<br/>batched GPUs, prefix cache]
+  CMP --> POST[Post-filters<br/>syntax, secrets,<br/>public-code match]
+  POST --> IDE
+  EDGE --> CHAT[Chat service]
+  CHAT --> RIDX[(Repository index<br/>embeddings + symbols + lexical)]
+  CHAT --> GW[LLM gateway<br/>large models]
+  EDGE --> AGT[Agent service<br/>durable tasks]
+  AGT --> SBX[Sandbox<br/>clone repo, run tests]
+  AGT --> GW
+  AGT --> RIDX
+  AGT --> PR[Diff / pull request]
+```
+
+## 6. Deep dives
+
+### Deep dive 1: The completion request path
+
+1. **Trigger:** the IDE extension detects a typing pause (~50–100 ms of debounce) or specific triggers (newline, open bracket).
+2. **Cancel stale requests:** if the developer keeps typing, cancel in-flight requests immediately. Most requests are cancelled, and that's expected.
+3. **Client-side reuse:** if the user types characters that match the current suggestion's next characters, keep showing it without a new request.
+4. **Prompt construction** (fill-in-the-middle):
+
+```text
+<file path="src/billing/invoice.py">
+<prefix> … code before the cursor … </prefix>
+<suffix> … code after the cursor … </suffix>
+<related> snippets from imported modules, similar code in open tabs </related>
+→ model generates the missing middle
+```
+
+5. **Inference** on a small code model: short outputs with **stop conditions** (end of line or block, indentation changes), and a max-token cap.
+6. **Post-filtering:** syntax sanity checks, removing suggestions that duplicate the suffix, **secret detection**, and optional filtering of long verbatim matches to public code (a policy setting).
+7. **Telemetry:** shown, accepted, partially accepted, dismissed, and code retained after N minutes (where allowed).
+
+### Deep dive 2: Context selection under tight budgets
+
+With ~2k tokens and ~150 ms, context must be chosen **fast** and **locally** where possible:
+- **The prefix and suffix** around the cursor (the most important).
+- **Open tabs and recently edited files:** snippets most similar to the current code (cheap similarity computed in the client, like token-overlap windows).
+- **Imports and symbol definitions:** signatures of functions and classes referenced near the cursor, from a language server or a local symbol index.
+- **Repository-level retrieval** (embeddings or symbol search over the whole repository) is more valuable for chat and agents, where latency allows a server round trip.
+- **Ordering and truncation:** most relevant snippets closest to the cursor, within the budget.
+
+### Deep dive 3: Serving completions fast and cheaply
+
+- **Small specialised model** trained (or distilled) for FIM code completion. A larger model would be more accurate but miss the latency budget and cost far more.
+- **Regional serving** close to developers to cut network latency.
+- **Batching and prefix caching:** many requests share prefixes (the same file, repeated as the developer types), so cached KV for the earlier prompt dramatically cuts prefill. Route a developer's consecutive requests to the same server where possible. See [inference optimization](/learn/genai/inference-optimization/).
+- **Speculative decoding** (draft model or n-gram lookup from the file) speeds up the short decode.
+- **Quantization** to reduce memory and increase throughput. See [quantization](/learn/genai/quantization/).
+- **Load shedding:** under overload, drop completion requests (just show no suggestion) rather than queuing them, since a late suggestion is worthless.
+
+### Deep dive 4: Chat with repository context
+
+- **Repository index:** code chunked by **symbol** (functions, classes), embedded, plus a **symbol graph** (definitions and references) and **lexical search** for identifiers. Updated incrementally on commits or file saves.
+- **Query handling:** "Where do we validate invoices?" → hybrid search over code chunks and symbol names, then rerank, then answer with **file and line references**. See the [RAG track](/learn/rag/).
+- **Context from the IDE:** current selection, open file, diagnostics (compiler errors).
+- **Streaming** answers; code blocks with apply-to-file actions.
+
+### Deep dive 5: Agent mode
+
+- **Tools:** search code, read files, edit with targeted replacements, run tests, linters and builds, run shell commands (restricted), create a branch and PR.
+- **Execution environment:** a **sandboxed** container with the repository cloned, dependencies installed, no production credentials, and network limited to package registries.
+- **Loop:** explore → plan (with a to-do list) → edit → run tests → fix → verify → summarise. Step and cost budgets, with progress streamed to the IDE.
+- **Output:** a **diff or PR** for human review, never direct pushes to protected branches.
+- **Durable tasks**, so long runs survive disconnects. See [coding & computer-use agents](/learn/agents/computer-use/) and [frameworks & durable execution](/learn/agents/agent-frameworks/).
+- **Security:** repository content (READMEs, comments, issues) can contain prompt injection. Sandboxing, network allowlists and review gates limit damage. See [agent security](/learn/agents/agent-security/).
+
+### Deep dive 6: Privacy, enterprise controls and evaluation
+
+**Privacy and controls:**
+- **Zero retention** of prompts and suggestions for enterprise tenants; no training on customer code; contractual guarantees with model providers, or self-hosted models.
+- **Content exclusion:** admins exclude repositories or paths (secrets, licensed code) from context.
+- **Policy settings:** block suggestions matching public code, allowed models, data residency.
+- **Audit logs** of usage (metadata only, where content isn't retained).
+
+**Evaluation:**
+- **Completion:** offline, exact-match and **functional correctness** on held-out code (hide a function body, generate it, run the unit tests), by language. Online, **acceptance rate**, characters accepted, **retention** of accepted code, latency, and the share of requests cancelled.
+- **Chat:** answer correctness on a repository Q&A set, citation correctness (the referenced files and lines exist and are relevant), user ratings.
+- **Agent:** task success on realistic issues with hidden tests, cost and time per task, how much humans changed in review, and safety violations. See [evaluating agents](/learn/agents/agent-evaluation/).
+- **Security:** rate of suggestions containing known vulnerable patterns or secrets.
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | IDE sends context to an LLM and returns completions; chat with file context |
+| Senior | Distinct latency and cost profiles per mode, debouncing and cancellation, FIM prompts with related-file context, small fast models with caching, a repository index for chat, acceptance-rate metrics |
+| Staff | Prefix caching and request affinity, load shedding for completions, sandboxed agent mode with PR review, enterprise privacy and content exclusion, functional-correctness evaluation, prompt injection via repository content |
+
+## Common mistakes
+
+- Using one large model for everything, missing the completion latency budget and exploding cost.
+- No cancellation of stale completion requests.
+- Sending entire files or repositories as context.
+- Agents that push directly to main, or run with developer credentials and open network.
+- Ignoring privacy requirements for enterprise code.
+
+<Quiz questions={[
+  { q: "Why use a small, specialised model for inline completions?", options: ["Small models are always more accurate", "Completions need ~150 ms latency at very high volume; a small FIM model meets the budget at a fraction of the cost", "Large models can't write code", "To avoid caching"], answer: 1, explanation: "Latency and cost dominate for completions." },
+  { q: "What is fill-in-the-middle prompting?", options: ["Filling forms", "Giving the model the code before and after the cursor so it generates the missing middle", "Truncating prompts", "A sampling method"], answer: 1, explanation: "Code after the cursor is valuable context." },
+  { q: "Under heavy overload, what should the completion service do?", options: ["Queue requests for minutes", "Shed load by dropping requests (showing no suggestion), since late suggestions are useless", "Switch to the largest model", "Crash"], answer: 1, explanation: "Stale completions have no value." },
+  { q: "What's a strong offline metric for completion quality?", options: ["Response length", "Functional correctness: generated code passes the unit tests of held-out functions", "Token count", "Number of languages"], answer: 1, explanation: "Execution-based checks reflect real usefulness." }
+]} />
+
+## Related
+
+- [Coding & computer-use agents](/learn/agents/computer-use/) · [Inference optimization](/learn/genai/inference-optimization/) · [LLM inference platform](/learn/genai-design/llm-inference-platform/) · [RAG track](/learn/rag/) · [Agent security](/learn/agents/agent-security/)

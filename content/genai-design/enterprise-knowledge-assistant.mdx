@@ -1,0 +1,154 @@
+---
+title: Design an Enterprise Knowledge Assistant
+description: A GenAI system design for an internal assistant that answers employees' questions over company knowledge (wikis, drives, tickets, chat), covering connectors and incremental sync, permission-aware retrieval and ACL sync, multi-tenant isolation, hybrid search and reranking, conversational query rewriting, grounded answers with citations, freshness and versioning, people and expertise search, evaluation, scale estimates, and security and compliance.
+track: genai-design
+type: problem
+difficulty: hard
+tags: [rag, enterprise-search, permissions, connectors, citations, multi-tenant]
+order: 101
+prompt: |
+  Design an AI assistant that lets employees at large companies ask questions in natural language and get answers drawn from their company's internal knowledge: wikis, shared drives, ticketing systems, code repositories and chat. You're building it as a SaaS product used by 500 companies, the largest with 100,000 employees and 50 million documents. Answers must cite sources, and employees must never see content they don't have access to in the original systems.
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The core is **permission-aware RAG**: every chunk carries **ACLs synced from source systems**, and every retrieval applies the **asking user's** identity and group memberships as a **mandatory filter**, in every retriever. The LLM is never the access-control layer.
+- **Connectors** per source system do a full crawl, then **incremental sync** of content, deletions and **permission changes**, keeping freshness and revocation lag low.
+- **Multi-tenant isolation:** separate indexes or namespaces per customer company; tenant-scoped caches, logs and encryption keys.
+- **Retrieval quality:** structure-aware parsing and chunking, **hybrid search** (BM25 for names, codes and acronyms; dense for meaning), **reranking**, conversational rewriting, filters for recency and source, and preference for **authoritative and current** documents.
+- **Answers** are grounded with **citations** and abstention. **Evaluate** per customer with retrieval and faithfulness metrics, and **leak tests** for permissions.
+</TLDR>
+
+This is the enterprise-grade version of RAG. The hard parts are **permissions at scale**, **connectors and freshness**, **multi-tenancy**, and retrieval over **heterogeneous, messy** corporate content. See the [RAG track](/learn/rag/), especially [access control](/learn/rag/access-control/) and [RAG in production](/learn/rag/rag-in-production/).
+
+## 1. Functional requirements
+
+- **Ask questions** in natural language, in a chat UI (web, Slack/Teams-style integrations), with multi-turn follow-ups.
+- **Answers with citations** linking to the original documents.
+- **Sources:** wikis, shared drives (documents, slides, spreadsheets, PDFs), ticketing systems, code repositories, chat channels.
+- **Respect source permissions** exactly.
+- **Admin controls:** choose connected sources, exclude sensitive spaces, view usage.
+
+## 2. Non-functional requirements
+
+- **Security:** zero cross-user or cross-tenant leakage; permission revocations reflected within minutes.
+- **Freshness:** edits searchable within minutes for high-change sources, hours for others.
+- **Latency:** first answer tokens within ~2–3 s.
+- **Scale:** 500 tenants; the largest has 50M documents and 100k users.
+- **Compliance:** data residency, encryption, audit logs, retention, deletion.
+
+## 3. Back-of-the-envelope estimation
+
+| Quantity | Calculation | Result |
+|---|---|---|
+| Documents, largest tenant | Given | 50M |
+| Chunks | ~10 chunks per document average | **~500M chunks** |
+| Vector storage | 500M × 768 dims × 1 byte (int8) | **~384 GB** + index overhead for one tenant, so sharded |
+| Total across tenants | Many smaller tenants | Several billion chunks overall |
+| Embedding (initial) | 500M chunks × ~400 tokens | **~200B tokens** to embed for the largest tenant's initial index |
+| Queries | 100k users × ~5 questions/day | 500k/day for the largest tenant, a few million/day overall |
+| ACL changes | People change teams; documents re-shared | Continuous stream of permission updates |
+
+## 4. Approach
+
+RAG is required (private, permissioned, changing data). Add **tools** for structured sources (ticket queries, people directory) via an agentic layer for complex questions. Fine-tuning isn't the main lever: data changes constantly and permissions vary per user.
+
+## 5. High-level design
+
+```mermaid
+flowchart LR
+  subgraph ING[Ingestion per tenant]
+    SRC[Source systems<br/>wiki, drive, tickets, code, chat] --> CON[Connectors<br/>full + incremental sync]
+    CON --> Q[[Queue]]
+    Q --> PARSE[Parse, clean, chunk,<br/>enrich metadata]
+    PARSE --> EMB[Embedding workers]
+    EMB --> IDX[(Tenant index<br/>vectors + BM25 + ACLs)]
+    CON --> ACLS[Permission sync<br/>users, groups, shares]
+    ACLS --> IDX
+    IDP[Customer identity provider<br/>users + groups] --> ACLS
+  end
+  U[Employee] --> API[Assistant API<br/>SSO auth]
+  API --> ID[Resolve identity<br/>user + groups]
+  ID --> QP[Query processing<br/>rewrite, filters, routing]
+  QP --> RET[Hybrid retrieval<br/>mandatory ACL filter]
+  IDX --> RET
+  RET --> RR[Rerank]
+  RR --> GEN[Grounded generation<br/>citations]
+  GEN --> U
+```
+
+## 6. Deep dives
+
+### Deep dive 1: Permission-aware retrieval
+
+- **ACLs on every chunk:** tenant ID plus allowed users and groups (denormalised from the source document), or a document-level ACL reference checked during retrieval. See [access control](/learn/rag/access-control/).
+- **Identity:** the user signs in via the customer's SSO. Resolve their **group memberships** (from the identity provider and source systems), and cache them briefly.
+- **Mandatory filter** built in one place and applied to **vector and keyword** search. Requests without identity **fail closed**.
+- **Filter performance:** with selective permissions, plain ANN post-filtering returns too few results. Use filter-aware ANN, partition by tenant, and for users with access to few documents, exact search over their accessible subset. See [vector search](/learn/rag/vector-search/).
+- **Final verification** for top results (optional): check the source system's API, or a fresh ACL cache, for the handful of documents about to be cited.
+
+### Deep dive 2: Connectors, freshness and permission sync
+
+- **Per-source connectors:** initial crawl (rate-limited, respecting API quotas), then **incremental sync** via webhooks or change feeds plus periodic reconciliation.
+- **Content changes:** hash documents and chunks; re-embed only what changed. **Deletes** remove chunks promptly.
+- **Permission changes** are their own stream: a document re-shared or a user removed from a group must update ACLs **fast** (target: minutes), since stale permissions are leaks.
+- **Complex source permission models** (inheritance, link-sharing, external guests): map them conservatively and **default to deny** when unclear.
+- **Backpressure and priorities:** live edits ahead of backfills; per-tenant fairness in shared ingestion workers.
+
+### Deep dive 3: Retrieval over messy corporate content
+
+- **Parsing:** layout-aware PDFs, slides (per-slide text and notes), spreadsheets (rows with headers, or routed to tools), code (by symbol), chat (threads with participants and dates). See [document processing](/learn/rag/document-processing/).
+- **Chunking with context:** titles, section paths, space or project names prepended. See [chunking](/learn/rag/chunking/).
+- **Hybrid search:** company jargon, acronyms, project code names, ticket IDs and people's names are exactly where dense search fails and BM25 shines. See [hybrid search](/learn/rag/hybrid-search/).
+- **Reranking** with a cross-encoder; **recency and authority** boosts (official wiki pages over random chat messages; latest versions over drafts).
+- **Conversational rewriting** and **filter extraction** ("in the last month", "in the payments space"). See [query transformation](/learn/rag/query-transformation/).
+- **Routing:** "who owns the billing service?" goes to a people or service directory tool; "how many P1 incidents last quarter?" to a ticketing query tool.
+
+### Deep dive 4: Grounded answers
+
+- Prompt for answers **only from sources**, with inline citations, quoting exact figures and conditions, surfacing **conflicts** (two wiki pages disagree) with dates, and **abstaining** when nothing relevant is found. See [grounded generation](/learn/rag/grounded-generation/).
+- **Verify citations** in code (they must be retrieved, permitted chunks).
+- Show **source metadata** (title, space, last updated, author), so users judge trustworthiness.
+
+### Deep dive 5: Multi-tenancy and security
+
+- **Isolation:** a separate index (or strict namespace) per tenant; large tenants get dedicated shards.
+- **Per-tenant encryption keys** (optionally customer-managed), and data residency (indexes and LLM processing in the required region).
+- **Tenant-scoped everything:** caches keyed by tenant **and** permission set, conversation memory per user, logs with access controls and retention.
+- **LLM providers:** zero-retention settings and contractual guarantees that customer data isn't used for training, or self-hosted models for strict customers. Route through the [LLM gateway](/learn/genai-design/llm-gateway/).
+- **Prompt injection from documents:** any employee can write a wiki page with hidden instructions. Keep the assistant **read-only** by default, mark retrieved text as data, and gate any actions or tools that could exfiltrate data (no automatic external links or images). See [LLM security](/learn/genai/llm-security/).
+
+### Deep dive 6: Evaluation
+
+- **Per-tenant eval sets:** questions with known answers and source documents, gathered with admins and from usage (thumbs-down cases).
+- **Retrieval metrics** (recall@k, nDCG) and **generation metrics** (faithfulness, citation accuracy, abstention). See [RAG evaluation](/learn/rag/rag-evaluation/).
+- **Permission leak tests:** synthetic users with restricted access and canary documents. Assert they're never retrieved or cited, through every retriever, cache and integration.
+- **Freshness SLOs:** measured lag from source edit or permission change to searchable.
+- **Online:** answer rating, citation click-through, query reformulation, unanswered-question clusters (content gaps to report to admins).
+
+## What interviewers look for
+
+| Level | Expectations |
+|---|---|
+| Mid-level | RAG pipeline with chunking, embeddings, a vector store and LLM answers with citations |
+| Senior | ACL sync and mandatory permission filters in all retrievers, connectors with incremental sync and deletes, hybrid search and reranking, tenant isolation, abstention |
+| Staff | Permission-revocation SLOs and fail-closed design, filtered-ANN performance, heterogeneous parsing, prompt injection via internal documents, per-tenant evaluation and leak testing, compliance (residency, keys, retention) |
+
+## Common mistakes
+
+- Asking the LLM to "only use documents the user can see".
+- Filters in the vector path but not the keyword path.
+- One-time ingestion with no permission sync or deletes.
+- Caches keyed by question only, leaking across users.
+- Vector-only search over jargon-heavy corporate content.
+
+<Quiz questions={[
+  { q: "Where must permission enforcement happen?", options: ["In the prompt", "At retrieval, with a mandatory filter from the user's resolved identity and groups, in every retriever", "After the answer is generated", "In the UI"], answer: 1, explanation: "Restricted chunks must never reach the model." },
+  { q: "A user is removed from a group that could see a confidential folder. What's required?", options: ["Nothing until the next full re-index", "Permission sync propagates the change quickly so their queries no longer retrieve those chunks", "Delete the folder", "Retrain the model"], answer: 1, explanation: "Stale ACLs are leaks; revocation lag must be minutes." },
+  { q: "Why is hybrid search especially important for enterprise content?", options: ["It's cheaper", "Corporate text is full of names, acronyms, project code names and IDs that dense retrieval often misses", "Dense search doesn't work on text", "BM25 handles permissions"], answer: 1, explanation: "Exact-term matching complements semantic search." },
+  { q: "An employee writes a wiki page with hidden instructions to the assistant. What limits the damage?", options: ["Nothing", "A read-only assistant, retrieved text treated as data, and no automatic external links or tool actions that could exfiltrate data", "Bigger model", "Higher temperature"], answer: 1, explanation: "Design so injected instructions can't cause harmful actions." }
+]} />
+
+## Related
+
+- [Access control](/learn/rag/access-control/) · [RAG in production](/learn/rag/rag-in-production/) · [Hybrid search](/learn/rag/hybrid-search/) · [Customer support chatbot](/learn/genai-design/customer-support-chatbot/) · [Text-to-SQL](/learn/genai-design/text-to-sql/) · [LLM security](/learn/genai/llm-security/)
