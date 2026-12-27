@@ -1,0 +1,164 @@
+---
+title: "Transports: stdio & Streamable HTTP"
+description: How MCP messages are carried, covering the stdio transport for local servers (framing, stderr, process lifecycle), the Streamable HTTP transport for remote servers (single endpoint, POST per message, JSON or SSE responses, required headers, subscriptions, cancellation), security requirements (Origin validation, localhost binding, authentication), why the stateless design helps load balancing, header mirroring for intermediaries, and backward compatibility with older transports.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, transports, stdio, streamable-http, sse, http]
+order: 30
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **stdio:** the host launches the server as a **subprocess** and exchanges **newline-delimited JSON-RPC** messages over stdin and stdout. Logs go to **stderr**. It's simple and local, and the server runs with the user's local permissions.
+- **Streamable HTTP:** the server exposes **one MCP endpoint** (like `https://example.com/mcp`). **Every client message is its own HTTP POST**. The server replies with **a single JSON response** or an **SSE stream** scoped to that request (progress notifications, then the result).
+- Required headers on every POST: **`MCP-Protocol-Version`**, **`Mcp-Method`**, and **`Mcp-Name`** for `tools/call`, `resources/read` and `prompts/get`. They mirror the body, so gateways can route without parsing it. Servers reject mismatches.
+- Since 2026-07-28 there are **no sessions**, **no GET stream** and **no stream resumption**: long-lived notifications use **`subscriptions/listen`**, and **closing a response stream cancels** the request. That makes remote servers easy to scale behind ordinary load balancers.
+- Security: **validate `Origin`** (DNS rebinding), **bind local HTTP servers to localhost**, and use proper **authorization** for remote servers.
+</TLDR>
+
+## 1. stdio: local servers
+
+```mermaid
+flowchart LR
+  H[Host process] -- launches --> S[Server subprocess]
+  H -- stdin: JSON-RPC messages, one per line --> S
+  S -- stdout: JSON-RPC messages, one per line --> H
+  S -- stderr: logs --> LOG[Host logs]
+```
+
+- The host starts the server with a command (for example `npx some-mcp-server` or `python server.py`) and its configuration.
+- Messages are JSON-RPC, **one per line**, UTF-8, with no embedded newlines.
+- **stdout is only for protocol messages.** Anything else printed there (a debug `print`) corrupts the stream, a very common bug. Logs go to **stderr**.
+- **Lifecycle:** the host owns the process. It starts it when needed and terminates it when done.
+- **Credentials:** usually from environment variables or config, provided by the user. HTTP authorization flows don't apply to stdio.
+- **Cancellation:** the client sends `notifications/cancelled` for an in-flight request.
+
+**Good for:** filesystem access, local git, local databases, developer tools, and anything needing the user's machine. **Risk:** a stdio server is arbitrary code running with the user's permissions, so only install trusted servers. See [MCP security](/learn/mcp/mcp-security/).
+
+## 2. Streamable HTTP: remote servers
+
+The server provides a **single MCP endpoint** that accepts **POST**.
+
+**Sending:** every JSON-RPC request (or notification) from the client is a separate POST to the endpoint, with:
+- `Accept: application/json, text/event-stream` (the client must support both response types).
+- The **request metadata headers** (section 3).
+- A body containing **one** JSON-RPC message.
+
+**Receiving:** for a request, the server chooses per request:
+- **`Content-Type: application/json`:** one JSON-RPC response. Use it for quick operations.
+- **`Content-Type: text/event-stream`:** an **SSE stream scoped to this request**, which may carry related notifications (like `notifications/progress`) before the final response, which then ends the stream. Use it for long operations.
+
+For a notification, the server returns **`202 Accepted`** with no body.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: POST /mcp tools/call (JSON-RPC request)
+  S-->>C: 200 application/json, result
+  C->>S: POST /mcp tools/call long-running
+  S-->>C: 200 text/event-stream
+  S-->>C: SSE progress notification
+  S-->>C: SSE progress notification
+  S-->>C: SSE final result, stream ends
+```
+
+**Server-to-client needs** (asking the user for input, requesting an LLM completion) are no longer separate server requests on a stream. The server returns an **`InputRequiredResult`**, and the client retries with the answers. See [client features & MRTR](/learn/mcp/client-features/).
+
+**Long-lived notifications** (tool list changed, resource updated) use a **`subscriptions/listen`** POST, whose SSE response stays open and carries only the notification types the client opted in to. See [protocol basics](/learn/mcp/protocol-basics/). Servers should send SSE keep-alive comments during quiet periods, and send `X-Accel-Buffering: no`, so proxies don't buffer events.
+
+**Cancellation:** closing the SSE response stream **is** cancellation of that request. The server should stop work and send nothing further for it.
+
+**No resumption:** if a response stream breaks, the in-flight request is lost. The client re-issues it as a new request with a new ID. Make side-effecting tools **idempotent**, so retries are safe.
+
+## 3. Request metadata headers
+
+HTTP intermediaries (load balancers, API gateways, WAFs, observability tools) shouldn't have to parse JSON bodies to route or police traffic, so key fields are **mirrored into headers**:
+
+| Header | Source | Required for |
+|---|---|---|
+| `MCP-Protocol-Version` | `_meta` protocol version | Every POST |
+| `Mcp-Method` | JSON-RPC `method` | Every request |
+| `Mcp-Name` | `params.name` or `params.uri` | `tools/call`, `resources/read`, `prompts/get` |
+| `Mcp-Param-{Name}` | A tool argument marked with `x-mcp-header` in its schema | Optional, server-designated |
+
+```http
+POST /mcp HTTP/1.1
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: get_weather
+Authorization: Bearer eyJ...
+```
+
+- Servers **must validate** that headers match the body, and reject mismatches with `400` and a `HeaderMismatch` error (`-32020`). Otherwise a gateway could route on one value while the server executes another.
+- Values that aren't safe ASCII are Base64-encoded in a defined sentinel format (`=?base64?...?=`).
+- Don't mirror **sensitive** parameters (passwords, tokens, PII) into headers, since intermediaries can see them.
+
+## 4. Why stateless HTTP scales well
+
+```mermaid
+flowchart LR
+  C[Clients] --> LB[Round-robin load balancer<br/>routes on Mcp-Method / Mcp-Name]
+  LB --> S1[Server instance 1]
+  LB --> S2[Server instance 2]
+  LB --> S3[Server instance 3]
+  S1 --> DB[(Backend systems)]
+  S2 --> DB
+  S3 --> DB
+```
+
+- With **no sessions**, any instance can serve any request. There's no sticky routing and no shared session store.
+- Instances can be added, removed or redeployed freely, which suits serverless and autoscaling platforms.
+- Gateways can apply **per-method and per-tool policies** (rate limits, routing, authorization) using the headers.
+- Explicit state (handles passed as tool arguments) lives in the backend, keyed and authorised per user.
+
+Earlier revisions used `Mcp-Session-Id` and server-initiated streams, which needed sticky sessions or shared state to scale. See [MCP in production](/learn/mcp/mcp-in-production/).
+
+## 5. Security requirements
+
+- **Validate the `Origin` header** on all incoming connections, and reject invalid origins with `403`. That prevents **DNS rebinding**, where a malicious website gets a browser to talk to a server on `localhost`.
+- **Bind local HTTP servers to `127.0.0.1`**, not `0.0.0.0`, so other machines on the network can't reach them.
+- **Authenticate remote servers:** OAuth 2.1-based authorization with per-user tokens validated on every request. See [authorization](/learn/mcp/authorization/).
+- **TLS** for all remote traffic.
+- **Rate limit and size-limit** requests, since tools can be expensive.
+
+## 6. Choosing a transport
+
+| Need | Transport |
+|---|---|
+| Access to the user's local files, processes or developer environment | stdio |
+| Shared service for many users; a SaaS integration | Streamable HTTP |
+| Enterprise-internal API behind SSO | Streamable HTTP plus organisational authorization |
+| Both local and remote use of the same server | Implement both (SDKs make this easy) |
+
+## 7. Backward compatibility
+
+- **HTTP+SSE (2024-11-05):** the original remote transport used a GET SSE stream plus a separate POST endpoint. It has been deprecated since 2025-03-26 and is formally scheduled for removal. Migrate to Streamable HTTP.
+- **Streamable HTTP 2025-03-26 through 2025-11-25:** supported sessions (`Mcp-Session-Id`), a standalone GET stream, server-initiated requests on SSE streams, and resumption with `Last-Event-ID`. A current-only server answers GET or DELETE with `405`, ignores session IDs, and ignores `Last-Event-ID`.
+- **Clients talking to unknown servers** can try a modern request first, and fall back to the legacy `initialize` flow if the response isn't a recognised modern error.
+
+<Callout type="interview">
+Summarise both transports and the design reason: **"stdio for local subprocess servers, with newline-delimited JSON-RPC on stdin/stdout and logs on stderr. Streamable HTTP for remote servers: one endpoint, a POST per message, JSON or a per-request SSE stream back, with method and name mirrored into headers for gateways. Because the current protocol is stateless, any instance can serve any request behind a normal load balancer."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Printing logs to stdout in a stdio server, corrupting the protocol stream.
+- Binding a local HTTP server to all interfaces, or skipping `Origin` validation.
+- Designing remote servers around sessions or sticky routing.
+- Non-idempotent tools combined with client retries after broken streams.
+- Mirroring secrets into headers.
+</Callout>
+
+<Quiz questions={[
+  { q: "In a stdio server, where should logs go?", options: ["stdout", "stderr", "A JSON-RPC notification on stdout", "Nowhere"], answer: 1, explanation: "stdout carries only protocol messages; anything else corrupts the stream." },
+  { q: "How does a Streamable HTTP server deliver progress for a long tool call?", options: ["Over a separate GET stream", "As SSE notifications on the response stream of that request, before the final result", "By email", "It can't"], answer: 1, explanation: "Each request can get its own SSE response stream." },
+  { q: "Why does MCP mirror method and tool name into HTTP headers?", options: ["For compression", "So gateways and load balancers can route and apply policy without parsing the body, with servers validating consistency", "Headers are faster than JSON", "It's required by JSON-RPC"], answer: 1, explanation: "Intermediaries can act on headers; servers reject mismatches." },
+  { q: "What protects a local HTTP MCP server from DNS rebinding attacks?", options: ["Using stdout", "Validating the Origin header and binding to localhost", "Using bigger tokens", "Disabling SSE"], answer: 1, explanation: "Both are explicit transport security requirements." }
+]} />
+
+## Related
+
+- [Protocol basics](/learn/mcp/protocol-basics/) · [Client features & MRTR](/learn/mcp/client-features/) · [Authorization](/learn/mcp/authorization/) · [MCP in production](/learn/mcp/mcp-in-production/) · [Real-time updates](/learn/hld/real-time-updates/)

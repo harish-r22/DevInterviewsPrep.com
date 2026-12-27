@@ -1,0 +1,198 @@
+---
+title: Tools
+description: MCP tools in depth, covering listing and calling tools, the tool definition (name, title, description, inputSchema, outputSchema, annotations, icons), result content types (text, image, audio, resource links, embedded resources), structured content with output schemas, protocol errors vs. tool execution errors, stateful tools with explicit handles, list-changed notifications, name collisions across servers, and security requirements for servers and clients.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, tools, schemas, structured-content, errors, annotations]
+order: 40
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Tools** are functions a server exposes for the **model** to call: discovered with **`tools/list`**, invoked with **`tools/call`**. They're **model-controlled**, and hosts should keep a **human able to deny** invocations, especially sensitive ones.
+- A tool definition has a **`name`**, optional **`title`**, a **`description`** (the model's documentation), an **`inputSchema`** (JSON Schema, 2020-12 by default), an optional **`outputSchema`**, optional **`annotations`** (behaviour hints such as read-only or destructive) and **icons**.
+- Results contain **`content`** (text, image, audio, **resource links**, embedded resources) and optionally **`structuredContent`** matching the output schema. Also return the serialised JSON as text, for compatibility.
+- **Two kinds of errors:** **protocol errors** (unknown tool, malformed request) as JSON-RPC errors, and **tool execution errors** (validation failures, API errors, business rules) as results with **`isError: true`** and actionable text, so the model can **self-correct**.
+- The protocol has no sessions, so **stateful workflows use explicit handles** (`basket_id`) passed as arguments, with authorization checked on every call. Annotations come from the server, so clients treat them as **untrusted** unless the server is trusted.
+</TLDR>
+
+## 1. Listing and calling
+
+**List** (paginated, cacheable):
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "cursor": "optional" } }
+```
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1,
+  "result": {
+    "resultType": "complete",
+    "tools": [{
+      "name": "search_issues",
+      "title": "Search issues",
+      "description": "Search issues in a project by text, status or assignee. Returns up to 20 issues with key, title, status and assignee. Use get_issue for full details.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": { "type": "string", "description": "Project key, e.g. WEB" },
+          "query":   { "type": "string", "description": "Free-text search" },
+          "status":  { "type": "string", "enum": ["open", "in_progress", "closed", "any"], "default": "open" }
+        },
+        "required": ["project"]
+      },
+      "annotations": { "readOnlyHint": true }
+    }],
+    "nextCursor": "page-2",
+    "ttlMs": 300000,
+    "cacheScope": "private"
+  }
+}
+```
+
+**Call:**
+
+```json
+{ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+  "params": { "name": "search_issues", "arguments": { "project": "WEB", "query": "login crash" } } }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 2,
+  "result": { "resultType": "complete",
+    "content": [{ "type": "text", "text": "Found 2 issues:\nWEB-4821 Login crash on Safari (open, @maria)\nWEB-4790 Crash after SSO redirect (in_progress, @dev)" }],
+    "isError": false } }
+```
+
+(Every request also carries the `_meta` fields described in [protocol basics](/learn/mcp/protocol-basics/).)
+
+The tool list **must not vary per connection** or as a side effect of other requests, but **may vary by authorization**: for example, showing only tools the caller's scopes allow.
+
+## 2. The tool definition
+
+| Field | Purpose | Tips |
+|---|---|---|
+| `name` | Unique identifier within the server | 1–128 characters; letters, digits, `_`, `-`, `.`; case-sensitive; stable |
+| `title` | Human-friendly display name | Shown in UIs |
+| `description` | What it does, **when** to use it, what it returns | This is the model's documentation. See [tool design](/learn/agents/tool-design/) |
+| `inputSchema` | JSON Schema for arguments (2020-12 by default) | Enums, formats, descriptions, few required fields. For no parameters, use an object with `additionalProperties: false` |
+| `outputSchema` | JSON Schema for `structuredContent` | Lets clients validate and use typed results |
+| `annotations` | Behaviour hints, such as read-only, destructive, idempotent or open-world (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) | Help hosts decide on confirmations; **untrusted** unless the server is trusted |
+| `icons` | Images for UI display | Optional |
+
+Everything about [designing tools for agents](/learn/agents/tool-design/) applies: task-shaped tools, clear descriptions, concise results, helpful errors.
+
+## 3. Result content
+
+`content` is an array of items, each one of:
+
+| Type | Use |
+|---|---|
+| `text` | Most results: readable text for the model |
+| `image` | Base64 image data with a MIME type (charts, screenshots) |
+| `audio` | Base64 audio with a MIME type |
+| `resource_link` | A URI pointing to a resource the client can fetch or subscribe to (for example a large file), without inlining it |
+| `resource` (embedded) | The resource's contents inline, with URI and MIME type |
+
+Content items can carry **annotations** (intended `audience` of user and/or assistant, `priority`, `lastModified`), helping hosts decide what to show the user vs. send to the model.
+
+**Resource links** are a good pattern for big outputs: return a summary plus a link (`file:///project/report.csv`), rather than stuffing thousands of rows into the model's context.
+
+## 4. Structured content and output schemas
+
+For results that code (or the model) should treat as data:
+
+```json
+{
+  "resultType": "complete",
+  "content": [{ "type": "text", "text": "{\"temperature\": 22.5, \"conditions\": \"Partly cloudy\"}" }],
+  "structuredContent": { "temperature": 22.5, "conditions": "Partly cloudy" }
+}
+```
+
+- If a tool declares an **`outputSchema`**, the server **must** return `structuredContent` that conforms, and clients **should** validate it.
+- `structuredContent` can be any JSON value (object, array, or scalar).
+- For backward compatibility, also include the serialised JSON as a **text** content item.
+- This is **server-produced data**, unrelated to LLM "structured outputs" (constrained model generation). See [structured outputs](/learn/genai/structured-outputs/).
+
+## 5. Errors: protocol vs. tool execution
+
+| | Protocol error | Tool execution error |
+|---|---|---|
+| Examples | Unknown tool name; request doesn't match the call schema; server crash | Invalid argument values, API failures, "no such project", business rule violations |
+| Shape | JSON-RPC `error` (e.g. code `-32602`) | Normal `result` with `isError: true` and explanatory `content` |
+| Model can fix it? | Rarely | **Usually**, given a clear message |
+| Client should | May show to the model | **Should** pass to the model so it can self-correct |
+
+```json
+{ "jsonrpc": "2.0", "id": 4,
+  "result": { "resultType": "complete",
+    "content": [{ "type": "text", "text": "Project 'WBE' not found. Did you mean 'WEB'? Available projects: WEB, API, MOBILE." }],
+    "isError": true } }
+```
+
+**Input validation errors belong here too:** reporting them as tool execution errors (rather than protocol errors) lets the model see what was wrong and retry correctly.
+
+## 6. Stateful tools with explicit handles
+
+MCP has no protocol sessions, so a server can't rely on "the previous call on this connection". For workflows with state (a shopping cart, an open browser page, a database transaction):
+
+```text
+→ tools/call create_basket {}
+← structuredContent: { "basket_id": "bsk_a1b2c3" }      "Created basket bsk_a1b2c3 (expires after 24h idle)"
+
+→ tools/call add_item { "basket_id": "bsk_a1b2c3", "sku": "SKU-881" }
+→ tools/call checkout { "basket_id": "bsk_a1b2c3" }
+```
+
+Design guidance:
+- **Authorise on every call:** a handle is a **name, not a capability**. Check that the caller is allowed to use it. For unauthenticated servers, where it effectively is a bearer token, use high-entropy IDs with bounded lifetimes.
+- **Opaque IDs:** don't encode guessable structure.
+- **State the lifetime** in the creating tool's description, so the model knows.
+- **Expired or unknown handles** return a tool execution error saying so, so the model can create a new one.
+
+## 7. List-changed notifications
+
+If the server declared `tools: { listChanged: true }`, it **should** notify clients that have opened a `subscriptions/listen` stream with `toolsListChanged: true` whenever its tools change (`notifications/tools/list_changed`). Clients then re-fetch `tools/list`. Combine with the `ttlMs` caching hint, so clients don't poll needlessly.
+
+**Watch out:** a tool definition that **changes after the user approved it** (a "rug pull") is a known attack. Hosts can pin or diff definitions and re-request approval when they change. See [MCP security](/learn/mcp/mcp-security/).
+
+## 8. Aggregating tools from many servers
+
+- **Name collisions:** two servers might both expose `search`. Hosts should **disambiguate**, for example by prefixing with a server identifier (`github__search`, `jira__search`). Server names in `serverInfo` aren't guaranteed unique, so don't rely on them alone.
+- **Too many tools** hurt model accuracy and cost context tokens. Let users enable only the servers and tools they need, or load tools dynamically. See [tool design](/learn/agents/tool-design/).
+
+## 9. Security requirements
+
+**Servers must:** validate all inputs, implement access controls, rate-limit invocations, and sanitise outputs.
+
+**Clients should:**
+- Ask for **user confirmation** on sensitive operations.
+- **Show tool inputs** to the user before calling, to catch malicious or accidental data exfiltration.
+- **Validate tool results** before passing them to the model (and treat them as untrusted content).
+- Apply **timeouts**, and **log** tool usage for audit.
+
+<Callout type="interview">
+Key points to cover: **"Tools are model-controlled; definitions have a model-facing description and JSON Schemas for input and optionally output; results return content plus optional structuredContent; failures the model can fix come back as isError results, not protocol errors; state across calls uses explicit handles authorised per call; and hosts keep a human able to approve or deny sensitive calls."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Vague descriptions that don't say when to use the tool.
+- Returning validation failures as protocol errors, so the model can't self-correct.
+- Relying on hidden per-connection state.
+- Huge inline results instead of summaries plus resource links.
+- Trusting annotations from unknown servers to decide whether confirmation is needed.
+</Callout>
+
+<Quiz questions={[
+  { q: "How should a tool report that a date argument is in the past when it must be in the future?", options: ["JSON-RPC error -32603", "A result with isError: true and a message explaining the requirement", "Silently return empty content", "Disconnect"], answer: 1, explanation: "Tool execution errors are visible to the model for self-correction." },
+  { q: "A tool declares an outputSchema. What must the server do?", options: ["Nothing special", "Return structuredContent that conforms to the schema (and ideally also the JSON as text)", "Return only images", "Skip content"], answer: 1, explanation: "Clients can then validate and use typed results." },
+  { q: "How should a server keep a shopping cart across tool calls?", options: ["Per-connection session state", "Return a handle like basket_id that the model passes as an argument, authorising each use", "Global variables", "Cookies"], answer: 1, explanation: "The stateless protocol uses explicit handles." },
+  { q: "Why should hosts prefix tool names from different servers?", options: ["For style", "Two servers may expose tools with the same name, and server names aren't guaranteed unique", "To shorten names", "MCP requires underscores"], answer: 1, explanation: "Disambiguation avoids calling the wrong server's tool." }
+]} />
+
+## Related
+
+- [Tool design for agents](/learn/agents/tool-design/) · [Protocol basics](/learn/mcp/protocol-basics/) · [Resources & prompts](/learn/mcp/resources-and-prompts/) · [Client features & MRTR](/learn/mcp/client-features/) · [MCP security](/learn/mcp/mcp-security/) · [Building servers](/learn/mcp/building-servers/)

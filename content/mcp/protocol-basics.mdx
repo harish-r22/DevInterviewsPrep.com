@@ -1,0 +1,152 @@
+---
+title: "Protocol Basics: Messages, Versions & Discovery"
+description: How MCP messages work, covering JSON-RPC 2.0 requests, results, errors and notifications, the stateless request model of the 2026-07-28 revision, request _meta (protocol version, client info, capabilities), server/discover and version negotiation, capabilities and extensions, result types, pagination and caching hints, subscriptions for change notifications, progress and cancellation, error codes, and how the legacy initialize handshake worked.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, json-rpc, versioning, capabilities, protocol, stateless]
+order: 20
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- MCP messages are **JSON-RPC 2.0**: **requests** (with an `id`, expecting a response), **responses** (a `result` or an `error`) and **notifications** (no `id`, no response).
+- Since **2026-07-28**, MCP is **stateless**: there's no `initialize` handshake and no session. **Every request** carries `_meta` with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` (and, recommended, `clientInfo`).
+- Servers must implement **`server/discover`**, which advertises supported versions, capabilities and identity. A version mismatch returns **`UnsupportedProtocolVersionError`**, listing what the server supports.
+- Results carry **`resultType`**: `"complete"`, or `"input_required"` for multi round-trip requests. List and read results include **caching hints** (`ttlMs`, `cacheScope`) and support **pagination** with cursors.
+- Change notifications (list changed, resource updated) come through a long-lived **`subscriptions/listen`** stream. Progress notifications flow on the response stream of the request they relate to.
+</TLDR>
+
+## 1. JSON-RPC 2.0 in one minute
+
+```json
+// Request: has an id, expects a response
+{ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": { "_meta": { "...": "..." } } }
+
+// Success response: same id, a result
+{ "jsonrpc": "2.0", "id": 7, "result": { "resultType": "complete", "tools": [ "..." ] } }
+
+// Error response: same id, an error object
+{ "jsonrpc": "2.0", "id": 7, "error": { "code": -32602, "message": "Invalid params" } }
+
+// Notification: no id, no response
+{ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }
+```
+
+- `id`s let requests and responses be matched, and many requests can be in flight at once.
+- Standard error codes include `-32700` (parse error), `-32600` (invalid request), `-32601` (method not found), `-32602` (invalid params) and `-32603` (internal error).
+
+## 2. The stateless request model (2026-07-28)
+
+Earlier revisions began every connection with a handshake (described in section 9). The current revision removes it: **each request stands on its own**, carrying what the server needs to know in `_meta`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "get_weather",
+    "arguments": { "location": "Seattle, WA" },
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": { "name": "ExampleClient", "version": "1.0.0" },
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}
+```
+
+Why it matters:
+- **Any server instance can handle any request.** There's no session to pin to a machine and no shared session store, so remote servers scale behind ordinary load balancers.
+- **Simpler failure handling:** no session to re-establish after a restart.
+- **Cross-call state is explicit:** if a server needs state across calls (a shopping cart, a browser context), it returns a **handle** from a tool (for example `basket_id`) that the model passes back as an ordinary argument. See [tools](/learn/mcp/tools/).
+
+Servers should also identify themselves in each result's `_meta` (`io.modelcontextprotocol/serverInfo`).
+
+## 3. Discovery and version negotiation
+
+- **`server/discover`:** servers **must** implement it to advertise their **supported protocol versions**, **capabilities** and **identity**. Clients **may** call it first to choose a version up front, or simply send requests with their preferred version.
+- **Versions are dates** (like `2025-11-25` and `2026-07-28`). Backwards-compatible updates don't change the version.
+- **Mismatch:** if a server doesn't support the requested version, it returns an **`UnsupportedProtocolVersionError`** that lists its supported versions, and the client retries with one it also supports. Over HTTP, that's a `400 Bad Request` (error code `-32022` in the current numbering).
+- **Talking to older servers:** a client supporting both eras can try a modern request first, and fall back to the legacy `initialize` handshake if the server doesn't recognise it. See [transports](/learn/mcp/transports/).
+
+## 4. Capabilities and extensions
+
+Capabilities declare optional features so each side knows what it can use:
+- **Server capabilities:** `tools`, `resources`, `prompts` (each optionally with `listChanged`), `completions`, and others.
+- **Client capabilities** (sent with every request): for example `elicitation`, or the deprecated `sampling` and `roots`. Servers **must not** request input types the client hasn't declared.
+- **Extensions:** an `extensions` field on both sides advertises optional extensions beyond the core protocol, such as the official **tasks** extension for long-running operations. See [MCP in production](/learn/mcp/mcp-in-production/).
+
+## 5. Results: types, pagination and caching
+
+- **`resultType`:** every result says `"complete"` (a normal result) or `"input_required"` (the server needs more information before it can finish). See [client features & MRTR](/learn/mcp/client-features/). Results from older servers without the field are treated as `"complete"`.
+- **Pagination:** list operations (`tools/list`, `resources/list`, `prompts/list`) accept a `cursor` and return `nextCursor` when more items exist.
+- **Caching hints:** list and read results include **`ttlMs`** (how long the client may treat the response as fresh) and **`cacheScope`** (`"public"` or `"private"`, controlling whether shared intermediaries may cache it). They cut polling, and complement change notifications.
+- **Deterministic ordering:** servers should return tools in a stable order, so clients can cache the list and model **prompt caches** hit more often.
+
+## 6. Subscriptions: change notifications
+
+Some changes happen independently of any request: the tool list changes, or a subscribed resource is updated.
+- The client sends a **`subscriptions/listen`** request, opting in to specific notification types (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`).
+- The server acknowledges, and keeps the response stream open, sending matching notifications such as `notifications/tools/list_changed` or `notifications/resources/updated`, tagged with a subscription ID.
+- On a list-changed notification, the client re-fetches the list.
+
+This replaced the older standalone HTTP GET stream and the `resources/subscribe` / `resources/unsubscribe` methods.
+
+## 7. Progress, logging and cancellation
+
+- **Progress:** for long operations, a server can send `notifications/progress` on the **response stream of that request** (an SSE stream over HTTP), before the final result.
+- **Logging:** log level is set per request with `io.modelcontextprotocol/logLevel` in `_meta`, and servers must not emit `notifications/message` for requests that didn't ask for it. The Logging feature itself is **deprecated**: servers should log to `stderr` (stdio) or use OpenTelemetry instead.
+- **Tracing:** `_meta` conventions carry OpenTelemetry trace context (`traceparent`, `tracestate`, `baggage`), so calls can be traced across host and server.
+- **Cancellation:** over Streamable HTTP, **closing the response stream cancels the request**. Over stdio, the client sends `notifications/cancelled`.
+
+## 8. Error handling
+
+Two levels, which matter for model behaviour:
+- **Protocol errors** (JSON-RPC `error`): unknown method or tool, malformed request, unsupported version, header mismatch, internal error. They're returned as JSON-RPC errors.
+- **Tool execution errors:** the tool ran (or validated its input) and failed in a way the model can act on: a bad date format, an API failure, a business rule violation. These come back as a **normal result with `isError: true`** and a helpful message, so the model can **self-correct**. See [tools](/learn/mcp/tools/).
+
+The JSON-RPC server-error range is partitioned: `-32000` to `-32019` is implementation-defined, and `-32020` to `-32099` is reserved for the MCP specification (for example `-32020` header mismatch, `-32021` missing required client capability, `-32022` unsupported protocol version).
+
+## 9. How the legacy handshake worked (2025 and earlier)
+
+You'll meet this in older servers, SDKs and interview questions:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: initialize (protocolVersion, capabilities, clientInfo)
+  S-->>C: result (protocolVersion, capabilities, serverInfo)
+  C->>S: notifications/initialized
+  Note over C,S: Session established, then normal requests follow
+  C->>S: tools/list
+  S-->>C: tools
+```
+
+- Version and capabilities were negotiated **once per connection**.
+- Over HTTP, servers could assign an **`Mcp-Session-Id`**, binding later requests to that session (often to one server instance), and servers could send their own requests (sampling, elicitation) over SSE streams.
+- The 2026-07-28 revision moved all of that onto **each request**, making servers stateless and horizontally scalable.
+
+<Callout type="interview">
+If asked how MCP connections work, cover both eras: **"Historically, clients sent initialize to negotiate version and capabilities, then had a session. Since 2026-07-28 it's stateless: every request carries its protocol version and client capabilities in _meta, servers implement server/discover, and cross-call state uses explicit handles, so any instance can serve any request."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Describing the initialize handshake as current behaviour without noting the stateless revision.
+- Returning tool failures as JSON-RPC protocol errors instead of `isError` results the model can learn from.
+- Relying on hidden per-connection state in servers.
+- Ignoring pagination and caching hints in clients.
+</Callout>
+
+<Quiz questions={[
+  { q: "What's the difference between a JSON-RPC request and a notification?", options: ["Notifications are encrypted", "A request has an id and expects a response; a notification has no id and gets no response", "Requests are only from servers", "No difference"], answer: 1, explanation: "Notifications are fire-and-forget messages." },
+  { q: "In the 2026-07-28 revision, how does a server learn the client's protocol version?", options: ["From the initialize handshake", "From _meta on every request", "From a session cookie", "It guesses"], answer: 1, explanation: "Each request carries protocolVersion and clientCapabilities in _meta." },
+  { q: "What must MCP servers implement to advertise versions and capabilities?", options: ["ping", "server/discover", "initialize", "logging/setLevel"], answer: 1, explanation: "server/discover replaced handshake-based discovery." },
+  { q: "A tool fails because the date argument is in the wrong format. How should it report this?", options: ["A JSON-RPC protocol error", "A result with isError: true and an actionable message, so the model can retry correctly", "Close the connection", "Return empty content"], answer: 1, explanation: "Tool execution errors let the model self-correct." }
+]} />
+
+## Related
+
+- [Architecture](/learn/mcp/architecture/) · [Transports](/learn/mcp/transports/) · [Tools](/learn/mcp/tools/) · [Client features & MRTR](/learn/mcp/client-features/) · [MCP in production](/learn/mcp/mcp-in-production/)

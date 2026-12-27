@@ -1,0 +1,133 @@
+---
+title: "Architecture: Hosts, Clients & Servers"
+description: MCP's architecture in depth, covering the host, client and server roles and their responsibilities, the data layer vs. the transport layer, local vs. remote servers, who controls each primitive (model, application or user), how a host turns MCP tools into model tool calls, the trust boundaries, and an end-to-end request walkthrough.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, architecture, host, client, server, json-rpc]
+order: 10
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Host:** the AI application the user interacts with (a chat app, an IDE, an agent). It manages connections, the model, the UI, **consent** and **security policy**.
+- **Client:** a component inside the host that talks to **one** server. A host with five servers connected has five clients.
+- **Server:** a program that exposes **tools, resources and prompts**. It can be **local** (a subprocess over stdio) or **remote** (a service over Streamable HTTP).
+- Two layers: the **data layer** (JSON-RPC messages and primitives) and the **transport layer** (how bytes move: stdio or HTTP). The same messages work over either transport.
+- Control differs by primitive: **tools are model-controlled**, **resources are application-controlled**, **prompts are user-controlled**. The **host is the trust and policy boundary**: servers never see each other, or the full conversation unless the host chooses to share it.
+</TLDR>
+
+## 1. The three roles
+
+```mermaid
+flowchart LR
+  subgraph HOST[Host application: chat app, IDE, agent]
+    UI[User interface<br/>consent prompts]
+    LLM[Model integration]
+    C1[MCP client 1]
+    C2[MCP client 2]
+    C3[MCP client 3]
+  end
+  C1 -- stdio --> S1[Local server<br/>filesystem]
+  C2 -- Streamable HTTP --> S2[Remote server<br/>ticketing SaaS]
+  C3 -- Streamable HTTP --> S3[Remote server<br/>internal database API]
+```
+
+| Role | Responsibilities |
+|---|---|
+| **Host** | Creates and manages clients; connects to the model; decides which tools and resources to expose to the model; enforces user consent and policy; aggregates results; shows UI |
+| **Client** | Maintains the connection to one server; sends requests (list tools, call tools, read resources); handles results, notifications and input requests; carries the user's authorization to that server |
+| **Server** | Exposes capabilities through primitives; validates input; enforces its own access controls; talks to the underlying system (an API, database or filesystem) |
+
+**One client per server** keeps servers isolated: a server only sees requests from its own client, and **can't see other servers** or the rest of the conversation unless the host includes that information in a request.
+
+## 2. Data layer and transport layer
+
+| Layer | Defines | Examples |
+|---|---|---|
+| **Data layer** | Message format (JSON-RPC 2.0), request metadata, version negotiation, primitives (tools, resources, prompts), client features, notifications, errors | `tools/list`, `tools/call`, `resources/read`, `server/discover` |
+| **Transport layer** | How messages are carried, plus transport-specific concerns: framing, headers, authorization | **stdio** (newline-delimited JSON over stdin/stdout), **Streamable HTTP** (HTTP POST, with JSON or SSE responses) |
+
+Because the layers are separate, a server can usually offer **both** transports with the same logic: stdio for local developer use, HTTP for remote deployment. See [protocol basics](/learn/mcp/protocol-basics/) and [transports](/learn/mcp/transports/).
+
+## 3. Local vs. remote servers
+
+| | Local (stdio) | Remote (Streamable HTTP) |
+|---|---|---|
+| Runs | As a subprocess launched by the host on the user's machine | As a network service, often operated by the tool vendor |
+| Typical uses | Filesystem, local git, local databases, developer tools | SaaS integrations (issue trackers, CRMs, docs), company-internal APIs |
+| Authentication | Inherits the local environment (credentials from env vars or config) | OAuth 2.1-based authorization, per user. See [authorization](/learn/mcp/authorization/) |
+| Distribution | Installed packages (a risk if unvetted) | A URL; nothing to install |
+| Scaling | One per user, per host | Shared service; must scale and be multi-tenant |
+
+Remote servers are increasingly the default for SaaS integrations: users connect with a URL and sign in, and the vendor maintains the server.
+
+## 4. Who controls each primitive?
+
+| Primitive | Controlled by | Meaning | Example |
+|---|---|---|---|
+| **Tools** | **Model** | The model decides when to call them (with host policy and user approval as needed) | `create_issue`, `search_orders` |
+| **Resources** | **Application** | The host decides what data to read and include in context (or lets the user pick) | A file, a database schema, a document |
+| **Prompts** | **User** | The user explicitly chooses them, often as slash commands or menu items | "Summarise this PR", "Draft a release note" |
+
+This separation matters for UX and safety: the model can't unilaterally pull arbitrary resources into context, and prompts are templates users invoke on purpose. See [tools](/learn/mcp/tools/) and [resources & prompts](/learn/mcp/resources-and-prompts/).
+
+## 5. How a host uses MCP tools with a model
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant H as Host
+  participant M as Model API
+  participant C as MCP client
+  participant S as MCP server
+  H->>C: discover servers, list tools
+  C->>S: tools/list
+  S-->>C: tool definitions
+  U->>H: Create a bug ticket for the login crash
+  H->>M: conversation + tool definitions
+  M-->>H: tool call create_issue with title and body
+  H->>U: confirm? shows tool and arguments
+  U-->>H: approve
+  H->>C: call tool
+  C->>S: tools/call create_issue
+  S-->>C: result: issue 4821 created
+  H->>M: tool result
+  M-->>H: Created issue 4821 for the login crash
+  H-->>U: answer
+```
+
+The host:
+1. **Discovers** tools from each connected server and converts them into the model API's tool format, often **prefixing names** with the server (two servers might both offer `search`).
+2. Sends them to the model. When the model calls one, the host **routes** the call to the right client.
+3. Applies **policy**: approval prompts, allowlists, rate limits.
+4. Returns the result to the model, and continues the [agent loop](/learn/agents/agent-loop/).
+
+## 6. Trust boundaries
+
+- The **host is the policy enforcement point**: it decides which servers to connect to, which tools the model can see, when to ask the user, and what data to send.
+- **Servers are untrusted by default** from the host's perspective, especially third-party ones: tool descriptions and results can contain malicious instructions. See [MCP security](/learn/mcp/mcp-security/).
+- **Users are the authority** for consent: they approve connections, authorization and sensitive tool calls.
+- **Servers protect their own systems:** they validate inputs, check authorization on every request, and limit what each user can do.
+
+<Callout type="interview">
+A good architecture answer: **"The host is the AI app and the policy boundary; it runs one MCP client per server; servers expose tools (model-controlled), resources (application-controlled) and prompts (user-controlled) over JSON-RPC, locally via stdio or remotely via Streamable HTTP. The host converts discovered tools into the model's tool format and routes calls back, with user consent for sensitive actions."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Confusing the host and the client, or thinking one client talks to many servers.
+- Assuming servers can see the whole conversation or each other.
+- Treating third-party servers' tool descriptions as trusted.
+- Forgetting name collisions when aggregating tools from several servers.
+</Callout>
+
+<Quiz questions={[
+  { q: "How many MCP clients does a host need to connect to four servers?", options: ["One", "Four, one per server", "Two", "None"], answer: 1, explanation: "Each client maintains a connection to exactly one server." },
+  { q: "Which primitive is user-controlled?", options: ["Tools", "Resources", "Prompts", "Notifications"], answer: 2, explanation: "Prompts are templates the user invokes explicitly." },
+  { q: "Where is consent and security policy enforced?", options: ["In each server only", "In the host, which decides what the model sees and when to ask the user", "In the model", "In the transport"], answer: 1, explanation: "The host is the trust and policy boundary." },
+  { q: "Which transport suits a SaaS vendor's MCP server?", options: ["stdio", "Streamable HTTP, with OAuth-based authorization", "Email", "FTP"], answer: 1, explanation: "Remote, multi-user servers use HTTP and per-user authorization." }
+]} />
+
+## Related
+
+- [Introduction](/learn/mcp/introduction/) · [Protocol basics](/learn/mcp/protocol-basics/) · [Transports](/learn/mcp/transports/) · [Tools](/learn/mcp/tools/) · [MCP security](/learn/mcp/mcp-security/) · [The agent loop](/learn/agents/agent-loop/)

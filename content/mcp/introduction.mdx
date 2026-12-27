@@ -1,0 +1,99 @@
+---
+title: "Introduction: Why MCP"
+description: What the Model Context Protocol is and why it exists, covering the M×N integration problem, what MCP standardises (tools, resources, prompts and client features over JSON-RPC), how it relates to function calling and REST APIs, how the protocol has evolved to the stateless 2026-07-28 revision, what interviewers ask, and how this track is organised.
+track: mcp
+type: concept
+difficulty: easy
+tags: [mcp, fundamentals, tools, integration, interviews]
+order: 1
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- The **Model Context Protocol (MCP)** is an open protocol that standardises how AI applications connect to **tools and data**. A service writes **one MCP server**, and any MCP-compatible application can use it.
+- It solves the **M × N problem**: M AI apps × N integrations becomes **M + N** implementations.
+- Servers expose three primitives: **tools** (actions the model can call), **resources** (data the application can read) and **prompts** (reusable templates). Clients can provide features back, such as **elicitation** (asking the user for input).
+- Messages are **JSON-RPC 2.0** over **stdio** (local servers) or **Streamable HTTP** (remote servers). Since the **2026-07-28** revision, the protocol is **stateless**: no sessions or `initialize` handshake, and every request carries its protocol version and client capabilities.
+- MCP doesn't replace function calling: it **standardises where tool definitions come from** and how they're invoked, so apps can plug in tools at runtime.
+</TLDR>
+
+## 1. The problem MCP solves
+
+Before MCP, every AI application integrated with every external system its own way:
+
+```text
+                 Slack   GitHub   Postgres   Drive   Jira
+Chat app A        ✓        ✓        ✓          ✓      ✓      ← custom code for each
+IDE assistant B   ✓        ✓        ✓          ✓      ✓      ← again
+Agent platform C  ✓        ✓        ✓          ✓      ✓      ← and again
+```
+
+That's **M × N** integrations, each with its own tool definitions, authentication handling and maintenance. When a service changed its API, every app's integration broke separately.
+
+With MCP:
+- Each service (or a community member) writes **one MCP server**.
+- Each AI application implements **one MCP client**.
+- Any client can use any server: **M + N** implementations.
+
+It's the same idea as the Language Server Protocol, which let any editor support any programming language through one standard interface.
+
+## 2. What MCP standardises
+
+| Piece | What it is | Page |
+|---|---|---|
+| **Roles** | **Hosts** (AI apps) run **clients**, each connecting to one **server** | [Architecture](/learn/mcp/architecture/) |
+| **Messages** | JSON-RPC 2.0 requests, results, errors and notifications, with per-request metadata | [Protocol basics](/learn/mcp/protocol-basics/) |
+| **Transports** | stdio for local processes; Streamable HTTP for remote servers | [Transports](/learn/mcp/transports/) |
+| **Server primitives** | Tools, resources, prompts | [Tools](/learn/mcp/tools/), [Resources & prompts](/learn/mcp/resources-and-prompts/) |
+| **Client features** | Elicitation, plus deprecated sampling and roots, through multi round-trip requests | [Client features](/learn/mcp/client-features/) |
+| **Authorization** | OAuth 2.1-based authorization for remote servers | [Authorization](/learn/mcp/authorization/) |
+
+## 3. MCP vs. function calling vs. REST APIs
+
+- **Function calling** (see [tool calling](/learn/genai/structured-outputs/)) is how a **model** requests a tool call within one application: the app sends tool definitions to the model API and executes the calls. It says nothing about **where** tools come from.
+- **REST APIs** are designed for programmers: an app needs custom code (and hand-written tool definitions) for each endpoint.
+- **MCP** sits between them: a standard way for an application to **discover** tools (with names, descriptions and schemas written for models), **invoke** them, and also read resources and prompts, from any compliant server, at runtime.
+
+A typical flow: the host lists tools from connected MCP servers, passes their definitions to the model via function calling, and when the model calls one, the host's MCP client sends `tools/call` to the right server. Many MCP servers are thin, model-friendly wrappers around existing REST APIs.
+
+## 4. How the protocol has evolved
+
+MCP was introduced in late 2024 and has evolved quickly, through dated revisions (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`). The big shifts:
+- **Transport:** the original HTTP+SSE transport was replaced by **Streamable HTTP** in 2025-03-26.
+- **Authorization:** an OAuth 2.1-based framework, refined in later revisions. MCP servers act as OAuth **resource servers** that publish **Protected Resource Metadata**, and client registration moved toward **Client ID Metadata Documents**.
+- **Stateless core (2026-07-28):** the `initialize` handshake and protocol-level sessions were removed. Every request carries its protocol version and client capabilities in `_meta`. Servers implement `server/discover`, and server-to-client requests use the **multi round-trip request** (MRTR) pattern. **Roots, Sampling and Logging** were deprecated.
+
+Interviewers may know older versions, so it's worth knowing both: the **legacy, stateful model** (initialize → initialized → session) and the **current, stateless model**. This track describes the current revision and notes the differences. Check [modelcontextprotocol.io](https://modelcontextprotocol.io) for the latest specification, since it continues to evolve on a regular release schedule.
+
+## 5. What interviewers ask
+
+| Level | Expectations |
+|---|---|
+| Mid-level | What MCP is and why (M × N); hosts, clients and servers; tools vs. resources vs. prompts; stdio vs. HTTP |
+| Senior | Protocol mechanics (JSON-RPC, discovery, versioning); designing a good MCP server; OAuth-based authorization; security risks (tool poisoning, injection via results, token handling) |
+| Staff | Remote deployment at scale (stateless servers, gateways, caching), multi-tenant authorization and token audience, the trust model for third-party servers, how MCP fits with agent architectures, and protocol evolution and compatibility |
+
+Common prompts: "What problem does MCP solve?", "How is MCP different from a REST API?", "Design an MCP server for our internal ticketing system", "How would you secure MCP servers in an enterprise?", "What changed in the stateless revision?".
+
+## 6. How this track is organised
+
+1. **Getting started:** this page and [architecture](/learn/mcp/architecture/).
+2. **The protocol:** [protocol basics](/learn/mcp/protocol-basics/), [transports](/learn/mcp/transports/), [tools](/learn/mcp/tools/), [resources & prompts](/learn/mcp/resources-and-prompts/), [client features & MRTR](/learn/mcp/client-features/).
+3. **Build & secure:** [building servers](/learn/mcp/building-servers/), [authorization](/learn/mcp/authorization/), [security](/learn/mcp/mcp-security/).
+4. **Production:** [MCP in production & the ecosystem](/learn/mcp/mcp-in-production/).
+
+Related: [Agentic AI track](/learn/agents/) (how agents use tools) and [tool design](/learn/agents/tool-design/).
+
+<Callout type="interview">
+A crisp definition: **"MCP is an open, JSON-RPC-based protocol that standardises how AI applications discover and use external tools, data and prompts. A service exposes one MCP server, and any MCP client can use it, turning M × N custom integrations into M + N."**
+</Callout>
+
+<Quiz questions={[
+  { q: "What problem does MCP primarily solve?", options: ["Model training speed", "The M × N problem of custom integrations between AI apps and external tools and data", "GPU memory limits", "Tokenization"], answer: 1, explanation: "One server per service, one client per app, gives M + N implementations." },
+  { q: "How does MCP relate to model function calling?", options: ["It replaces it entirely", "It standardises where tool definitions come from and how they're invoked; the host still passes them to the model via function calling", "They're unrelated", "MCP only works without function calling"], answer: 1, explanation: "MCP supplies tools at runtime; function calling lets the model choose them." },
+  { q: "What did the 2026-07-28 revision change in MCP's core?", options: ["It added sessions", "It made the protocol stateless: no initialize handshake or sessions, with version and capabilities on every request", "It removed tools", "It switched to XML"], answer: 1, explanation: "Every request now stands on its own." }
+]} />
+
+## Related
+
+- [Architecture](/learn/mcp/architecture/) · [Tools](/learn/mcp/tools/) · [Tool calling](/learn/genai/structured-outputs/) · [Agentic AI track](/learn/agents/) · [Tool design for agents](/learn/agents/tool-design/)

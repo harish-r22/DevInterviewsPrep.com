@@ -1,0 +1,202 @@
+---
+title: Resources & Prompts
+description: MCP's two other server primitives, covering resources (URIs, listing and reading, text and binary contents, resource templates, annotations, subscriptions to updates), how hosts choose resources for context, resources vs. tools, prompts (listing, getting with arguments, multi-message templates, embedded resources), argument completion, and design guidance with examples.
+track: mcp
+type: concept
+difficulty: medium
+tags: [mcp, resources, prompts, uri-templates, completion, context]
+order: 50
+lastReviewed: 2026-12-26
+---
+
+<TLDR>
+- **Resources** are **data identified by URIs** (files, records, schemas, documents) that the **application** reads and decides how to use, for example adding them to the model's context. They're listed with `resources/list`, read with `resources/read`, and parameterised with **URI templates** (`resources/templates/list`).
+- Resource contents are **text** or **binary** (base64), with a MIME type and optional **annotations** (audience, priority, last modified). Clients can subscribe to **updates** through the `subscriptions/listen` stream.
+- **Resources vs. tools:** resources are **application-controlled, read-style context**; tools are **model-controlled actions**. Use a resource when the host or user picks data to include; use a tool when the model should decide to fetch or act.
+- **Prompts** are **user-controlled templates**, listed with `prompts/list` and expanded with `prompts/get` (with arguments) into ready-to-use messages, often surfaced as slash commands.
+- **Argument completion** (`completion/complete`) gives autocomplete suggestions for prompt arguments and resource template parameters.
+</TLDR>
+
+## 1. Resources
+
+A resource is a piece of data with a **URI**:
+
+```text
+file:///projects/myapp/config.json
+postgres://analytics/schema/orders
+github://repo/acme/web/README.md
+https://docs.example.com/api/auth
+```
+
+Servers can use standard schemes (`file://`, `https://`) or their own custom schemes.
+
+**Listing** (paginated, with caching hints):
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {} }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "result": {
+    "resultType": "complete",
+    "resources": [
+      { "uri": "postgres://analytics/schema/orders", "name": "orders table schema",
+        "description": "Columns, types and indexes of the orders table", "mimeType": "text/markdown" }
+    ],
+    "ttlMs": 60000, "cacheScope": "private" } }
+```
+
+**Reading:**
+
+```json
+{ "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+  "params": { "uri": "postgres://analytics/schema/orders" } }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 2, "result": {
+    "resultType": "complete",
+    "contents": [{ "uri": "postgres://analytics/schema/orders", "mimeType": "text/markdown",
+      "text": "| column | type |\n|---|---|\n| id | bigint |\n| customer_id | bigint |\n| total | numeric(10,2) |" }] } }
+```
+
+- **Text** contents use `text`; **binary** contents (images, PDFs) use base64 `blob`.
+- A missing resource returns an error with code `-32602` (invalid params) in the current revision.
+
+### Resource templates
+
+For parameterised data, servers expose **URI templates** via `resources/templates/list`:
+
+```json
+{ "uriTemplate": "github://repo/{owner}/{repo}/issues/{number}",
+  "name": "GitHub issue", "description": "A single issue with its comments", "mimeType": "text/markdown" }
+```
+
+The client fills in the parameters (often with the user's help and **argument completion**) and reads the resulting URI.
+
+### Annotations
+
+Resources (and content items) can carry annotations:
+- **`audience`**: `user`, `assistant`, or both, meaning who the content is intended for.
+- **`priority`**: 0–1, how important the content is for context.
+- **`lastModified`**: a timestamp, for freshness decisions.
+
+Hosts use them to decide what to show, what to include in the model's context, and what to drop when context is tight.
+
+### Subscriptions and updates
+
+If the server supports it, a client can opt in to resource updates on its **`subscriptions/listen`** stream. The server then sends `notifications/resources/updated` for changed resources (and `notifications/resources/list_changed` if the set of resources changes), and the client re-reads what it needs. See [protocol basics](/learn/mcp/protocol-basics/).
+
+## 2. How hosts use resources
+
+Resources are **application-controlled**: the host decides how they reach the model. Common patterns:
+- **User selection:** the user attaches a resource (pick a file, a ticket, a document) from a picker, like attaching a file to a message.
+- **Automatic context:** the host includes relevant resources automatically (the current file in an IDE, the schema of the database being queried).
+- **Search and filter:** the host searches resource lists and includes matching ones.
+- **Tools returning resource links:** a tool returns a `resource_link`, and the host decides whether to read it into context. See [tools](/learn/mcp/tools/).
+
+Because the **host** chooses, resources are well suited to **context the user should control**: the model doesn't pull arbitrary data on its own.
+
+## 3. Resources vs. tools
+
+| | Resource | Tool |
+|---|---|---|
+| Controlled by | Application / user | Model |
+| Nature | Data identified by a URI; read-style | Action or computation with arguments |
+| Side effects | None (reading) | May have side effects |
+| Typical use | Attaching files, schemas, documents as context | Searching, creating, updating, computing |
+| Example | `postgres://analytics/schema/orders` | `run_query(sql)` |
+
+**Rules of thumb:**
+- If the **model** should decide when to fetch it, based on the conversation, expose a **tool** (maybe one that returns a resource link).
+- If the **user or app** chooses data to include, expose a **resource**.
+- Many servers expose both: a `search_documents` tool, plus each document as a resource for direct attachment.
+- Host support varies: some hosts make heavy use of tools but expose resources only partially. If the model must reach the data autonomously, a tool is the more portable choice.
+
+## 4. Prompts
+
+**Prompts** are reusable, parameterised templates that a **user explicitly invokes**. Hosts commonly show them as **slash commands** or menu items.
+
+**Listing:**
+
+```json
+{ "jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {} }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 3, "result": { "resultType": "complete",
+    "prompts": [{
+      "name": "review_pr",
+      "title": "Review a pull request",
+      "description": "Review a PR for correctness, security and test coverage",
+      "arguments": [
+        { "name": "pr_number", "description": "Pull request number", "required": true },
+        { "name": "focus", "description": "Optional focus area, e.g. security", "required": false }
+      ] }] } }
+```
+
+**Getting** a prompt fills in arguments and returns **messages** ready to send to the model:
+
+```json
+{ "jsonrpc": "2.0", "id": 4, "method": "prompts/get",
+  "params": { "name": "review_pr", "arguments": { "pr_number": "512", "focus": "security" } } }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 4, "result": { "resultType": "complete",
+    "description": "Security-focused review of PR #512",
+    "messages": [
+      { "role": "user", "content": { "type": "text",
+        "text": "Review PR #512 with a focus on security. Check input validation, auth, secrets and injection risks. List issues with file, line and severity." } },
+      { "role": "user", "content": { "type": "resource",
+        "resource": { "uri": "github://repo/acme/web/pulls/512/diff", "mimeType": "text/x-diff", "text": "..." } } }
+    ] } }
+```
+
+- Prompts can return **several messages**, and can **embed resources** (the diff above), so one command brings in both the instructions and the context.
+- They let server authors ship **expert workflows** ("triage this incident", "draft a release note") that work in any host.
+
+## 5. Argument completion
+
+Servers that declare the `completions` capability answer **`completion/complete`** requests with suggestions while the user types a prompt argument or a resource template parameter:
+
+```text
+user types /review_pr pr_number: 51   →   completion suggestions: 510, 511, 512 (with titles)
+```
+
+Requests can include **context** (previously chosen arguments), so suggestions narrow sensibly: choosing `owner: acme` first, then completing `repo`.
+
+## 6. Design guidance
+
+**Resources:**
+- Use **stable, meaningful URIs**, and document custom schemes.
+- Provide **descriptions and MIME types**, so hosts know how to present them.
+- Keep contents **reasonably sized**: offer summaries or paginated sub-resources for big data.
+- Enforce **access control on every read**: the same URI may be readable by one user and not another.
+
+**Prompts:**
+- Make each prompt a **genuinely reusable workflow** with clear arguments.
+- Write prompt text with the same care as any [prompt engineering](/learn/genai/prompt-engineering/) work, and test it with real models.
+- Embed only the resources needed, to keep context lean.
+
+<Callout type="interview">
+The distinction interviewers probe: **"Tools are model-controlled actions; resources are application-controlled data addressed by URIs, which the host or user chooses to put in context; prompts are user-invoked templates, often slash commands, that expand into messages, possibly with embedded resources."**
+</Callout>
+
+<Callout type="warning" title="Common mistakes">
+- Exposing data only as resources when the model needs to fetch it autonomously (use a tool too).
+- Returning huge resource contents instead of summaries or sub-resources.
+- Forgetting per-user authorization on resource reads.
+- Treating prompts as model-controlled; they're meant for explicit user invocation.
+</Callout>
+
+<Quiz questions={[
+  { q: "What identifies an MCP resource?", options: ["A tool name", "A URI", "A JSON-RPC id", "A session ID"], answer: 1, explanation: "Resources are addressed by URIs, with templates for parameterised ones." },
+  { q: "Who controls whether a resource is added to the model's context?", options: ["The model", "The application (host) or the user", "The server", "The transport"], answer: 1, explanation: "Resources are application-controlled." },
+  { q: "What does prompts/get return?", options: ["A tool result", "Messages ready to send to the model, with arguments filled in and possibly embedded resources", "A URI template", "A list of servers"], answer: 1, explanation: "Prompts expand into conversation messages." },
+  { q: "The model should be able to fetch documents on its own during a conversation. What should the server expose?", options: ["Only resources", "A tool (for example search or fetch), possibly returning resource links", "Only prompts", "Nothing"], answer: 1, explanation: "Model-controlled access means a tool." }
+]} />
+
+## Related
+
+- [Tools](/learn/mcp/tools/) · [Architecture](/learn/mcp/architecture/) · [Protocol basics](/learn/mcp/protocol-basics/) · [Building servers](/learn/mcp/building-servers/) · [Prompt engineering](/learn/genai/prompt-engineering/)
